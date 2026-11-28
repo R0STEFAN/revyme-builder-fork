@@ -290,4 +290,67 @@ describe('buildMcpReference', () => {
       translationKey: 'card-title',
     });
   });
+
+  it('sanitizes href, src, and sensitive textContent while preserving safe relative paths', () => {
+    const nodes = new Map<string, CanvasNode>([
+      ['link-unsafe', createMockNode('link-unsafe', {
+        name: 'Unsafe Link',
+        type: 'a',
+        textContent: 'Preview data:image/png;base64,AAAA and blob:https://app.test/123',
+        attrs: {
+          href: 'https://user:pass@example.com/p?token=123#hash',
+          src: 'data:image/png;base64,BBBB',
+        },
+      })],
+      ['link-safe', createMockNode('link-safe', {
+        name: 'Safe Link',
+        type: 'a',
+        textContent: 'Read docs',
+        attrs: {
+          href: '/docs#intro',
+          src: '/images/hero.png',
+        },
+      })],
+      ['link-js', createMockNode('link-js', {
+        name: 'JS Link',
+        type: 'a',
+        textContent: 'Token: Bearer eyJhbGciOiJIUzI1NiJ9.abcdef1234567890',
+        attrs: {
+          href: 'javascript:alert(1)',
+          src: 'blob:https://app.test/999',
+        },
+      })],
+    ]);
+
+    const unsafeRef = buildMcpReference({
+      activeFilePath: 'app/page.client.tsx',
+      targetNodeId: 'link-unsafe',
+      nodes,
+    });
+    expect(unsafeRef.href).toBe('https://example.com/p');
+    expect(unsafeRef.src).toBe('[redacted]');
+    expect(unsafeRef.textContent).not.toContain('base64,AAAA');
+    expect(unsafeRef.textContent).not.toContain('blob:https://app.test/123');
+    expect(unsafeRef.textContent).toContain('[redacted]');
+
+    const safeRef = buildMcpReference({
+      activeFilePath: 'app/page.client.tsx',
+      targetNodeId: 'link-safe',
+      nodes,
+    });
+    expect(safeRef.href).toBe('/docs#intro');
+    expect(safeRef.src).toBe('/images/hero.png');
+    expect(safeRef.textContent).toBe('Read docs');
+
+    const multiRef = buildMcpReference({
+      activeFilePath: 'app/page.client.tsx',
+      selectedIds: ['link-unsafe', 'link-js'],
+      nodes,
+    });
+    expect(multiRef.nodes?.[0].href).toBe('https://example.com/p');
+    expect(multiRef.nodes?.[0].src).toBe('[redacted]');
+    expect(multiRef.nodes?.[1].href).toBe('[redacted]');
+    expect(multiRef.nodes?.[1].src).toBe('[redacted]');
+    expect(multiRef.nodes?.[1].textContent).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+  });
 });

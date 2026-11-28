@@ -1,6 +1,7 @@
 // mcp-reference.ts — Helpers to build and format element reference metadata for MCP AI agents.
 import type { CanvasNode } from '@/code/parsing/parser';
 import { isComponentFilePath } from '@/code/project/active-file-store';
+import { sanitizeTracePayload, sanitizeUrlAttribute } from '@/shared/evidence-sanitize';
 
 /** Subset of computed CSS properties useful to an AI agent when inline styles
  *  alone omit inherited colors, typography, or layout context. */
@@ -106,9 +107,10 @@ export interface McpReference {
 
 function sanitizeText(txt?: string | null): string | undefined {
   if (!txt) return undefined;
-  const clean = txt.trim().replace(/\s+/g, ' ');
-  if (!clean) return undefined;
-  return clean.length > 80 ? clean.slice(0, 77) + '...' : clean;
+  const collapsed = txt.trim().replace(/\s+/g, ' ');
+  if (!collapsed) return undefined;
+  const clean = sanitizeTracePayload(collapsed, 80);
+  return typeof clean === 'string' && clean ? clean : undefined;
 }
 
 function roundRect(raw: { x: number; y: number; width: number; height: number } | null | undefined): McpRect | undefined {
@@ -225,8 +227,14 @@ function populateCommonNodeFields(
   if (node.isMotionElement) target.isMotionElement = true;
   const text = sanitizeText(node.textContent);
   if (text) target.textContent = text;
-  if (node.attrs?.href) target.href = node.attrs.href;
-  if (node.attrs?.src) target.src = node.attrs.src;
+  if (node.attrs?.href) {
+    const href = sanitizeUrlAttribute(String(node.attrs.href));
+    if (href) target.href = href;
+  }
+  if (node.attrs?.src) {
+    const src = sanitizeUrlAttribute(String(node.attrs.src));
+    if (src) target.src = src;
+  }
   const rect = safeGetRect(opts, target.nodeId);
   if (rect) target.rect = rect;
   const styles = cleanInlineStyles(node.styles);

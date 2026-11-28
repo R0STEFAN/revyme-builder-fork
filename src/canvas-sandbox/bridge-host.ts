@@ -1168,6 +1168,7 @@ export class PostMessageBridge implements CanvasBridge {
           case 'fn':     trace.fn(cat, event.data); break;
           case 'dom':    trace.dom(cat, event.data); break;
           case 'state':  trace.state(cat, event.data); break;
+          case 'warn':   trace.warn(cat, event.data); break;
           case 'error':  trace.error(cat, event.data); break;
         }
         break;

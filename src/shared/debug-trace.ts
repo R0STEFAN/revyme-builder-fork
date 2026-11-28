@@ -17,6 +17,8 @@
 // Zero-cost when disabled:
 //   trace.enabled = false  → all methods become no-ops
 
+import { sanitizeTracePayload } from './evidence-sanitize';
+
 export interface TraceEntry {
   ts: number;              // timestamp (ms since page load)
   type: 'action' | 'fn' | 'before' | 'after' | 'dom' | 'error' | 'state' | 'warn';
@@ -306,7 +308,7 @@ class DebugTrace {
     // Ferry to parent when running inside the sandbox iframe so iframe-side
     // events land in the parent's unified timeline. Skip 'before'/'after'
     // pairs — those are local helpers that don't survive serialization.
-    if (typeof window !== 'undefined' && window.parent !== window && (type === 'action' || type === 'fn' || type === 'dom' || type === 'error' || type === 'state')) {
+    if (typeof window !== 'undefined' && window.parent !== window && (type === 'action' || type === 'fn' || type === 'dom' || type === 'error' || type === 'state' || type === 'warn')) {
       try {
         window.parent.postMessage(
           { __sandbox: true, payload: { type: 'traceEvent', traceType: type, category, data: entry.data } },
@@ -318,50 +320,9 @@ class DebugTrace {
     }
   }
 
-  /** Deep-clone data to prevent mutation after recording */
+  /** Deep-clone and sanitize data to prevent mutation or secret/URI leakage after recording */
   private snapshot(value: any): any {
-    if (value === null || value === undefined) return value;
-    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value;
-
-    // Don't clone DOM elements — just record their ID
-    if (typeof HTMLElement !== 'undefined' && value instanceof HTMLElement) {
-      return `<${value.tagName.toLowerCase()} data-node-id="${value.getAttribute('data-node-id') || '?'}">`;
-    }
-
-    // Don't clone Maps — convert to object
-    if (value instanceof Map) {
-      const obj: Record<string, any> = {};
-      for (const [k, v] of value) obj[k] = this.snapshot(v);
-      return obj;
-    }
-
-    // Don't clone Sets — convert to array
-    if (value instanceof Set) return [...value];
-
-    // FAST PATH: a flat object of primitives is the overwhelmingly common trace
-    // payload ({ nodeId, vpId, count, … }). A JSON round-trip for those cost a
-    // full serialize+parse PER TRACE CALL — with ~1,000 events per undo on a
-    // vector-heavy page (482 of them one-per-SVG-node) that was a dominant
-    // share of the keystroke ("undo super slow with all those svg",
-    // 2026-08-07). A shallow copy is equivalent for this shape and ~free.
-    if (Object.getPrototypeOf(value) === Object.prototype) {
-      const out: Record<string, any> = {};
-      let flat = true;
-      for (const k in value) {
-        const v = (value as Record<string, any>)[k];
-        const t = typeof v;
-        if (v === null || t === 'string' || t === 'number' || t === 'boolean' || t === 'undefined') {
-          out[k] = v;
-        } else { flat = false; break; }
-      }
-      if (flat) return out;
-    }
-
-    try {
-      return JSON.parse(JSON.stringify(value));
-    } catch {
-      return String(value);
-    }
+    return sanitizeTracePayload(value);
   }
 
   /** Truncate long strings */

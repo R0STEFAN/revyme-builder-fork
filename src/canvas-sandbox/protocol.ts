@@ -123,7 +123,7 @@ export type SandboxEvent =
   // Trace event from iframe — bridged into parent's trace buffer for diagnostics.
   // Iframe has its own debug-trace instance; this ferries entries across so both
   // sides land in one timeline. Type mirrors TraceEntry['type'].
-  | { type: 'traceEvent'; traceType: 'action' | 'fn' | 'dom' | 'error' | 'state'; category: string; data?: any }
+  | { type: 'traceEvent'; traceType: 'action' | 'fn' | 'dom' | 'error' | 'state' | 'warn'; category: string; data?: any }
   // ─── Text editing (TipTap lives inside sandbox) ──────────────────────────
   // Selection-state snapshot computed on every TipTap transaction. The parent's
   // toolbar reads this instead of walking editor state directly (which it
