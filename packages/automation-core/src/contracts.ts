@@ -70,6 +70,7 @@ export interface Receipt {
 
 export type OperationKind = 'read' | 'mutation' | 'observation' | 'service';
 export type OperationEnvironment = 'headless' | 'browser' | 'service';
+export type ScopePolicy = 'project-bound' | 'branch-bound' | 'global';
 
 export interface OperationContext {
   createId(kind?: string): string;
@@ -87,6 +88,7 @@ export interface Operation<I = unknown, O = unknown> {
   kind: OperationKind;
   permit: string;
   environment: OperationEnvironment;
+  scopePolicy?: ScopePolicy;
   ownerTask: string;
   execute(snapshot: Snapshot, input: I, context: OperationContext): Promise<O>;
 }

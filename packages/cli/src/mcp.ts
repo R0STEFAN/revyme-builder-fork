@@ -13,13 +13,99 @@ import * as path from 'node:path';
 import { createRequire as createNodeRequire } from 'node:module';
 import { z } from 'zod';
 import { defaultRegistry, createIdFactory } from '@revyme/automation-core';
-import type { OperationContext, Scope } from '@revyme/automation-core';
+import type { Operation, OperationContext, Scope, ScopePolicy } from '@revyme/automation-core';
 import type { AutomationClient } from './client';
+import { loadConfig } from './config';
 import type { ProjectConfig } from './config';
 
 const DEFAULT_MCP_BRIDGE_URL = 'http://127.0.0.1:8082';
 const DEFAULT_PREVIEW_URL = 'http://localhost:5175';
 const DEFAULT_BUILDER_URL = 'http://localhost:3333';
+const WRAPPER_ARG_KEYS = ['projectId', 'branchId', 'filePath', 'dryRun', 'headless'] as const;
+const BRIDGE_BACKED_TOOLS = new Set(['observe.screenshot', 'observe.audit', 'observe.viewportSummary']);
+
+function resolveBridgeUrl(customUrl?: string): string {
+  return (
+    customUrl ||
+    process.env.REVYME_MCP_BRIDGE_URL ||
+    process.env.VITE_AI_SERVICE_URL ||
+    DEFAULT_MCP_BRIDGE_URL
+  ).replace(/\/+$/, '');
+}
+
+/**
+ * Strip MCP wrapper fields from raw tool arguments unless the target
+ * operation schema explicitly declares them on its Zod v4 `.shape`.
+ */
+export function sanitizeWrapperArgs(
+  rawArgs: Record<string, unknown>,
+  inputSchema: unknown
+): Record<string, unknown> {
+  const shape = (inputSchema as { shape?: Record<string, unknown> } | undefined)?.shape;
+  const cleaned = { ...rawArgs };
+  for (const key of WRAPPER_ARG_KEYS) {
+    if (!shape || !Object.prototype.hasOwnProperty.call(shape, key)) {
+      delete cleaned[key];
+    }
+  }
+  return cleaned;
+}
+
+/**
+ * Resolve execution scope dynamically against `.revymelocal/automation.json`
+ * (or an explicit static config override when provided without `dynamicConfig`).
+ */
+export function resolveCallScope(
+  rawArgs: Record<string, unknown>,
+  op: Pick<Operation, 'category' | 'scopePolicy'>,
+  cwd: string,
+  configOverride?: ProjectConfig
+): Scope {
+  const effectiveConfig = configOverride ?? loadConfig(cwd);
+  const policy: ScopePolicy = op.scopePolicy ?? (op.category === 'meta' ? 'global' : 'branch-bound');
+
+  const rawProjectId =
+    typeof rawArgs.projectId === 'string' && rawArgs.projectId.trim()
+      ? rawArgs.projectId.trim()
+      : undefined;
+  const rawBranchId =
+    typeof rawArgs.branchId === 'string' && rawArgs.branchId.trim()
+      ? rawArgs.branchId.trim()
+      : undefined;
+
+  const projectId =
+    rawProjectId ||
+    effectiveConfig.projectId ||
+    (configOverride ? process.env.REVYME_PROJECT_ID : undefined) ||
+    (policy === 'global' ? 'meta-project' : undefined);
+
+  if (policy !== 'global' && !projectId) {
+    throw new Error(
+      'MISSING_PROJECT_ID: projectId is required. Provide it as an argument, in .revymelocal/automation.json, or via REVYME_PROJECT_ID.'
+    );
+  }
+
+  const branchId =
+    policy === 'project-bound'
+      ? 'main'
+      : rawBranchId ||
+        effectiveConfig.branchId ||
+        (configOverride ? process.env.REVYME_BRANCH_ID : undefined) ||
+        'main';
+
+  const scopeFilePath =
+    (typeof rawArgs.filePath === 'string' && rawArgs.filePath) ||
+    (typeof rawArgs.targetFile === 'string' && rawArgs.targetFile) ||
+    (typeof rawArgs.componentFile === 'string' && rawArgs.componentFile) ||
+    (typeof rawArgs.sourceFile === 'string' && rawArgs.sourceFile) ||
+    undefined;
+
+  return {
+    projectId: projectId || 'meta-project',
+    branchId,
+    ...(scopeFilePath ? { filePath: scopeFilePath } : {}),
+  };
+}
 
 function sanitizeFileSegment(value: string): string {
   return value.replace(/[^a-zA-Z0-9._-]+/g, '_') || 'item';
@@ -190,12 +276,7 @@ export function createBridgeScreenshotService(
   customUrl?: string,
   deps?: { launchBrowser?: () => Promise<any> }
 ) {
-  const bridgeUrl = (
-    customUrl ||
-    process.env.REVYME_MCP_BRIDGE_URL ||
-    process.env.VITE_AI_SERVICE_URL ||
-    DEFAULT_MCP_BRIDGE_URL
-  ).replace(/\/+$/, '');
+  const bridgeUrl = resolveBridgeUrl(customUrl);
 
   return {
     async captureScreenshot({ snapshot, revision, filePath: requestedFilePath, viewport, nodeId, format, pixelRatio, backgroundColor, headless }: any) {
@@ -320,12 +401,8 @@ export function createBridgeScreenshotService(
   };
 }
 
-function createBridgeAuditSnapshotService() {
-  const bridgeUrl = (
-    process.env.REVYME_MCP_BRIDGE_URL ||
-    process.env.VITE_AI_SERVICE_URL ||
-    DEFAULT_MCP_BRIDGE_URL
-  ).replace(/\/+$/, '');
+function createBridgeAuditSnapshotService(customUrl?: string) {
+  const bridgeUrl = resolveBridgeUrl(customUrl);
 
   return {
     async getSnapshot({ projectId, branchId, filePath, revision, viewport, properties, nodeIds }: {
@@ -371,8 +448,35 @@ function createBridgeAuditSnapshotService() {
 export interface McpServerOptions {
   client: AutomationClient;
   config?: ProjectConfig;
+  cwd?: string;
+  dynamicConfig?: boolean;
+  bridgeUrl?: string;
   name?: string;
   version?: string;
+}
+
+function formatMcpError(
+  code: string,
+  message: string,
+  issues: Array<{ code: string; path: Array<string | number>; message: string }>
+): { isError: true; content: Array<{ type: 'text'; text: string }> } {
+  return {
+    isError: true,
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify(
+          {
+            ok: false,
+            error: { code, message, issues },
+            meta: { commitStatus: 'not_committed', revision: 0 },
+          },
+          null,
+          2
+        ),
+      },
+    ],
+  };
 }
 
 export function stripJsonSchemaMeta<T = unknown>(value: T): T {
@@ -478,92 +582,69 @@ export function createMcpServer(options: McpServerOptions): Server {
     const op = defaultRegistry.get(toolName);
     if (!op) {
       const suggestions = defaultRegistry.findNearMatches(toolName);
-      return {
-        isError: true,
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(
-              {
-                ok: false,
-                error: {
-                  code: 'UNKNOWN_OPERATION',
-                  message: `Tool "${toolName}" is not registered. Did you mean: ${suggestions.join(', ')}?`,
-                  issues: [{ code: 'UNKNOWN_OPERATION', path: [], message: `Unknown tool "${toolName}"` }],
-                },
-                meta: {
-                  commitStatus: 'not_committed',
-                  revision: 0,
-                },
-              },
-              null,
-              2
-            ),
-          },
-        ],
-      };
+      return formatMcpError(
+        'UNKNOWN_OPERATION',
+        `Tool "${toolName}" is not registered. Did you mean: ${suggestions.join(', ')}?`,
+        [{ code: 'UNKNOWN_OPERATION', path: [], message: `Unknown tool "${toolName}"` }],
+      );
     }
 
-    const projectId =
-      (typeof rawArgs.projectId === 'string' && rawArgs.projectId) ||
-      config?.projectId ||
-      process.env.REVYME_PROJECT_ID;
+    const useDynamicConfig = !options.config || options.dynamicConfig === true;
+    const effectiveCwd = options.cwd || config?.projectDir || process.cwd();
 
-    const branchId =
-      (typeof rawArgs.branchId === 'string' && rawArgs.branchId) ||
-      config?.branchId ||
-      process.env.REVYME_BRANCH_ID ||
-      'main';
-
-    if (op.category !== 'meta' && !projectId) {
-      return {
-        isError: true,
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(
-              {
-                ok: false,
-                error: {
-                  code: 'MISSING_PROJECT_ID',
-                  message: `projectId is required to execute "${toolName}". Provide it as an argument, in .revymelocal/automation.json, or via REVYME_PROJECT_ID.`,
-                  issues: [{ code: 'MISSING_PROJECT_ID', path: ['projectId'], message: 'Missing project ID' }],
-                },
-                meta: {
-                  commitStatus: 'not_committed',
-                  revision: 0,
-                },
-              },
-              null,
-              2
-            ),
-          },
-        ],
-      };
+    let scope: Scope;
+    try {
+      scope = resolveCallScope(rawArgs, op, effectiveCwd, useDynamicConfig ? undefined : config);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.startsWith('MISSING_PROJECT_ID')) {
+        return formatMcpError(
+          'MISSING_PROJECT_ID',
+          `projectId is required to execute "${toolName}". Provide it as an argument, in .revymelocal/automation.json, or via REVYME_PROJECT_ID.`,
+          [{ code: 'MISSING_PROJECT_ID', path: ['projectId'], message: 'Missing project ID' }],
+        );
+      }
+      throw err;
     }
 
-    // Scope participates in the plan hash. Document-oriented operations use
-    // several schema names; retain the target path before preparing a plan so
-    // the client and commit service hash the same scope.
-    const scopeFilePath =
-      (typeof rawArgs.filePath === 'string' && rawArgs.filePath) ||
-      (typeof rawArgs.targetFile === 'string' && rawArgs.targetFile) ||
-      (typeof rawArgs.componentFile === 'string' && rawArgs.componentFile) ||
-      (typeof rawArgs.sourceFile === 'string' && rawArgs.sourceFile) ||
-      undefined;
-    const scope: Scope = {
-      projectId: projectId || 'meta-project',
-      branchId,
-      ...(scopeFilePath ? { filePath: scopeFilePath } : {}),
-    };
+    if ((BRIDGE_BACKED_TOOLS.has(op.name) || op.environment === 'browser') && !rawArgs.headless) {
+      const bridgeStatusUrl = resolveBridgeUrl(options.bridgeUrl);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1_500);
+      try {
+        const statusRes = await fetch(`${bridgeStatusUrl}/api/mcp/status`, {
+          method: 'GET',
+          signal: controller.signal,
+        });
+        if (statusRes.ok) {
+          const statusJson = (await statusRes.json().catch(() => null)) as {
+            activeTabsInfo?: Array<{ websiteId?: string; role?: string }>;
+          } | null;
+          const activeTabsInfo = Array.isArray(statusJson?.activeTabsInfo) ? statusJson.activeTabsInfo : [];
+          if (activeTabsInfo.length > 0 && !activeTabsInfo.some((tab) => tab.websiteId === scope.projectId)) {
+            const activeIds = activeTabsInfo.map((t) => t.websiteId).filter(Boolean).join(', ');
+            return formatMcpError(
+              'SCOPE_AMBIGUOUS',
+              `Active browser canvas tab(s) belong to project [${activeIds}] while "${toolName}" targets "${scope.projectId}". Open the matching project tab or pass headless: true.`,
+              [
+                {
+                  code: 'SCOPE_AMBIGUOUS',
+                  path: ['projectId'],
+                  message: `Active tabs (${activeIds}) do not match target project "${scope.projectId}"`,
+                },
+              ],
+            );
+          }
+        }
+      } catch {
+        // Bridge unreachable — fall back to headless / downstream error handling
+      } finally {
+        clearTimeout(timer);
+      }
+    }
 
     const dryRun = Boolean(rawArgs.dryRun);
-
-    // Strip tool wrapper fields from operation input if not part of its schema
-    const opInput = { ...rawArgs };
-    if (!('projectId' in (op.inputSchema as any))) delete opInput.projectId;
-    if (!('branchId' in (op.inputSchema as any))) delete opInput.branchId;
-    if (!('dryRun' in (op.inputSchema as any))) delete opInput.dryRun;
+    const opInput = sanitizeWrapperArgs(rawArgs, op.inputSchema);
 
     // Progress reporting helper
     const progressToken = (extra as any)?._meta?.progressToken;
@@ -586,8 +667,8 @@ export function createMcpServer(options: McpServerOptions): Server {
       signal: extra.signal || new AbortController().signal,
       trace,
       adapters: {
-        screenshotService: createBridgeScreenshotService(),
-        auditSnapshotService: createBridgeAuditSnapshotService(),
+        screenshotService: createBridgeScreenshotService(options.bridgeUrl),
+        auditSnapshotService: createBridgeAuditSnapshotService(options.bridgeUrl),
       },
     };
 

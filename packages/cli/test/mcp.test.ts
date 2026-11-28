@@ -183,19 +183,32 @@ function getTextContent(res: any, index = 0): string {
 
   it('captures screenshots through the active editor bridge adapter', async () => {
     const dataUrl = 'data:image/png;base64,aGVsbG8=';
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url.endsWith('/api/mcp/status')) {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            activeTabs: 1,
+            pendingRequests: 0,
+            activeTabsInfo: [{ websiteId: 'test-default-proj', role: 'canvas' }],
+          }),
+        } as any;
+      }
+      return {
         ok: true,
-        result: {
-          available: true,
-          status: 'ready',
-          dataUrl,
-          width: 640,
-          height: 480,
-          waitedMs: 24,
-        },
-      }),
+        json: async () => ({
+          ok: true,
+          result: {
+            available: true,
+            status: 'ready',
+            dataUrl,
+            width: 640,
+            height: 480,
+            waitedMs: 24,
+          },
+        }),
+      } as any;
     });
     vi.stubGlobal('fetch', fetchMock);
 
@@ -233,8 +246,9 @@ function getTextContent(res: any, index = 0): string {
     const payload = JSON.parse(getTextContent(res));
     expect(payload.data.available).toBe(true);
     expect(payload.data.primary.dataUrl).toBe(dataUrl);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, request] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][0]).toBe('http://127.0.0.1:8082/api/mcp/status');
+    const [url, request] = fetchMock.mock.calls[1] as [string, RequestInit];
     expect(url).toBe('http://127.0.0.1:8082/rpc');
     expect(JSON.parse(String(request.body))).toEqual({
       method: 'captureScreenshot',
@@ -297,29 +311,42 @@ function getTextContent(res: any, index = 0): string {
   });
 
   it('collects audit measurements from the active Builder canvas', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url.endsWith('/api/mcp/status')) {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            activeTabs: 1,
+            pendingRequests: 0,
+            activeTabsInfo: [{ websiteId: 'test-default-proj', role: 'canvas' }],
+          }),
+        } as any;
+      }
+      return {
         ok: true,
-        result: {
-          status: 'ready',
-          reason: 'Measured from the active Builder canvas.',
-          nodes: [
-            { id: 'root', parentId: null, children: ['cta-btn'], text: '', rect: { x: 0, y: 0, width: 1200, height: 900 }, computed: {} },
-            { id: 'cta-btn', parentId: 'root', children: [], text: 'Go', rect: { x: 20, y: 20, width: 120, height: 48 }, computed: { color: '#fff', backgroundColor: '#000', fontSize: '16px' } },
-          ],
-          epoch: {
-            renderSeq: 4,
-            projectVersionAtFill: 3,
-            projectVersionNow: 3,
-            stale: false,
-            withRect: 2,
-            total: 2,
-            unmeasured: [],
-            unmeasuredTotal: 0,
+        json: async () => ({
+          ok: true,
+          result: {
+            status: 'ready',
+            reason: 'Measured from the active Builder canvas.',
+            nodes: [
+              { id: 'root', parentId: null, children: ['cta-btn'], text: '', rect: { x: 0, y: 0, width: 1200, height: 900 }, computed: {} },
+              { id: 'cta-btn', parentId: 'root', children: [], text: 'Go', rect: { x: 20, y: 20, width: 120, height: 48 }, computed: { color: '#fff', backgroundColor: '#000', fontSize: '16px' } },
+            ],
+            epoch: {
+              renderSeq: 4,
+              projectVersionAtFill: 3,
+              projectVersionNow: 3,
+              stale: false,
+              withRect: 2,
+              total: 2,
+              unmeasured: [],
+              unmeasuredTotal: 0,
+            },
           },
-        },
-      }),
+        }),
+      } as any;
     });
     vi.stubGlobal('fetch', fetchMock);
 
@@ -347,8 +374,9 @@ function getTextContent(res: any, index = 0): string {
     const payload = JSON.parse(getTextContent(res));
     expect(payload.data.status).toBe('ready');
     expect(payload.data.stats.touchTargetsChecked).toBe(1);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, request] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][0]).toBe('http://127.0.0.1:8082/api/mcp/status');
+    const [url, request] = fetchMock.mock.calls[1] as [string, RequestInit];
     expect(url).toBe('http://127.0.0.1:8082/rpc');
     expect(JSON.parse(String(request.body))).toEqual({
       method: 'observeAuditSnapshot',

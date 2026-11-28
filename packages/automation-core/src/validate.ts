@@ -50,7 +50,11 @@ export function validatePlan(snapshot: Snapshot, plan: Plan): { ok: boolean; iss
   if (calculatedPlanHash !== plan.planHash) {
     issues.push({ code: 'PLAN_HASH_MISMATCH', path: ['planHash'], message: `Plan bytes do not match planHash (received ${plan.planHash}, calculated ${calculatedPlanHash})` });
   }
-  if (plan.scope.projectId !== snapshot.scope.projectId || plan.scope.branchId !== snapshot.scope.branchId) {
+  if (
+    plan.scope.projectId !== snapshot.scope.projectId ||
+    plan.scope.branchId !== snapshot.scope.branchId ||
+    (plan.scope.filePath && snapshot.scope.filePath && plan.scope.filePath !== snapshot.scope.filePath)
+  ) {
     issues.push({ code: 'SCOPE_MISMATCH', path: ['scope'], message: 'Plan scope does not match snapshot' });
   }
   if (plan.projectAction) {

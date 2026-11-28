@@ -372,7 +372,40 @@ describe('McpBridge', () => {
 
       expect(res.statusCode).toBe(200);
       const parsed = JSON.parse(res.writtenData.join(''));
-      expect(parsed).toEqual({ ok: true, activeTabs: 0, pendingRequests: 0 });
+      expect(parsed).toEqual({ ok: true, activeTabs: 0, pendingRequests: 0, activeTabsInfo: [] });
+    });
+
+    it('tracks active canvas tabs in getActiveCanvasTabs() and /api/mcp/status while excluding dashboard and closed tabs', async () => {
+      const canvasA = createMockReqRes({ method: 'GET', url: '/bridge/events?websiteId=site-a' });
+      const dashboard = createMockReqRes({ method: 'GET', url: '/bridge/events?role=dashboard' });
+      const canvasB = createMockReqRes({ method: 'GET', url: '/bridge/events?websiteId=site-b&role=canvas' });
+      bridge.handleEventsStream(canvasA.req, canvasA.res);
+      bridge.handleEventsStream(dashboard.req, dashboard.res);
+      bridge.handleEventsStream(canvasB.req, canvasB.res);
+
+      expect(bridge.getActiveCanvasTabs()).toEqual([
+        { websiteId: 'site-a', role: 'canvas' },
+        { websiteId: 'site-b', role: 'canvas' },
+      ]);
+
+      const middleware = bridge.middleware();
+      const { req, res } = createMockReqRes({ method: 'GET', url: '/api/mcp/status' });
+      await middleware(req, res, vi.fn());
+      expect(JSON.parse(res.writtenData.join(''))).toEqual({
+        ok: true,
+        activeTabs: 3,
+        pendingRequests: 0,
+        activeTabsInfo: [
+          { websiteId: 'site-a', role: 'canvas' },
+          { websiteId: 'site-b', role: 'canvas' },
+        ],
+      });
+
+      canvasA.res.emit('close');
+      expect(bridge.getActiveCanvasTabs()).toEqual([{ websiteId: 'site-b', role: 'canvas' }]);
+      dashboard.res.emit('close');
+      canvasB.req.emit('aborted');
+      expect(bridge.getActiveCanvasTabs()).toEqual([]);
     });
 
     it('handles /rpc endpoint dispatching to editor', async () => {

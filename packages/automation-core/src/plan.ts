@@ -108,8 +108,18 @@ export const workflowBatchOperation: Operation<
           `BATCH_PROJECT_MISMATCH: step ${i} (${step.tool}) targets project "${stepProjectId}" but the batch scope is "${snapshot.scope.projectId}". Pass projectId at the top level of workflow.batch instead.`
         );
       }
+      const stepBranchId =
+        step.input && typeof step.input.branchId === 'string'
+          ? step.input.branchId
+          : undefined;
+      if (stepBranchId && stepBranchId !== snapshot.scope.branchId) {
+        throw new Error(
+          `BATCH_BRANCH_MISMATCH: step ${i} (${step.tool}) targets branch "${stepBranchId}" but the batch scope is "${snapshot.scope.branchId}". Pass branchId at the top level of workflow.batch instead.`
+        );
+      }
       const stepInput = { ...step.input };
       delete stepInput.projectId; // scope already carries the project id
+      delete stepInput.branchId; // scope already carries the branch id
       const res = await prepareOperation(currentSnapshot, step.tool, stepInput, context);
 
       if (!res.ok) {

@@ -543,6 +543,7 @@ describe('selfHostApiPlugin - Local Server REST API', () => {
         ok: true,
         activeTabs: expect.any(Number),
         pendingRequests: expect.any(Number),
+        activeTabsInfo: expect.any(Array),
       });
     });
 

@@ -58,10 +58,14 @@ export interface McpBridgeOptions {
   requestTimeoutMs?: number;
 }
 
+export interface ActiveCanvasTab {
+  websiteId: string;
+  role: string;
+}
+
 export class McpBridge {
   private sseClients = new Set<http.ServerResponse>();
-  private clientRoles = new WeakMap<http.ServerResponse, string>();
-  private clientWebsiteIds = new WeakMap<http.ServerResponse, string>();
+  private clientMeta = new Map<http.ServerResponse, { role: string; websiteId?: string }>();
   private pendingRequests = new Map<string | number, PendingRequest>();
   private reqSeq = 0;
   private httpServer: http.Server | null = null;
@@ -88,18 +92,29 @@ export class McpBridge {
     return this.pendingRequests.size;
   }
 
+  public getActiveCanvasTabs(): ActiveCanvasTab[] {
+    const tabs: ActiveCanvasTab[] = [];
+    for (const client of this.sseClients) {
+      const meta = this.clientMeta.get(client);
+      if (meta && meta.role !== 'dashboard' && meta.websiteId) {
+        tabs.push({ websiteId: meta.websiteId, role: meta.role });
+      }
+    }
+    return tabs;
+  }
+
   /**
    * Dispatch an RPC method to the connected browser editor via SSE
    */
   public async sendToEditor(method: string, params: any = {}, timeoutMs?: number): Promise<any> {
     const targetWebsiteId = typeof params?.projectId === 'string' ? params.projectId : null;
-    const matchingCanvasClients = () => Array.from(this.sseClients).filter(
-      (c) => this.clientRoles.get(c) !== 'dashboard' &&
-        (!targetWebsiteId || this.clientWebsiteIds.get(c) === targetWebsiteId)
-    );
+    const matchingCanvasClients = () => Array.from(this.sseClients).filter((c) => {
+      const meta = this.clientMeta.get(c);
+      return meta?.role !== 'dashboard' && (!targetWebsiteId || meta?.websiteId === targetWebsiteId);
+    });
     let canvasClients = matchingCanvasClients();
     const dashboardClients = Array.from(this.sseClients).filter(
-      (c) => this.clientRoles.get(c) === 'dashboard'
+      (c) => this.clientMeta.get(c)?.role === 'dashboard'
     );
 
     // If no canvas tab is connected but a dashboard tab is open, ask it to navigate to the builder
@@ -202,10 +217,10 @@ export class McpBridge {
     { ok: true; result: any } | { ok: false; error: string }
   >> {
     const targetWebsiteId = typeof params?.projectId === 'string' ? params.projectId : null;
-    const clients = Array.from(this.sseClients).filter((client) =>
-      this.clientRoles.get(client) !== 'dashboard' &&
-      (!targetWebsiteId || this.clientWebsiteIds.get(client) === targetWebsiteId)
-    );
+    const clients = Array.from(this.sseClients).filter((client) => {
+      const meta = this.clientMeta.get(client);
+      return meta?.role !== 'dashboard' && (!targetWebsiteId || meta?.websiteId === targetWebsiteId);
+    });
 
     if (clients.length === 0) {
       if (targetWebsiteId) {
@@ -300,9 +315,8 @@ export class McpBridge {
 
     const url = new URL(req.url || '/', 'http://localhost');
     const role = url.searchParams.get('role') || 'canvas';
-    this.clientRoles.set(res, role);
-    const websiteId = url.searchParams.get('websiteId');
-    if (websiteId) this.clientWebsiteIds.set(res, websiteId);
+    const websiteId = url.searchParams.get('websiteId') || undefined;
+    this.clientMeta.set(res, { role, ...(websiteId ? { websiteId } : {}) });
     this.sseClients.add(res);
     console.error(`[Revyme Bridge] Editor tab (${role}) connected via SSE. Active tabs: ${this.sseClients.size}`);
 
@@ -320,6 +334,7 @@ export class McpBridge {
       disconnected = true;
       clearInterval(keepAlive);
       this.sseClients.delete(res);
+      this.clientMeta.delete(res);
       console.error(`[Revyme Bridge] Editor tab disconnected. Remaining: ${this.sseClients.size}`);
     };
 
@@ -407,6 +422,7 @@ export class McpBridge {
       ok: true,
       activeTabs: this.sseClients.size,
       pendingRequests: this.pendingRequests.size,
+      activeTabsInfo: this.getActiveCanvasTabs(),
     }));
   }
 

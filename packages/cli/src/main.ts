@@ -236,7 +236,7 @@ EXAMPLES:
   if (firstArg === 'mcp') {
     const config = loadConfig();
     const client = new AutomationClient({ apiUrl: config.apiUrl });
-    await startStdioServer({ client, config });
+    await startStdioServer({ client, config, cwd: process.cwd(), dynamicConfig: true });
     return 0;
   }
 
