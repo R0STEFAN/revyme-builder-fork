@@ -254,7 +254,10 @@ export const stylesSetOperation: Operation<
       preserveTransitions: Boolean(input.pseudo),
     });
     const { path, code } = getTargetFile(snapshot, input.filePath);
-    const { effectiveNodeId } = resolveTargetNode(parseJSXToNodes(code), input.nodeId);
+    const { node, effectiveNodeId } = resolveTargetNode(parseJSXToNodes(code), input.nodeId);
+    if (!node) {
+      throw new Error(`NODE_NOT_FOUND: Node "${input.nodeId}" not found in source`);
+    }
     let nextCode = code;
 
     if (input.variantName) {
@@ -314,7 +317,10 @@ export const stylesRemoveOperation: Operation<
   }),
   async execute(snapshot, input) {
     const { path, code } = getTargetFile(snapshot, input.filePath);
-    const { effectiveNodeId } = resolveTargetNode(parseJSXToNodes(code), input.nodeId);
+    const { node, effectiveNodeId } = resolveTargetNode(parseJSXToNodes(code), input.nodeId);
+    if (!node) {
+      throw new Error(`NODE_NOT_FOUND: Node "${input.nodeId}" not found in source`);
+    }
     let nextCode = code;
 
     // Invariant 3: empty string deletes property
