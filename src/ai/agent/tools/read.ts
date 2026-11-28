@@ -548,6 +548,7 @@ export function resolveViewportQuery(
   interactingId: string,
   widths: Record<string, number>,
 ): ResolvedViewport {
+  const activeId = interactingId || 'desktop';
   if (typeof raw === 'number' || (typeof raw === 'string' && /^\d+$/.test(raw.trim()))) {
     const px = Number(typeof raw === 'string' ? raw.trim() : raw);
     const match = viewportIdForWidth(px, widths);
@@ -556,9 +557,12 @@ export function resolveViewportQuery(
   }
   if (typeof raw === 'string' && raw.trim() !== '') {
     const id = raw.trim();
+    if (id.toLowerCase() === 'active') {
+      return { id: activeId, width: widths[activeId] ?? null };
+    }
     return { id, width: widths[id] ?? null };
   }
-  return { id: interactingId, width: widths[interactingId] ?? null };
+  return { id: activeId, width: widths[activeId] ?? null };
 }
 
 /** Store-backed resolver for every layout observation tool. */
@@ -566,7 +570,7 @@ export function resolveViewportArgs(raw: unknown): ResolvedViewport {
   // Named and measured at the DRAWN width (a start-model breakpoint's start); its stored end
   // names the same viewport.
   const drawn = drawnViewportWidths();
-  const hit = resolveViewportQuery(raw, store.get(interactingViewportIdAtom), drawn);
+  const hit = resolveViewportQuery(raw, store.get(interactingViewportIdAtom) || 'desktop', drawn);
   if (hit.width !== null || !(typeof raw === 'number' || (typeof raw === 'string' && /^\d+$/.test(raw.trim())))) return hit;
   const byEnd = viewportIdForWidth(Number(String(raw).trim()), store.get(viewportWidthsAtom));
   return byEnd ? { id: byEnd.id, width: drawn[byEnd.id] ?? byEnd.width } : hit;

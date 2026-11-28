@@ -7,6 +7,7 @@
 // loads.
 
 import { trace } from '@/shared/debug-trace';
+import type { CaptureSetupState } from '@/canvas-sandbox/sandbox/visual-settle';
 
 // ─── Bridge Interface ──────────────────────────────────────────────────────
 // Methods that read or write canvas DOM. Sync read methods are served from
@@ -61,7 +62,7 @@ export interface CanvasBridge {
   captureElement?(
     nodeId: string,
     vpPrefix: string,
-    opts: { format: 'png' | 'jpeg' | 'svg'; pixelRatio: number; backgroundColor?: string },
+    opts: { format: 'png' | 'jpeg' | 'svg'; pixelRatio: number; backgroundColor?: string; setupState?: CaptureSetupState },
   ): Promise<string | null>;
 
   /** Get container rect (the content root transform container). */

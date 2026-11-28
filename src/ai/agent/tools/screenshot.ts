@@ -6,6 +6,7 @@
 import { z } from 'zod';
 import type { AgentTool, AgentToolResult } from '@/ai/agent';
 import { waitForRender } from './wait-for-render';
+import { resolveViewportArgs } from './read';
 import { getCanvasBridge } from '@/canvas/canvas-bridge';
 import { findNodeRect, getViewportPrefix } from '@/canvas/node-ops';
 import { projectFS } from '@/code/project/project-fs';
@@ -59,14 +60,15 @@ export const getScreenshotTool: AgentTool = {
 
     const content: AgentToolResult['content'] = [];
 
-    for (const vpId of vpList) {
+    for (const rawVpId of vpList) {
+      const vpId = resolveViewportArgs(rawVpId).id;
       const vpPrefix = getViewportPrefix(vpId);
 
       // Bounded wait for rect cache — short bound (800ms) as per ticket.
       let waitStatus: 'ready' | 'pending' | 'unavailable' = 'pending';
       let waitedMs = 0;
       try {
-        const waitRes = await waitForRender({ vpId, timeoutMs: 800, intervalMs: 100 });
+        const waitRes = await waitForRender({ vpId, timeoutMs: 800, intervalMs: 100, fresh: true });
         waitStatus = waitRes.status as typeof waitStatus;
         waitedMs = waitRes.waitedMs;
       } catch {
@@ -167,7 +169,7 @@ export const getScreenshotTool: AgentTool = {
           {
             type: 'text',
             text: JSON.stringify({
-              viewport: vpList[0] ?? 'active',
+              viewport: resolveViewportArgs(vpList[0] ?? 'active').id,
               width: 0,
               height: 0,
               status: 'unavailable',

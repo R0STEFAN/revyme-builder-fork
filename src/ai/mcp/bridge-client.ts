@@ -94,7 +94,7 @@ import type { PresetToken } from '@/shared/types';
 import { validateDimensionPresetTokenWrite } from '@/shared/dimension-presets';
 import { gateTurnFiles, commitTurnFiles, formatBounce, type TurnFile } from '@/code/oracle/gate';
 import { agentToolManifest, agentToolCall, agentRunStart, agentRunEnd, agentRunAbort, agentContext, attributeBridgeCall } from '@/ai/agent/bridge-tools';
-import { projectNodeTree } from '@/ai/agent/tools/read';
+import { projectNodeTree, resolveViewportArgs } from '@/ai/agent/tools/read';
 import { creditRead, checkStaleWrites } from './read-tracker';
 import { shareComponent } from '@/cloud/components/component-share';
 import { hasComponentControls } from '@/code/components/controls-parser';
@@ -260,7 +260,7 @@ export const bridgeHandlers: Record<string, BridgeHandler> = {
       return { available: false, status: 'unavailable', reason: 'UNSUPPORTED_FORMAT', note: 'The canvas capture bridge currently supports PNG and JPEG.', waitedMs: 0, canvasRevision };
     }
 
-    const viewport = params.viewport || 'desktop';
+    const viewport = resolveViewportArgs(params.viewport || 'desktop').id;
     const nodeId = params.nodeId || 'root';
     const format = params.format === 'jpeg' ? 'jpeg' : 'png';
     const pixelRatio = params.pixelRatio ?? 1;
@@ -270,6 +270,7 @@ export const bridgeHandlers: Record<string, BridgeHandler> = {
       branchId,
       timeoutMs: 1500,
       intervalMs: 100,
+      fresh: true,
     });
     if (wait.status !== 'ready') {
       return {

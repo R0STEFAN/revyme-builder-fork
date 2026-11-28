@@ -10,6 +10,7 @@ import { projectFS, resetProjectFS } from '@/code/project/project-fs';
 import { activeFilePathAtom } from '@/code/project/active-file-store';
 import { projectVersionAtom } from '@/code/project/project-fs';
 import { codeAtom, selectedIdsAtom } from '@/code/stores/store';
+import { interactingViewportIdAtom } from '@/code/stores/viewport-store';
 import { resetReadTracker } from './read-tracker';
 import * as renderWait from '@/ai/agent/tools/wait-for-render';
 import * as canvasBridge from '@/canvas/canvas-bridge';
@@ -285,6 +286,7 @@ describe('bridgeHandlers', () => {
       branchId: 'main',
       timeoutMs: 1500,
       intervalMs: 100,
+      fresh: true,
     });
     expect(capture).toHaveBeenCalledWith('root', '', { format: 'png', pixelRatio: 1.5, backgroundColor: undefined });
     expect(viewportRect).toHaveBeenCalledWith('root', 'desktop');
@@ -297,6 +299,55 @@ describe('bridgeHandlers', () => {
       height: 720,
       waitedMs: 18,
     });
+  });
+
+  it('resolves viewport: "active" in captureScreenshot to the interacting viewport and passes fresh: true', async () => {
+    setLoadedRevision(7);
+    const store = getDefaultStore();
+    const prevVp = store.get(interactingViewportIdAtom);
+    store.set(interactingViewportIdAtom, 'mobile');
+    const dataUrl = 'data:image/png;base64,aGVsbG8=';
+    const waitSpy = vi.spyOn(renderWait, 'waitForRender').mockResolvedValue({
+      ready: true,
+      status: 'ready',
+      waitedMs: 5,
+      withRect: 1,
+      epoch: { renderSeq: 2, projectVersionAtFill: 1, projectVersionNow: 1, stale: false },
+      coverage: { withRect: 1, total: 1 },
+      unmeasured: [],
+      unmeasuredTotal: 0,
+    });
+    const capture = vi.fn().mockResolvedValue(dataUrl);
+    vi.spyOn(canvasBridge, 'getCanvasBridge').mockReturnValue({ captureElement: capture } as any);
+    vi.spyOn(nodeOps, 'findNodeRect').mockReturnValue({ x: 0, y: 0, width: 375, height: 812 } as DOMRect);
+    vi.spyOn(nodeOps, 'getRectInViewportSpace').mockReturnValue({ x: 0, y: 0, width: 375, height: 812 });
+    vi.spyOn(nodeOps, 'getViewportPrefix').mockReturnValue('mobile-');
+
+    try {
+      const result = await bridgeHandlers.captureScreenshot({
+        branchId: 'main',
+        filePath: PAGE_PATH,
+        revision: 7,
+        viewport: 'active',
+        nodeId: 'root',
+        format: 'png',
+        pixelRatio: 1,
+      }) as any;
+
+      expect(waitSpy).toHaveBeenLastCalledWith({
+        vpId: 'mobile',
+        nodeIds: ['root'],
+        branchId: 'main',
+        timeoutMs: 1500,
+        intervalMs: 100,
+        fresh: true,
+      });
+      expect(capture).toHaveBeenCalledWith('root', 'mobile-', { format: 'png', pixelRatio: 1, backgroundColor: undefined });
+      expect(result.status).toBe('ready');
+    } finally {
+      waitSpy.mockRestore();
+      store.set(interactingViewportIdAtom, prevVp);
+    }
   });
 
   it('does not report an empty zero-height canvas capture as a ready screenshot', async () => {

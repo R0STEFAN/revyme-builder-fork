@@ -35,6 +35,7 @@ import {
   projectTokens,
   formatDesignTokens,
   getDesignTokensTool,
+  resolveViewportQuery,
 } from './read';
 import { ALL_TOOLS } from './index';
 
@@ -1030,5 +1031,16 @@ describe('P7 (v) — read_source bounded + turn_diff RO', () => {
     } finally {
       store.set(agentCheckpointsAtom, pre);
     }
+  });
+});
+
+describe('resolveViewportQuery active alias', () => {
+  const widths = { desktop: 1440, tablet: 768, mobile: 375 };
+
+  it('resolves "active" to the interacting viewport id and falls back to desktop when empty', () => {
+    expect(resolveViewportQuery('active', 'mobile', widths)).toEqual({ id: 'mobile', width: 375 });
+    expect(resolveViewportQuery('ACTIVE', 'tablet', widths)).toEqual({ id: 'tablet', width: 768 });
+    expect(resolveViewportQuery('active', '', widths)).toEqual({ id: 'desktop', width: 1440 });
+    expect(resolveViewportQuery(undefined, '', widths)).toEqual({ id: 'desktop', width: 1440 });
   });
 });

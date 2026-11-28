@@ -3,6 +3,12 @@
 // verbatim from bridge-sandbox.ts (Phase 7 split).
 
 import type { RectLike, ChildRect, CornersLike } from '../sandbox-api';
+import {
+  type CaptureSetupState,
+  hasVisibleChildren,
+  isMonotoneRgbaBuffer,
+  settleSandboxDom,
+} from './visual-settle';
 import { getScreenCorners } from '@/canvas/resize/geometry-utils';
 import { toKebab } from '@/shared/css-utils';
 import { findElByNodeId } from '../sandbox-dom-utils';
@@ -157,7 +163,7 @@ export function buildCaptureNormalization(el: Element): {
 export async function captureElement(
     nodeId: string,
     vpPrefix: string,
-    opts: { format: 'png' | 'jpeg' | 'svg'; pixelRatio: number; backgroundColor?: string },
+    opts: { format: 'png' | 'jpeg' | 'svg'; pixelRatio: number; backgroundColor?: string; setupState?: CaptureSetupState },
   ): Promise<string | null> {
     if (!contentRoot) return null;
     // The element lives in THIS (iframe) document — `html-to-image` runs
@@ -173,7 +179,34 @@ export async function captureElement(
     if (wasCulled && culledEl) {
       culledEl.style.display = '';
     }
+
+    const setup = opts.setupState;
+    const prevElScrollTop = el.scrollTop;
+    const scrollTarget = typeof document !== 'undefined'
+      ? ((document.scrollingElement ?? document.documentElement) as HTMLElement | null)
+      : null;
+    const prevDocScrollTop = scrollTarget ? scrollTarget.scrollTop : 0;
+    const variantTarget = setup?.forceVariant !== undefined
+      ? (el.hasAttribute('data-variant') ? el : (el.closest('[data-variant]') as HTMLElement | null) ?? el)
+      : null;
+    const hadVariantAttr = variantTarget ? variantTarget.hasAttribute('data-variant') : false;
+    const prevVariantAttr = variantTarget ? variantTarget.getAttribute('data-variant') : null;
+
     try {
+      if (setup?.scrollToY !== undefined) {
+        el.scrollTop = setup.scrollToY;
+        if (scrollTarget && scrollTarget !== el) {
+          scrollTarget.scrollTop = setup.scrollToY;
+        }
+      }
+      if (variantTarget && setup?.forceVariant !== undefined) {
+        variantTarget.setAttribute('data-variant', setup.forceVariant);
+      }
+
+      await settleSandboxDom(el, {
+        finishFiniteAnimations: setup?.finishFiniteAnimations,
+      });
+
       // SVG: real vector art when the subtree has a vector form (svg graphics
       // + plain boxes). html-to-image's toSvg is a <foreignObject> picture of
       // the HTML — every importer strips that, so the file came back EMPTY when
@@ -206,15 +239,57 @@ export async function captureElement(
         style: norm.style as Partial<CSSStyleDeclaration>,
         skipFonts: true,
       };
-      let res: string;
-      if (opts.format === 'svg') res = await htmlToImage.toSvg(el, base);
-      else if (opts.format === 'jpeg') res = await htmlToImage.toJpeg(el, { ...base, quality: 0.95 });
-      else res = await htmlToImage.toPng(el, base);
-      return res;
+      if (opts.format === 'svg') {
+        return await htmlToImage.toSvg(el, base);
+      }
+
+      if (typeof htmlToImage.toCanvas === 'function') {
+        const canvasOpts = opts.format === 'jpeg' ? { ...base, quality: 0.95 } : base;
+        let canvas = await htmlToImage.toCanvas(el, canvasOpts);
+        const ctx = canvas?.getContext?.('2d') ?? null;
+        if (ctx) {
+          const w = canvas.width;
+          const h = canvas.height;
+          const isBlank =
+            w === 0 ||
+            h === 0 ||
+            isMonotoneRgbaBuffer(ctx.getImageData(0, 0, w, h).data);
+          if (isBlank && hasVisibleChildren(el)) {
+            trace.warn('canvas-sandbox:captureElement:blank-frame-retry', {
+              nodeId,
+              vpPrefix,
+              format: opts.format,
+              width: w,
+              height: h,
+            });
+            await settleSandboxDom(el, { finishFiniteAnimations: false });
+            canvas = await htmlToImage.toCanvas(el, canvasOpts);
+          }
+          return canvas.toDataURL(opts.format === 'jpeg' ? 'image/jpeg' : 'image/png', 0.95);
+        }
+      }
+
+      if (opts.format === 'jpeg') {
+        return await htmlToImage.toJpeg(el, { ...base, quality: 0.95 });
+      }
+      return await htmlToImage.toPng(el, base);
     } catch (err) {
       trace.warn('canvas-sandbox:captureElement-failed', err);
       return null;
     } finally {
+      if (setup?.scrollToY !== undefined) {
+        el.scrollTop = prevElScrollTop;
+        if (scrollTarget && scrollTarget !== el) {
+          scrollTarget.scrollTop = prevDocScrollTop;
+        }
+      }
+      if (variantTarget) {
+        if (hadVariantAttr && prevVariantAttr !== null) {
+          variantTarget.setAttribute('data-variant', prevVariantAttr);
+        } else {
+          variantTarget.removeAttribute('data-variant');
+        }
+      }
       if (wasCulled && culledEl) {
         culledEl.style.display = 'none';
       }

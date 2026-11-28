@@ -24,6 +24,8 @@ import { waitForRender } from './wait-for-render';
 import { getCanvasBridge } from '@/canvas/canvas-bridge';
 import { findNodeRect, getViewportPrefix } from '@/canvas/node-ops';
 import { trace } from '@/shared/debug-trace';
+import { getDefaultStore } from 'jotai';
+import { interactingViewportIdAtom } from '@/code/stores/viewport-store';
 import { getScreenshotTool } from './screenshot';
 import { ALL_TOOLS } from './index';
 
@@ -228,15 +230,32 @@ describe('get_screenshot', () => {
     expect(texts[1].status).toBe('unavailable');
   });
 
-  it('default viewport is "active" when none specified', async () => {
+  it('default viewport resolves "active" to the interacting viewport (desktop fallback) and passes fresh: true', async () => {
     vi.mocked(waitForRender).mockResolvedValueOnce({ status: 'ready', waitedMs: 0, withRect: 1, ready: true } as any);
     vi.mocked(mockBridge.captureElement).mockResolvedValueOnce('data:image/png;base64,test');
     vi.mocked(findNodeRect).mockReturnValueOnce({ x: 0, y: 0, width: 1440, height: 900 } as DOMRect);
 
     await (getScreenshotTool as any).execute({ pixelRatio: 1, format: 'png' }, {} as any);
 
-    expect(waitForRender).toHaveBeenCalledWith(expect.objectContaining({ vpId: 'active' }));
-    expect(mockBridge.captureElement).toHaveBeenCalledWith('root', 'active', expect.anything());
+    expect(waitForRender).toHaveBeenCalledWith(expect.objectContaining({ vpId: 'desktop', fresh: true }));
+    expect(mockBridge.captureElement).toHaveBeenCalledWith('root', 'desktop', expect.anything());
+
+    const store = getDefaultStore();
+    const prevVp = store.get(interactingViewportIdAtom);
+    try {
+      store.set(interactingViewportIdAtom, 'mobile');
+      vi.mocked(waitForRender).mockResolvedValueOnce({ status: 'ready', waitedMs: 0, withRect: 1, ready: true } as any);
+      vi.mocked(mockBridge.captureElement).mockResolvedValueOnce('data:image/png;base64,mobile');
+      vi.mocked(findNodeRect).mockReturnValueOnce({ x: 0, y: 0, width: 375, height: 812 } as DOMRect);
+
+      const res = await (getScreenshotTool as any).execute({ viewport: 'active', pixelRatio: 1, format: 'png' }, {} as any) as AgentToolResult;
+      expect(waitForRender).toHaveBeenLastCalledWith(expect.objectContaining({ vpId: 'mobile', fresh: true }));
+      expect(mockBridge.captureElement).toHaveBeenLastCalledWith('root', 'mobile', expect.anything());
+      const meta = JSON.parse((res.content.find((c) => c.type === 'text') as any).text);
+      expect(meta.viewport).toBe('mobile');
+    } finally {
+      store.set(interactingViewportIdAtom, prevVp);
+    }
   });
 
   it('trace.fn screenshot:capture appelé avec vpId, bytes, status, waitedMs', async () => {

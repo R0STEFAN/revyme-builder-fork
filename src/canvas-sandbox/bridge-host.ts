@@ -15,7 +15,7 @@
 
 import * as Comlink from 'comlink';
 import type { CanvasBridge } from '@/canvas/canvas-bridge';
-import type { SandboxApi, RenderInput, PatchUpdate, TextEditCommand } from './sandbox-api';
+import type { SandboxApi, RenderInput, PatchUpdate, TextEditCommand, CaptureSetupState } from './sandbox-api';
 import type { TextEditFitResult, SandboxEvent, TextEditSnapshot } from './protocol';
 import { isSandboxEvent, serializeNodeMap } from './protocol';
 import type { ViewportConfig } from '@/shared/types';
@@ -652,7 +652,7 @@ export class PostMessageBridge implements CanvasBridge {
   async captureElement(
     nodeId: string,
     vpPrefix: string,
-    opts: { format: 'png' | 'jpeg' | 'svg'; pixelRatio: number; backgroundColor?: string },
+    opts: { format: 'png' | 'jpeg' | 'svg'; pixelRatio: number; backgroundColor?: string; setupState?: CaptureSetupState },
   ): Promise<string | null> {
     if (!this.remote) return null;
     return (await this.remote.captureElement(nodeId, vpPrefix, opts)) ?? null;

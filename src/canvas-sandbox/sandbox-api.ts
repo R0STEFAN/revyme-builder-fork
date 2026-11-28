@@ -7,6 +7,9 @@
 import type { ViewportConfig, NodeOverride } from '@/shared/types';
 import type { CanvasNode } from '@/code/parsing/parser';
 import type { TextEditFitResult, SerializedNodeMap } from './protocol';
+import type { CaptureSetupState } from './sandbox/visual-settle';
+
+export type { CaptureSetupState };
 
 /** Convenience alias used in RenderInput. NodeOverride lives in shared/types. */
 type NodeLocaleOverride = NodeOverride;
@@ -481,7 +484,7 @@ export interface SandboxApi {
   captureElement(
     nodeId: string,
     vpPrefix: string,
-    opts: { format: 'png' | 'jpeg' | 'svg'; pixelRatio: number; backgroundColor?: string },
+    opts: { format: 'png' | 'jpeg' | 'svg'; pixelRatio: number; backgroundColor?: string; setupState?: CaptureSetupState },
   ): Promise<string | null>;
 }
 
