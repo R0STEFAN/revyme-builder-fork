@@ -234,6 +234,65 @@ describe('observe.viewportSummary operation', () => {
     expect(res.items.find((i) => i.nodeId === 'footer')).toMatchObject({ role: 'contentinfo', place: 'below' });
   });
 
+  it('returns status pending (never ready) on partial CanvasBridge rect coverage', async () => {
+    const bridge = new StubBridge();
+    bridge.setRect('header', '', { left: 0, top: 0, width: 1200, height: 80 });
+    bridge.setRect('hero-title', '', { left: 24, top: 24, width: 320, height: 40 });
+    setActiveBridge(bridge);
+
+    const snapshot = createSnapshot({ projectId: 'proj-1', branchId: 'main' }, 1, {
+      'app/page.client.tsx': TEST_PAGE,
+    });
+    const res = await observeViewportSummaryOperation.execute(
+      snapshot,
+      { viewport: 'desktop', foldHeight: 800 },
+      createOperationContext(),
+    );
+
+    expect(res.status).toBe('pending');
+    expect(res.source).toBe('live-dom');
+    expect(res.unmeasuredTotal).toBeGreaterThan(0);
+    expect(res.unmeasured).toContain('cta-btn');
+    expect(res.items.length).toBe(2);
+  });
+
+  it('propagates pending status when viewportSummaryService reports pending/stale epoch', async () => {
+    const getViewportSummary = vi.fn().mockResolvedValue({
+      status: 'pending',
+      reason: 'Stale: the project changed since this measurement',
+      viewport: 'desktop',
+      viewportWidth: 1200,
+      foldHeight: 800,
+      items: [],
+      epoch: {
+        renderSeq: 4,
+        projectVersionAtFill: 2,
+        projectVersionNow: 3,
+        stale: true,
+        withRect: 2,
+        total: 2,
+        unmeasured: [],
+        unmeasuredTotal: 0,
+      },
+    });
+    const snapshot = createSnapshot({ projectId: 'proj-1', branchId: 'main' }, 3, {
+      'app/page.client.tsx': TEST_PAGE,
+    });
+    const context = createOperationContext({
+      adapters: { viewportSummaryService: { getViewportSummary } },
+    });
+
+    const res = await observeViewportSummaryOperation.execute(
+      snapshot,
+      { viewport: 'desktop', foldHeight: 800 },
+      context,
+    );
+
+    expect(res.status).toBe('pending');
+    expect(res.epoch?.stale).toBe(true);
+    expect(res.items).toEqual([]);
+  });
+
   it('degrades gracefully in pure headless mode without bridge or adapter by returning static-ast roles and unavailable status', async () => {
     const snapshot = createSnapshot({ projectId: 'proj-1', branchId: 'main' }, 1, {
       'app/page.client.tsx': TEST_PAGE,

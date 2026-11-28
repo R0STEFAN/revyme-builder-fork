@@ -488,10 +488,10 @@ export const bridgeHandlers: Record<string, BridgeHandler> = {
   },
 
   async observeViewportSummary(params: {
-    projectId?: string;
-    branchId?: string;
-    filePath?: string;
-    revision?: number;
+    projectId: string;
+    branchId: string;
+    filePath: string;
+    revision: number;
     viewport?: string;
     foldHeight?: number;
   }) {
@@ -520,9 +520,9 @@ export const bridgeHandlers: Record<string, BridgeHandler> = {
       isMutationQueueProcessing();
     const recheckBoundary = (stage: 'settling' | 'collection') => {
       if (
-        getProjectId() !== projectId ||
-        projectFS.getActiveBranchId() !== activeBranchId ||
-        store.get(activeFilePathAtom) !== filePath
+        getProjectId() !== params.projectId ||
+        projectFS.getActiveBranchId() !== params.branchId ||
+        store.get(activeFilePathAtom) !== params.filePath
       ) {
         return unavailable(
           'CANVAS_SCOPE_CHANGED',
@@ -538,15 +538,14 @@ export const bridgeHandlers: Record<string, BridgeHandler> = {
       return null;
     };
 
-    if (params?.projectId && params.projectId !== projectId) {
+    if (!params?.projectId || params.projectId !== projectId) {
       return unavailable('PROJECT_MISMATCH', 'The active Builder tab belongs to a different project.');
     }
-    if (params?.branchId && params.branchId !== activeBranchId) {
+    if (!params.branchId || params.branchId !== activeBranchId) {
       return unavailable('BRANCH_MISMATCH', `The canvas displays branch "${activeBranchId}", not "${params.branchId}".`);
     }
-    const filePath = params?.filePath || activeFilePath;
-    if (filePath !== activeFilePath) {
-      return unavailable('ACTIVE_FILE_MISMATCH', `The canvas displays "${activeFilePath}", not "${filePath}".`);
+    if (!params.filePath || params.filePath !== activeFilePath) {
+      return unavailable('ACTIVE_FILE_MISMATCH', `The canvas displays "${activeFilePath}", not "${params.filePath}".`);
     }
     if (typeof params?.revision !== 'number') {
       return unavailable('REVISION_REQUIRED', 'Viewport summary requests must include the project revision being observed.');
@@ -595,24 +594,36 @@ export const bridgeHandlers: Record<string, BridgeHandler> = {
     if (afterCollectGuard) return afterCollectGuard;
 
     const snapshot = collectEpochSnapshot(getNodesSnapshot(), viewport, []);
-    if (items.length === 0 && snapshot.epoch.withRect === 0) {
+    const verdict = observationStatusWithEpoch({ id: viewport, width }, snapshot.epoch);
+    if (verdict.status !== 'ready') {
+      const keepItemsForSvgCheck = verdict.status === 'pending' && !snapshot.epoch.stale && snapshot.epoch.withRect > 0;
+      trace.action('mcp-bridge:observe-viewport-summary-not-ready', {
+        projectId: params.projectId,
+        branchId: params.branchId,
+        filePath: params.filePath,
+        revision: params.revision,
+        viewport,
+        status: verdict.status,
+        stale: snapshot.epoch.stale,
+        withRect: snapshot.epoch.withRect,
+        total: snapshot.epoch.total,
+      });
       return {
-        status: 'pending' as const,
-        reason: 'CANVAS_VIEWPORT_UNMEASURED',
-        note: `No rendered items measured yet for viewport "${viewport}".`,
+        status: verdict.status,
+        reason: verdict.reason,
         revision: params.revision,
         viewport,
         viewportWidth: width,
         foldHeight,
-        items: [],
+        items: keepItemsForSvgCheck ? items : [],
         epoch: snapshot.epoch,
       };
     }
 
     trace.action('mcp-bridge:observe-viewport-summary', {
-      projectId,
-      branchId: activeBranchId,
-      filePath,
+      projectId: params.projectId,
+      branchId: params.branchId,
+      filePath: params.filePath,
       revision: params.revision,
       viewport,
       viewportWidth: width,
@@ -621,7 +632,7 @@ export const bridgeHandlers: Record<string, BridgeHandler> = {
     });
     return {
       status: 'ready' as const,
-      reason: 'Measured viewport summary from the live canvas sandbox.',
+      reason: verdict.reason,
       revision: params.revision,
       viewport,
       viewportWidth: width,

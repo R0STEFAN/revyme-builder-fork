@@ -2053,6 +2053,8 @@ export const observeViewportSummaryOutputSchema = z.object({
     above: z.number().int().nonnegative(),
     aside: z.number().int().nonnegative(),
   }),
+  unmeasured: z.array(z.string()).optional(),
+  unmeasuredTotal: z.number().int().nonnegative().optional(),
   epoch: z.object({
     renderSeq: z.number().nullable(),
     projectVersionAtFill: z.number().nullable(),
@@ -2163,6 +2165,7 @@ export const observeViewportSummaryOperation: Operation<
       };
     }
 
+    const nodeMap = parseJSXToNodes(code);
     const viewportSummaryService = context.adapters?.viewportSummaryService as {
       getViewportSummary?: (args: {
         projectId: string;
@@ -2194,7 +2197,17 @@ export const observeViewportSummaryOperation: Operation<
           foldHeight,
         });
 
-        const rawStatus = live?.status === 'error' ? 'unavailable' : (live?.status ?? 'unavailable');
+        const strippedEpoch = live?.epoch ? stripSvgPrimitivesFromEpoch(live.epoch, nodeMap) : undefined;
+        let rawStatus: 'ready' | 'pending' | 'unavailable' =
+          live?.status === 'error' ? 'unavailable' : (live?.status ?? 'unavailable');
+        if (
+          strippedEpoch &&
+          rawStatus === 'pending' &&
+          Array.isArray(live?.items) &&
+          observationStatusWithEpoch(vp, strippedEpoch).status === 'ready'
+        ) {
+          rawStatus = 'ready';
+        }
         if (rawStatus !== 'ready') {
           return {
             viewport: vp.id,
@@ -2205,7 +2218,11 @@ export const observeViewportSummaryOperation: Operation<
             reason: live?.reason || live?.note || 'Viewport summary is not ready.',
             items: [],
             counts: summarizeFoldCounts([]),
-            ...(live?.epoch ? { epoch: epochSummary(live.epoch) } : {}),
+            ...(strippedEpoch ? {
+              unmeasured: strippedEpoch.unmeasured,
+              unmeasuredTotal: strippedEpoch.unmeasuredTotal,
+              epoch: epochSummary(strippedEpoch),
+            } : {}),
           };
         }
 
@@ -2223,7 +2240,7 @@ export const observeViewportSummaryOperation: Operation<
           reason: live.reason || 'Measured viewport summary from the live canvas sandbox.',
           items: filtered,
           counts: summarizeFoldCounts(filtered),
-          ...(live.epoch ? { epoch: epochSummary(live.epoch) } : {}),
+          ...(strippedEpoch ? { epoch: epochSummary(strippedEpoch) } : {}),
         };
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
@@ -2241,10 +2258,10 @@ export const observeViewportSummaryOperation: Operation<
     }
 
     // Headless / active CanvasBridge fallback
-    const nodeMap = parseJSXToNodes(code);
     const orderedNodes = collectAstOrderNodes(nodeMap);
     const measuredItems: ViewportSummaryItem[] = [];
     const staticItems: ViewportSummaryItem[] = [];
+    const unmeasuredIds: string[] = [];
 
     for (const node of orderedNodes) {
       if (node.id === 'root' && node.parentId === null && node.type.toLowerCase() === 'div' && !node.attrs?.role && !node.attrs?.['aria-label']) {
@@ -2278,6 +2295,8 @@ export const observeViewportSummaryOperation: Operation<
           place: classifyFoldPlacement(box, vp.width, foldHeight),
           box,
         });
+      } else {
+        unmeasuredIds.push(node.id);
       }
 
       staticItems.push({
@@ -2291,6 +2310,21 @@ export const observeViewportSummaryOperation: Operation<
 
     if (measuredItems.length > 0) {
       const filtered = filterSummaryItems(measuredItems, input.places, input.roles);
+      if (unmeasuredIds.length > 0) {
+        const totalSemantic = measuredItems.length + unmeasuredIds.length;
+        return {
+          viewport: vp.id,
+          viewportWidth: vp.width,
+          foldHeight,
+          source: 'live-dom',
+          status: 'pending',
+          reason: `Canvas mid-render: ${unmeasuredIds.length} semantic node(s) have not been measured yet (${measuredItems.length}/${totalSemantic} measured).`,
+          items: filtered,
+          counts: summarizeFoldCounts(filtered),
+          unmeasured: unmeasuredIds.slice(0, 20),
+          unmeasuredTotal: unmeasuredIds.length,
+        };
+      }
       return {
         viewport: vp.id,
         viewportWidth: vp.width,
@@ -2300,7 +2334,35 @@ export const observeViewportSummaryOperation: Operation<
         reason: 'Measured viewport summary from active canvas bridge.',
         items: filtered,
         counts: summarizeFoldCounts(filtered),
+        unmeasured: [],
+        unmeasuredTotal: 0,
       };
+    }
+
+    if (staticItems.length === 0) {
+      const rootNode = nodeMap.get('root');
+      let rootRect: { x: number; y: number; width: number; height: number } | null = null;
+      if (rootNode) {
+        try {
+          rootRect = getRectInViewportSpace(rootNode.id, vp.id) ?? findNodeRect(rootNode.id, vp.id);
+        } catch {
+          rootRect = null;
+        }
+      }
+      if (rootRect) {
+        return {
+          viewport: vp.id,
+          viewportWidth: vp.width,
+          foldHeight,
+          source: 'live-dom',
+          status: 'ready',
+          reason: 'Measured viewport summary from active canvas bridge (no semantic elements).',
+          items: [],
+          counts: summarizeFoldCounts([]),
+          unmeasured: [],
+          unmeasuredTotal: 0,
+        };
+      }
     }
 
     const filteredStatic = filterSummaryItems(staticItems, input.places, input.roles);
@@ -2313,6 +2375,8 @@ export const observeViewportSummaryOperation: Operation<
       reason: 'HEADLESS_VIEWPORT_SUMMARY_UNAVAILABLE: No live canvas bridge is attached; returning static AST ARIA role/name summary without rendered boxes or fold placement.',
       items: filteredStatic,
       counts: summarizeFoldCounts(filteredStatic),
+      unmeasured: unmeasuredIds.slice(0, 20),
+      unmeasuredTotal: unmeasuredIds.length,
     };
   },
 };

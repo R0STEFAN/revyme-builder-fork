@@ -1421,16 +1421,21 @@ describe('observeViewportSummary', () => {
   beforeEach(() => {
     resetProjectFS(new Map([[PAGE_PATH, PAGE]]));
     getDefaultStore().set(activeFilePathAtom, PAGE_PATH);
+    getDefaultStore().set(saveStatusAtom, 'saved');
     resetReadTracker();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it('delegates to bridge.getViewportSummaryAsync for the matching project revision and returns items + epoch', async () => {
     const previousPath = window.location.pathname;
     window.history.pushState({}, '', '/builder/vp-summary-proj');
     setLoadedRevision(9);
-    getDefaultStore().set(saveStatusAtom, 'saved');
     const version = getDefaultStore().get(projectVersionAtom);
     vi.spyOn(renderWait, 'settleObservation').mockResolvedValue(undefined);
+    vi.spyOn(nodeOps, 'getRectInViewportSpace').mockReturnValue({ x: 0, y: 0, width: 1200, height: 900 });
     const getViewportSummaryAsync = vi.fn().mockResolvedValue([
       { nodeId: 'hero-title', role: 'heading', name: 'Title', place: 'in', box: { left: 10, top: 20, width: 200, height: 40 } },
     ]);
@@ -1456,7 +1461,165 @@ describe('observeViewportSummary', () => {
       expect(res.viewportWidth).toBe(1200);
       expect(res.foldHeight).toBe(750);
       expect(res.items).toHaveLength(1);
-      expect(res.epoch).toMatchObject({ renderSeq: 12, stale: false });
+      expect(res.epoch).toMatchObject({ renderSeq: 12, withRect: 1, total: 1, stale: false });
+    } finally {
+      window.history.pushState({}, '', previousPath);
+    }
+  });
+
+  it('requires projectId, branchId, and filePath matching the active editor scope', async () => {
+    const previousPath = window.location.pathname;
+    window.history.pushState({}, '', '/builder/vp-summary-proj');
+    setLoadedRevision(9);
+    const getViewportSummaryAsync = vi.fn();
+    vi.spyOn(canvasBridge, 'getCanvasBridge').mockReturnValue({ getViewportSummaryAsync } as any);
+
+    try {
+      const missingProject = await bridgeHandlers.observeViewportSummary({
+        branchId: 'main',
+        filePath: PAGE_PATH,
+        revision: 9,
+      }) as any;
+      expect(missingProject).toMatchObject({ status: 'unavailable', reason: 'PROJECT_MISMATCH' });
+
+      const missingBranch = await bridgeHandlers.observeViewportSummary({
+        projectId: 'vp-summary-proj',
+        branchId: '',
+        filePath: PAGE_PATH,
+        revision: 9,
+      }) as any;
+      expect(missingBranch).toMatchObject({ status: 'unavailable', reason: 'BRANCH_MISMATCH' });
+
+      const missingFile = await bridgeHandlers.observeViewportSummary({
+        projectId: 'vp-summary-proj',
+        branchId: 'main',
+        filePath: '',
+        revision: 9,
+      }) as any;
+      expect(missingFile).toMatchObject({ status: 'unavailable', reason: 'ACTIVE_FILE_MISMATCH' });
+
+      expect(getViewportSummaryAsync).not.toHaveBeenCalled();
+    } finally {
+      window.history.pushState({}, '', previousPath);
+    }
+  });
+
+  it('rejects REVISION_MISMATCH, UNKNOWN_VIEWPORT, and CANVAS_NOT_STABLE before querying sandbox', async () => {
+    const previousPath = window.location.pathname;
+    window.history.pushState({}, '', '/builder/vp-summary-proj');
+    setLoadedRevision(9);
+    const getViewportSummaryAsync = vi.fn();
+    vi.spyOn(canvasBridge, 'getCanvasBridge').mockReturnValue({ getViewportSummaryAsync } as any);
+
+    try {
+      const revMismatch = await bridgeHandlers.observeViewportSummary({
+        projectId: 'vp-summary-proj',
+        branchId: 'main',
+        filePath: PAGE_PATH,
+        revision: 8,
+        viewport: 'desktop',
+      }) as any;
+      expect(revMismatch).toMatchObject({ status: 'unavailable', reason: 'REVISION_MISMATCH' });
+
+      getDefaultStore().set(saveStatusAtom, 'unsaved');
+      const unstable = await bridgeHandlers.observeViewportSummary({
+        projectId: 'vp-summary-proj',
+        branchId: 'main',
+        filePath: PAGE_PATH,
+        revision: 9,
+        viewport: 'desktop',
+      }) as any;
+      expect(unstable).toMatchObject({ status: 'pending', reason: 'CANVAS_NOT_STABLE' });
+      getDefaultStore().set(saveStatusAtom, 'saved');
+
+      const unknownVp = await bridgeHandlers.observeViewportSummary({
+        projectId: 'vp-summary-proj',
+        branchId: 'main',
+        filePath: PAGE_PATH,
+        revision: 9,
+        viewport: 'ultrawide-9k',
+      }) as any;
+      expect(unknownVp).toMatchObject({ status: 'unavailable', reason: 'UNKNOWN_VIEWPORT' });
+
+      expect(getViewportSummaryAsync).not.toHaveBeenCalled();
+    } finally {
+      getDefaultStore().set(saveStatusAtom, 'saved');
+      window.history.pushState({}, '', previousPath);
+    }
+  });
+
+  it('returns CANVAS_SCOPE_CHANGED when active file changes while settling', async () => {
+    const previousPath = window.location.pathname;
+    window.history.pushState({}, '', '/builder/vp-summary-proj');
+    setLoadedRevision(9);
+    const getViewportSummaryAsync = vi.fn();
+    vi.spyOn(canvasBridge, 'getCanvasBridge').mockReturnValue({ getViewportSummaryAsync } as any);
+    vi.spyOn(renderWait, 'settleObservation').mockImplementation(async () => {
+      getDefaultStore().set(activeFilePathAtom, 'app/other/page.client.tsx');
+    });
+
+    try {
+      const res = await bridgeHandlers.observeViewportSummary({
+        projectId: 'vp-summary-proj',
+        branchId: 'main',
+        filePath: PAGE_PATH,
+        revision: 9,
+        viewport: 'desktop',
+      }) as any;
+      expect(res).toMatchObject({ status: 'unavailable', reason: 'CANVAS_SCOPE_CHANGED' });
+      expect(getViewportSummaryAsync).not.toHaveBeenCalled();
+    } finally {
+      getDefaultStore().set(activeFilePathAtom, PAGE_PATH);
+      window.history.pushState({}, '', previousPath);
+    }
+  });
+
+  it('returns pending (never ready) when epoch is stale or rect coverage withRect === 0', async () => {
+    const previousPath = window.location.pathname;
+    window.history.pushState({}, '', '/builder/vp-summary-proj');
+    setLoadedRevision(9);
+    const version = getDefaultStore().get(projectVersionAtom);
+    vi.spyOn(renderWait, 'settleObservation').mockResolvedValue(undefined);
+    const getViewportSummaryAsync = vi.fn().mockResolvedValue([
+      { nodeId: 'root', role: 'generic', name: 'Page', place: 'in', box: { left: 0, top: 0, width: 1200, height: 900 } },
+    ]);
+
+    try {
+      // Case 1: stale === true (fill version lags behind current version)
+      const rectSpy = vi.spyOn(nodeOps, 'getRectInViewportSpace').mockReturnValue({ x: 0, y: 0, width: 1200, height: 900 });
+      vi.spyOn(canvasBridge, 'getCanvasBridge').mockReturnValue({
+        getCacheEpoch: () => ({ renderSeq: 10, projectVersion: version - 1 }),
+        getViewportSummaryAsync,
+      } as any);
+
+      const staleRes = await bridgeHandlers.observeViewportSummary({
+        projectId: 'vp-summary-proj',
+        branchId: 'main',
+        filePath: PAGE_PATH,
+        revision: 9,
+        viewport: 'desktop',
+      }) as any;
+      expect(staleRes.status).toBe('pending');
+      expect(staleRes.epoch.stale).toBe(true);
+      expect(staleRes.items).toEqual([]);
+
+      // Case 2: withRect === 0 (unmeasured bridge rect cache)
+      rectSpy.mockReturnValue(null);
+      vi.spyOn(canvasBridge, 'getCanvasBridge').mockReturnValue({
+        getCacheEpoch: () => ({ renderSeq: 12, projectVersion: version }),
+        getViewportSummaryAsync,
+      } as any);
+
+      const unmeasuredRes = await bridgeHandlers.observeViewportSummary({
+        projectId: 'vp-summary-proj',
+        branchId: 'main',
+        filePath: PAGE_PATH,
+        revision: 9,
+        viewport: 'desktop',
+      }) as any;
+      expect(unmeasuredRes.status).toBe('pending');
+      expect(unmeasuredRes.epoch.withRect).toBe(0);
+      expect(unmeasuredRes.items).toEqual([]);
     } finally {
       window.history.pushState({}, '', previousPath);
     }
