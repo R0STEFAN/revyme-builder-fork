@@ -2,10 +2,10 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
-import { LocalServerManager, sanitizeId, parseBuildProgress, type BuildProgress } from './local-server';
+import { LocalServerManager, localServerManager, sanitizeId, parseBuildProgress, type BuildProgress } from './local-server';
 import { saveProject, saveUpload } from './storage';
 
-const TEST_DIR = path.resolve(process.cwd(), '.test-local-server');
+const TEST_DIR = path.resolve(process.cwd(), '.test-local-server', 'unit');
 const TEST_BUILDS_DIR = path.join(TEST_DIR, 'builds');
 const TEST_STORAGE_DIR = path.join(TEST_DIR, 'storage');
 
@@ -118,6 +118,111 @@ describe('LocalServerManager', () => {
       expect(status.isBuilt).toBe(true);
       expect(typeof status.lastBuiltAt).toBe('number');
       expect(status.status).toBe('idle');
+    });
+
+    it('resolves builds directory lazily without creating directories in constructor and honors REVYME_EPHEMERAL_BUILDS=1', () => {
+      const prevDataDir = process.env.REVYME_DATA_DIR;
+      const prevEphemeral = process.env.REVYME_EPHEMERAL_BUILDS;
+      const lazyRoot = path.join(TEST_DIR, 'lazy-root');
+      process.env.REVYME_DATA_DIR = lazyRoot;
+      process.env.REVYME_EPHEMERAL_BUILDS = '1';
+
+      const lazyManager = new LocalServerManager(undefined, {
+        spawn: mockSpawn as any,
+        exec: mockExec as any,
+        execSync: mockExecSync as any,
+        startupTimeoutMs: 1000,
+        publicDir: null,
+      });
+
+      try {
+        // Constructor must not eagerly create default builds or ephemeral-builds directories
+        expect(fs.existsSync(lazyRoot)).toBe(false);
+
+        const ephemeralDir = lazyManager.getBuildDir('site$eph');
+        expect(ephemeralDir).toBe(path.join(lazyRoot, '.ephemeral-builds', 'site_eph'));
+        expect(fs.existsSync(path.join(lazyRoot, '.ephemeral-builds'))).toBe(false);
+
+        // Module-scope singleton also resolves env vars lazily rather than freezing at import time
+        expect(localServerManager.getBuildDir('site$eph')).toBe(ephemeralDir);
+
+        const exportedDir = lazyManager.exportProject('site$eph', {
+          'app/page.tsx': 'export default function Page() { return <div>Ephemeral</div>; }',
+        });
+        expect(exportedDir).toBe(ephemeralDir);
+        expect(fs.existsSync(path.join(ephemeralDir, 'app/page.tsx'))).toBe(true);
+        expect(fs.existsSync(path.join(lazyRoot, 'builds'))).toBe(false);
+
+        delete process.env.REVYME_EPHEMERAL_BUILDS;
+        expect(lazyManager.getBuildDir('site$eph')).toBe(path.join(lazyRoot, 'builds', 'site_eph'));
+        expect(localServerManager.getBuildDir('site$eph')).toBe(path.join(lazyRoot, 'builds', 'site_eph'));
+      } finally {
+        lazyManager.dispose();
+        if (prevDataDir === undefined) delete process.env.REVYME_DATA_DIR;
+        else process.env.REVYME_DATA_DIR = prevDataDir;
+        if (prevEphemeral === undefined) delete process.env.REVYME_EPHEMERAL_BUILDS;
+        else process.env.REVYME_EPHEMERAL_BUILDS = prevEphemeral;
+      }
+    });
+
+    it('creates .ephemeral-builds directory on demand in build and start when REVYME_EPHEMERAL_BUILDS=1', async () => {
+      const prevDataDir = process.env.REVYME_DATA_DIR;
+      const prevEphemeral = process.env.REVYME_EPHEMERAL_BUILDS;
+      const ephRoot = path.join(TEST_DIR, 'eph-build-start');
+      process.env.REVYME_DATA_DIR = ephRoot;
+      process.env.REVYME_EPHEMERAL_BUILDS = '1';
+
+      const buildChild = createMockChild(9101);
+      const startChild = createMockChild(9102);
+      mockSpawn.mockImplementation((_cmd: string, args: string[]) => {
+        if (args[1] === 'build') {
+          setTimeout(() => {
+            buildChild.stdout.emit('data', Buffer.from('Compiled successfully'));
+            buildChild.emit('close', 0);
+          }, 10);
+          return buildChild;
+        }
+        setTimeout(() => {
+          startChild.stdout.emit('data', Buffer.from('✓ Ready in 50ms'));
+        }, 10);
+        return startChild;
+      });
+
+      const ephManager = new LocalServerManager(undefined, {
+        spawn: mockSpawn as any,
+        exec: mockExec as any,
+        execSync: mockExecSync as any,
+        startupTimeoutMs: 1000,
+        publicDir: null,
+      });
+
+      try {
+        expect(fs.existsSync(path.join(ephRoot, '.ephemeral-builds'))).toBe(false);
+
+        const buildRes = await ephManager.build('eph-build-proj', {
+          'app/page.tsx': 'export default () => <div>Built</div>;',
+        });
+        expect(buildRes.success).toBe(true);
+        const expectedBuildDir = path.join(ephRoot, '.ephemeral-builds', 'eph-build-proj');
+        expect(fs.existsSync(path.join(expectedBuildDir, 'app/page.tsx'))).toBe(true);
+        expect(fs.existsSync(path.join(ephRoot, 'builds'))).toBe(false);
+
+        const startStatus = await ephManager.start('eph-start-only', 3099);
+        expect(startStatus.status).toBe('running');
+        const expectedStartDir = path.join(ephRoot, '.ephemeral-builds', 'eph-start-only');
+        expect(fs.existsSync(expectedStartDir)).toBe(true);
+        expect(mockSpawn).toHaveBeenLastCalledWith(
+          process.execPath,
+          expect.arrayContaining(['start', '-p', '3099']),
+          expect.objectContaining({ cwd: expectedStartDir })
+        );
+      } finally {
+        ephManager.dispose();
+        if (prevDataDir === undefined) delete process.env.REVYME_DATA_DIR;
+        else process.env.REVYME_DATA_DIR = prevDataDir;
+        if (prevEphemeral === undefined) delete process.env.REVYME_EPHEMERAL_BUILDS;
+        else process.env.REVYME_EPHEMERAL_BUILDS = prevEphemeral;
+      }
     });
   });
 

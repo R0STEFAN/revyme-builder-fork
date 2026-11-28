@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -33,6 +33,7 @@ describe('Self-host storage', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     if (fs.existsSync(TEST_DATA_DIR)) {
       fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
     }
@@ -84,6 +85,60 @@ describe('Self-host storage', () => {
     expect(all.length).toBe(2);
   });
 
+  it('preserves linkSync no-overwrite semantics and leaves no .tmp artifacts when duplicating with options', () => {
+    const saved = saveProject('origin-opts', { files: { 'index.tsx': 'code' } }, 'Original', TEST_DATA_DIR);
+    const origin = {
+      sourceProjectId: 'origin-opts',
+      operationId: 'op-1',
+      planHash: 'hash-1',
+      receipt: {
+        operationId: 'op-1',
+        kind: 'duplicate_project' as const,
+        projectId: 'dup-opts',
+        planHash: 'hash-1',
+        status: 'committed' as const,
+        createdAt: new Date().toISOString(),
+      },
+    };
+
+    const copy = duplicateProject('origin-opts', 'Copy', TEST_DATA_DIR, {
+      targetId: 'dup-opts',
+      baseRevision: saved.revision ?? 2,
+      origin,
+    });
+    expect(copy?.id).toBe('dup-opts');
+    expect(fs.readdirSync(path.join(TEST_DATA_DIR, 'projects')).filter((f) => f.includes('.tmp.'))).toEqual([]);
+
+    expect(() =>
+      duplicateProject('origin-opts', 'Copy Again', TEST_DATA_DIR, {
+        targetId: 'dup-opts',
+        baseRevision: saved.revision ?? 2,
+        origin,
+      })
+    ).toThrow(/PROJECT_ALREADY_EXISTS/);
+    expect(fs.readdirSync(path.join(TEST_DATA_DIR, 'projects')).filter((f) => f.includes('.tmp.'))).toEqual([]);
+
+    // Verify linkSync EEXIST race guard does not overwrite a concurrently created target
+    const origLinkSync = fs.linkSync;
+    const targetFile = path.join(TEST_DATA_DIR, 'projects', 'dup-race.json');
+    vi.spyOn(fs, 'linkSync').mockImplementation((existingPath, newPath) => {
+      if (String(newPath) === targetFile) {
+        fs.writeFileSync(targetFile, JSON.stringify({ id: 'dup-race', name: 'Preexisting' }), 'utf8');
+      }
+      return origLinkSync(existingPath, newPath);
+    });
+
+    expect(() =>
+      duplicateProject('origin-opts', 'Race Copy', TEST_DATA_DIR, {
+        targetId: 'dup-race',
+        baseRevision: saved.revision ?? 2,
+        origin: { ...origin, operationId: 'op-2' },
+      })
+    ).toThrow(/EEXIST/);
+    expect(getProject('dup-race', TEST_DATA_DIR)?.name).toBe('Preexisting');
+    expect(fs.readdirSync(path.join(TEST_DATA_DIR, 'projects')).filter((f) => f.includes('.tmp.'))).toEqual([]);
+  });
+
   it('gives a duplicate its own uploaded assets across branches and settings', () => {
     const upload = saveUpload('clip.mp4', Buffer.from('video data'), TEST_DATA_DIR, 'origin');
     const sourceCode = `<video src="${upload.url}" />`;
@@ -133,6 +188,37 @@ describe('Self-host storage', () => {
     expect(deleted).toBe(true);
     expect(listProjects(TEST_DATA_DIR).length).toBe(0);
     expect(getProject('to-delete', TEST_DATA_DIR)).toBeNull();
+  });
+
+  it('removes both builds and .ephemeral-builds project directories on deleteProject and deleteProjects', () => {
+    saveProject('del-build-1', { files: {} }, 'Build Site 1', TEST_DATA_DIR);
+    saveProject('del-build-2', { files: {} }, 'Build Site 2', TEST_DATA_DIR);
+    saveProject('keep-build', { files: {} }, 'Keep Site', TEST_DATA_DIR);
+
+    const dirsToCreate = [
+      path.join(TEST_DATA_DIR, 'builds', 'del-build-1', '.next'),
+      path.join(TEST_DATA_DIR, '.ephemeral-builds', 'del-build-1', '.next'),
+      path.join(TEST_DATA_DIR, 'builds', 'del-build-2', '.next'),
+      path.join(TEST_DATA_DIR, '.ephemeral-builds', 'del-build-2', '.next'),
+      path.join(TEST_DATA_DIR, 'builds', 'keep-build', '.next'),
+      path.join(TEST_DATA_DIR, '.ephemeral-builds', 'keep-build', '.next'),
+    ];
+    for (const dir of dirsToCreate) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'BUILD_ID'), 'test');
+    }
+
+    expect(deleteProject('del-build-1', TEST_DATA_DIR)).toBe(true);
+    expect(fs.existsSync(path.join(TEST_DATA_DIR, 'builds', 'del-build-1'))).toBe(false);
+    expect(fs.existsSync(path.join(TEST_DATA_DIR, '.ephemeral-builds', 'del-build-1'))).toBe(false);
+
+    const batch = deleteProjects(['del-build-2'], TEST_DATA_DIR);
+    expect(batch.deleted).toEqual(['del-build-2']);
+    expect(fs.existsSync(path.join(TEST_DATA_DIR, 'builds', 'del-build-2'))).toBe(false);
+    expect(fs.existsSync(path.join(TEST_DATA_DIR, '.ephemeral-builds', 'del-build-2'))).toBe(false);
+
+    expect(fs.existsSync(path.join(TEST_DATA_DIR, 'builds', 'keep-build'))).toBe(true);
+    expect(fs.existsSync(path.join(TEST_DATA_DIR, '.ephemeral-builds', 'keep-build'))).toBe(true);
   });
 
   it('deletes multiple projects and their files at once', () => {

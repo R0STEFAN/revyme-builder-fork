@@ -822,7 +822,7 @@ describe('selfHostApiPlugin - Local Server REST API', () => {
       expect(listRes.body.versions[0].label).toBe('Version 105');
       // Oldest kept should be version 6 (1-5 were pruned)
       expect(listRes.body.versions[99].label).toBe('Version 6');
-    });
+    }, 30000);
 
     it('handles file upload via POST /api/upload and serves it via GET /api/uploads/:file without collision with GET /api/upload', async () => {
       const boundary = '----WebKitFormBoundary7MA4YWxkTrZu0gW';

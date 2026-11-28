@@ -3,6 +3,7 @@ import path from 'node:path';
 import { spawn, exec, execSync, type ChildProcess } from 'node:child_process';
 import sharp from 'sharp';
 import { getDataDirs, getProject, readUploadsMeta } from './storage';
+import { writeJsonAtomicSync } from './fs-atomic';
 import { OPTIMIZE_IMAGES_SCRIPT, IMAGE_UTILS_TS } from '../src/shared/image-export-constants';
 import { ensureLinkResetInCss } from '../src/shared/link-reset';
 
@@ -408,7 +409,7 @@ const DEFAULT_PACKAGE_JSON = `{
 `;
 
 export class LocalServerManager {
-  private readonly buildsDir: string;
+  private readonly explicitBuildsDir: string | undefined;
   private readonly publicDir: string | null;
   private readonly servers = new Map<string, ProjectServerRecord>();
   private readonly activeBuildProcesses = new Map<string, ChildProcess>();
@@ -419,25 +420,25 @@ export class LocalServerManager {
   private readonly startupTimeoutMs: number;
 
   constructor(buildsDir?: string, options?: LocalServerOptions) {
-    this.buildsDir = buildsDir || path.join(getDataDirs().root, 'builds');
+    this.explicitBuildsDir = buildsDir || undefined;
     this.publicDir = options?.publicDir !== undefined ? options.publicDir : path.resolve(process.cwd(), 'public');
     this.spawnFn = options?.spawn || spawn;
     this.execFn = options?.exec || exec;
     this.execSyncFn = options?.execSync || execSync;
     this.startupTimeoutMs = options?.startupTimeoutMs ?? 15000;
+  }
 
-    if (!fs.existsSync(this.buildsDir)) {
-      try {
-        fs.mkdirSync(this.buildsDir, { recursive: true });
-      } catch {
-        // ignore if cannot create immediately
-      }
+  private resolveBuildsDir(): string {
+    if (this.explicitBuildsDir) {
+      return this.explicitBuildsDir;
     }
+    const subdir = process.env.REVYME_EPHEMERAL_BUILDS === '1' ? '.ephemeral-builds' : 'builds';
+    return path.join(getDataDirs().root, subdir);
   }
 
   getBuildDir(projectId: string): string {
     const safeId = sanitizeId(projectId);
-    return path.join(this.buildsDir, safeId);
+    return path.join(this.resolveBuildsDir(), safeId);
   }
 
   writeSuccessMarker(targetDir: string, buildId: string): void {
@@ -447,15 +448,11 @@ export class LocalServerManager {
         fs.mkdirSync(nextDir, { recursive: true });
       }
       const markerPath = path.join(nextDir, 'revyme-build-success.json');
-      fs.writeFileSync(
-        markerPath,
-        JSON.stringify({
-          success: true,
-          buildId,
-          builtAt: Date.now(),
-        }, null, 2),
-        'utf-8'
-      );
+      writeJsonAtomicSync(markerPath, {
+        success: true,
+        buildId,
+        builtAt: Date.now(),
+      });
       const failedMarker = path.join(nextDir, 'revyme-build-failed.json');
       if (fs.existsSync(failedMarker)) {
         try { fs.unlinkSync(failedMarker); } catch { /* ignore */ }
@@ -474,14 +471,10 @@ export class LocalServerManager {
       }
       if (fs.existsSync(nextDir)) {
         const failedMarker = path.join(nextDir, 'revyme-build-failed.json');
-        fs.writeFileSync(
-          failedMarker,
-          JSON.stringify({
-            failed: true,
-            failedAt: Date.now(),
-          }, null, 2),
-          'utf-8'
-        );
+        writeJsonAtomicSync(failedMarker, {
+          failed: true,
+          failedAt: Date.now(),
+        });
       }
     } catch {
       // ignore

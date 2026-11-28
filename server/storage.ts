@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import sharp from 'sharp';
 import type { Receipt } from '../packages/automation-core/src/contracts';
+import { writeFileAtomicSync, writeJsonAtomicSync, writeTempAndPublishSync } from './fs-atomic';
 
 // Disable sharp cache so Windows file locks on thumbnail files are released immediately after processing
 sharp.cache(false);
@@ -223,9 +224,7 @@ export function saveProject(
   };
 
   // Atomic write via temp file
-  const tmpPath = path.join(projectsDir, `${safeId}.tmp.${Date.now()}`);
-  fs.writeFileSync(tmpPath, JSON.stringify(record, null, 2), 'utf-8');
-  fs.renameSync(tmpPath, filePath);
+  writeJsonAtomicSync(filePath, record);
 
   return record;
 }
@@ -251,7 +250,7 @@ export function saveProjectThumbnail(
     const buffer = Buffer.from(match[2], 'base64');
     const filename = `thumbnail-${safeId}.${ext}`;
     const filePath = path.join(uploadsDir, filename);
-    fs.writeFileSync(filePath, buffer);
+    writeFileAtomicSync(filePath, buffer);
     previewUrl = `/api/uploads/${filename}?t=${Date.now()}`;
   }
 
@@ -262,9 +261,7 @@ export function saveProjectThumbnail(
     updatedAt: Date.now(),
   };
 
-  const tmpPath = path.join(projectsDir, `${safeId}.tmp.${Date.now()}`);
-  fs.writeFileSync(tmpPath, JSON.stringify(record, null, 2), 'utf-8');
-  fs.renameSync(tmpPath, filePath);
+  writeJsonAtomicSync(filePath, record);
 
   return record;
 }
@@ -273,7 +270,7 @@ export function saveProjectThumbnail(
  * Delete a project by ID.
  */
 export function deleteProject(id: string, customRoot?: string): boolean {
-  const { projectsDir, versionsDir, uploadsDir, thumbnailsDir } = getDataDirs(customRoot);
+  const { root, projectsDir, versionsDir, uploadsDir, thumbnailsDir } = getDataDirs(customRoot);
   const safeId = sanitizeId(id);
   const filePath = path.join(projectsDir, `${safeId}.json`);
 
@@ -289,6 +286,23 @@ export function deleteProject(id: string, customRoot?: string): boolean {
       fs.rmSync(projectVersionsDir, { recursive: true, force: true });
     } catch {
       // ignore cleanup error
+    }
+  }
+
+  for (const buildsSubdir of ['builds', '.ephemeral-builds']) {
+    const buildsBase = path.resolve(root, buildsSubdir);
+    const projectBuildDir = path.resolve(buildsBase, safeId);
+    if (
+      safeId &&
+      projectBuildDir !== buildsBase &&
+      projectBuildDir.startsWith(buildsBase + path.sep) &&
+      fs.existsSync(projectBuildDir)
+    ) {
+      try {
+        fs.rmSync(projectBuildDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup error
+      }
     }
   }
 
@@ -391,13 +405,7 @@ export function duplicateProject(
   const copied: string[] = [];
   let metadataWritten = false;
   const writeMetaAtomically = () => {
-    const tmp = `${uploadsMetaFile}.tmp.${crypto.randomUUID()}`;
-    try {
-      fs.writeFileSync(tmp, JSON.stringify(meta, null, 2), { encoding: 'utf8', flag: 'wx' });
-      fs.renameSync(tmp, uploadsMetaFile);
-    } finally {
-      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-    }
+    writeJsonAtomicSync(uploadsMetaFile, meta);
   };
   try {
     for (const filename of referenced) {
@@ -455,13 +463,14 @@ export function duplicateProject(
     const record: ProjectRecord = { id: newId, name: duplicateName, fileCount: Object.keys(duplicateData?.files ?? {}).length,
       createdAt: now, updatedAt: now, data: duplicateData, folderId: duplicateFolder,
       previewImage: rewrite(source.previewImage), revision: 1, receipts: {}, duplicateOrigin: options.origin };
-    const tmp = path.join(projectsDir, `${newId}.tmp.${crypto.randomUUID()}`);
-    try {
-      fs.writeFileSync(tmp, JSON.stringify(record, null, 2), { encoding: 'utf8', flag: 'wx' });
-      fs.linkSync(tmp, targetPath); // publish without ever overwriting an existing project
-    } finally {
-      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* published project remains authoritative */ }
-    }
+    writeTempAndPublishSync(
+      targetPath,
+      JSON.stringify(record, null, 2),
+      (tmpPath) => {
+        fs.linkSync(tmpPath, targetPath); // publish without ever overwriting an existing project
+      },
+      'utf8'
+    );
     return record;
   } catch (error) {
     for (const filename of copied) delete meta[filename];
@@ -508,7 +517,7 @@ export function saveFolder(name: string, customRoot?: string): ProjectFolder {
     createdAt: Date.now(),
   };
   folders.push(newFolder);
-  fs.writeFileSync(foldersFile, JSON.stringify(folders, null, 2), 'utf-8');
+  writeJsonAtomicSync(foldersFile, folders);
   return newFolder;
 }
 
@@ -521,7 +530,7 @@ export function renameFolder(id: string, name: string, customRoot?: string): Pro
   const idx = folders.findIndex((f) => f.id === id);
   if (idx === -1) return null;
   folders[idx].name = name.trim() || folders[idx].name;
-  fs.writeFileSync(foldersFile, JSON.stringify(folders, null, 2), 'utf-8');
+  writeJsonAtomicSync(foldersFile, folders);
   return folders[idx];
 }
 
@@ -533,7 +542,7 @@ export function deleteFolder(id: string, customRoot?: string): boolean {
   const folders = listFolders(customRoot);
   const nextFolders = folders.filter((f) => f.id !== id);
   if (nextFolders.length === folders.length) return false;
-  fs.writeFileSync(foldersFile, JSON.stringify(nextFolders, null, 2), 'utf-8');
+  writeJsonAtomicSync(foldersFile, nextFolders);
 
   // Unassign projects that belonged to this folder
   try {
@@ -546,7 +555,7 @@ export function deleteFolder(id: string, customRoot?: string): boolean {
         const parsed = JSON.parse(raw);
         if (parsed.folderId === id) {
           parsed.folderId = null;
-          fs.writeFileSync(filePath, JSON.stringify(parsed, null, 2), 'utf-8');
+          writeJsonAtomicSync(filePath, parsed);
         }
       } catch {
         // ignore single file error
@@ -580,7 +589,7 @@ export function setProjectFolder(
     const parsed = JSON.parse(raw);
     parsed.folderId = folderId;
     parsed.updatedAt = Date.now();
-    fs.writeFileSync(filePath, JSON.stringify(parsed, null, 2), 'utf-8');
+    writeJsonAtomicSync(filePath, parsed);
     return true;
   } catch (err) {
     console.error(`[Revyme Storage] Error updating project folder for ${safeId}:`, err);
@@ -638,7 +647,7 @@ export function readUploadsMeta(customRoot?: string): Record<string, UploadMeta>
     };
 
     for (const file of files) {
-      if (meta[file]) continue;
+      if (meta[file] || /\.tmp\.\d+\.[0-9a-f-]+$/i.test(file)) continue;
       const fullPath = path.join(uploadsDir, file);
       try {
         const stat = fs.statSync(fullPath);
@@ -675,7 +684,7 @@ export function readUploadsMeta(customRoot?: string): Record<string, UploadMeta>
 
     if (changed) {
       try {
-        fs.writeFileSync(uploadsMetaFile, JSON.stringify(meta, null, 2), 'utf-8');
+        writeJsonAtomicSync(uploadsMetaFile, meta);
       } catch {}
     }
   }
@@ -686,7 +695,7 @@ export function readUploadsMeta(customRoot?: string): Record<string, UploadMeta>
 export function writeUploadsMeta(meta: Record<string, UploadMeta>, customRoot?: string): void {
   const { uploadsMetaFile } = getDataDirs(customRoot);
   try {
-    fs.writeFileSync(uploadsMetaFile, JSON.stringify(meta, null, 2), 'utf-8');
+    writeJsonAtomicSync(uploadsMetaFile, meta);
   } catch (err) {
     console.error('[Revyme Storage] Failed to write uploads-meta.json:', err);
   }
@@ -709,7 +718,7 @@ export function saveUpload(
   const filename = `${uniquePrefix}-${nameWithoutExt}${ext}`;
   const filePath = path.join(uploadsDir, filename);
 
-  fs.writeFileSync(filePath, buffer);
+  writeFileAtomicSync(filePath, buffer);
 
   const videoExts = new Set(['.mp4', '.webm', '.mov', '.m4v', '.ogg']);
   const isVideo = videoExts.has(ext.toLowerCase());
@@ -751,7 +760,7 @@ export function saveUploadExact(
   const safeName = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_');
   const filePath = path.join(uploadsDir, safeName);
 
-  fs.writeFileSync(filePath, buffer);
+  writeFileAtomicSync(filePath, buffer);
 
   const ext = path.extname(safeName).toLowerCase();
   const videoExts = new Set(['.mp4', '.webm', '.mov', '.m4v', '.ogg']);
@@ -829,7 +838,7 @@ export async function ensureThumbnail(filename: string, customRoot?: string): Pr
     return thumbPath;
   }
 
-  const tmpPath = path.join(thumbnailsDir, `${thumbName}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`);
+  const tmpPath = path.join(thumbnailsDir, `${thumbName}.tmp.${process.pid}.${crypto.randomUUID()}`);
   try {
     // Decode from memory so Sharp does not keep the source file locked while a
     // project or asset is deleted on Windows.
@@ -877,7 +886,7 @@ export function listUploads(type?: 'image' | 'video', customRoot?: string, proje
   const records: UploadRecord[] = [];
   for (const file of files) {
     // Project preview screenshots for dashboard cards must not appear in project media manager
-    if (file.startsWith('thumbnail-')) continue;
+    if (file.startsWith('thumbnail-') || /\.tmp\.\d+\.[0-9a-f-]+$/i.test(file)) continue;
     const filePath = path.join(uploadsDir, file);
     try {
       const stat = fs.statSync(filePath);
@@ -1055,8 +1064,8 @@ export function saveProjectVersion(
             if (options.label) latestSameBranch.label = options.label;
             latestRecord.source = 'manual';
             if (options.label) latestRecord.label = options.label;
-            fs.writeFileSync(latestFilePath, JSON.stringify(latestRecord, null, 2), 'utf-8');
-            fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf-8');
+            writeJsonAtomicSync(latestFilePath, latestRecord);
+            writeJsonAtomicSync(manifestPath, manifest);
             return latestRecord;
           }
           return null; // identical, skip saving duplicate
@@ -1085,9 +1094,7 @@ export function saveProjectVersion(
   };
 
   const versionFilePath = path.join(projectVersionsDir, `${versionId}.json`);
-  const tmpPath = path.join(projectVersionsDir, `${versionId}.tmp.${now}`);
-  fs.writeFileSync(tmpPath, JSON.stringify(record, null, 2), 'utf-8');
-  fs.renameSync(tmpPath, versionFilePath);
+  writeJsonAtomicSync(versionFilePath, record);
 
   const summary: ProjectVersionSummary = {
     id: versionId,
@@ -1118,9 +1125,7 @@ export function saveProjectVersion(
     }
   }
 
-  const manifestTmp = path.join(projectVersionsDir, `manifest.tmp.${now}`);
-  fs.writeFileSync(manifestTmp, JSON.stringify(manifest, null, 2), 'utf-8');
-  fs.renameSync(manifestTmp, manifestPath);
+  writeJsonAtomicSync(manifestPath, manifest);
 
   return record;
 }
@@ -1240,7 +1245,7 @@ export function deleteProjectVersion(
     try {
       const manifest: ProjectVersionSummary[] = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
       const updated = manifest.filter((v) => v.id !== versionId);
-      fs.writeFileSync(manifestPath, JSON.stringify(updated, null, 2), 'utf-8');
+      writeJsonAtomicSync(manifestPath, updated);
       return true;
     } catch {
       return false;

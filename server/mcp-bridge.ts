@@ -3,6 +3,7 @@ import path from 'node:path';
 import { exec, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { listProjects, getProject } from './storage';
+import { writeJsonAtomicSync } from './fs-atomic';
 
 export function assertProjectScopedPath(filePath: unknown): void {
   const p = String(filePath ?? '').trim();
@@ -479,9 +480,7 @@ function saveChatSessions(map: Map<string, string>): void {
     for (const [k, v] of map.entries()) {
       obj[k] = v;
     }
-    const dir = path.dirname(SESSIONS_FILE);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(SESSIONS_FILE, JSON.stringify(obj, null, 2), 'utf-8');
+    writeJsonAtomicSync(SESSIONS_FILE, obj);
   } catch { /* ignore */ }
 }
 
