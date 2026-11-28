@@ -259,7 +259,11 @@ describe('evidence-sanitize', () => {
 
       trace.warn('sandbox:retry', { apiKey: 'secret-key', attempt: 1, msg: 'data:image/png;base64,ZZZ' });
 
-      expect(warnSpy).toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledWith('[sandbox:retry]', {
+        apiKey: '[redacted]',
+        attempt: 1,
+        msg: '[redacted]',
+      });
       expect(postMessage).toHaveBeenCalledWith(
         {
           __sandbox: true,
@@ -276,6 +280,65 @@ describe('evidence-sanitize', () => {
         },
         '*',
       );
+    });
+
+    it('sanitizes console.error output and recorded error message/stack on Error and object payloads', () => {
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const err = new Error('auth failed with Bearer eyJhbGciOiJIUzI1NiJ9.abcdef1234567890 and data:image/png;base64,AAA');
+      (err as unknown as Record<string, unknown>).token = 'raw-secret-tok';
+      err.stack = 'Error: auth failed\n    at https://u:p@example.com/app.js:10:2\n    at data:text/javascript,secret';
+
+      trace.error('api:call', err);
+
+      expect(errSpy).toHaveBeenCalledTimes(1);
+      const [prefix, loggedMsg, loggedErr] = errSpy.mock.calls[0];
+      expect(prefix).toBe('[api:call]');
+      expect(String(loggedMsg)).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+      expect(String(loggedMsg)).not.toContain('base64,AAA');
+      expect(String(loggedMsg)).toContain('[redacted]');
+      expect(JSON.stringify(loggedErr)).not.toContain('raw-secret-tok');
+      expect(JSON.stringify(loggedErr)).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+      expect(JSON.stringify(loggedErr)).not.toContain('base64,AAA');
+
+      const entries = trace.getByType('error');
+      expect(entries).toHaveLength(1);
+      expect(entries[0].data.message).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+      expect(entries[0].data.message).toContain('[redacted]');
+      expect(JSON.stringify(entries[0].data.stack)).not.toContain('u:p@');
+    });
+
+    it('preserves accurate before/after diffing on >512-char code strings while still redacting secrets/URIs', () => {
+      const paddingLines = Array.from({ length: 18 }, (_, i) => `const line${i} = "padding-value-${i}-0123456789abcdef";`);
+      const codeBefore = [
+        ...paddingLines,
+        'const avatar = "data:image/png;base64,SECRET_IMAGE_BYTES";',
+        'const label = "Old CTA Text";',
+      ].join('\n');
+      expect(codeBefore.length).toBeGreaterThan(700);
+
+      // (a) Identical >512-char strings report changed: false and no bogus diff
+      trace.before('code-same', codeBefore);
+      trace.after('code-same', codeBefore);
+
+      // (b) Edits past char 512 are detected accurately without leaking data: URIs
+      const codeAfter = [
+        ...paddingLines,
+        'const avatar = "data:image/png;base64,SECRET_IMAGE_BYTES";',
+        'const label = "New CTA Text";',
+      ].join('\n');
+      trace.before('code-edit', codeBefore);
+      trace.after('code-edit', codeAfter);
+
+      const entries = trace.getByType('after');
+      expect(entries).toHaveLength(2);
+      expect(entries[0].data.changed).toBe(false);
+      expect(entries[0].data.diff).toBeNull();
+
+      expect(entries[1].data.changed).toBe(true);
+      expect(entries[1].data.diff).toContain('Line 20:');
+      expect(entries[1].data.diff).toContain('Old CTA Text');
+      expect(entries[1].data.diff).toContain('New CTA Text');
+      expect(JSON.stringify(entries[1].data)).not.toContain('SECRET_IMAGE_BYTES');
     });
   });
 });

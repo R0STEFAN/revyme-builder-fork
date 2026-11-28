@@ -130,7 +130,10 @@ class DebugTrace {
   /** Record state before a mutation (call .after() after the mutation) */
   before(key: string, value: any): void {
     if (!this.enabled) return;
-    this.pendingBefore.set(key, this.snapshot(value));
+    const snap = typeof value === 'string'
+      ? this.snapshot(value, Number.MAX_SAFE_INTEGER)
+      : this.snapshot(value);
+    this.pendingBefore.set(key, snap);
   }
 
   /** Record state after a mutation (pairs with .before()) */
@@ -140,16 +143,17 @@ class DebugTrace {
     this.pendingBefore.delete(key);
 
     if (typeof beforeVal === 'string' && typeof value === 'string') {
-      // For code strings: store a compact diff (first changed line)
-      this.add('after', key, {
+      const afterVal = this.snapshot(value, Number.MAX_SAFE_INTEGER) as string;
+      // For code strings: diff sanitized full strings, then store a compact diff (first changed line)
+      this.record('after', key, {
         before: this.truncate(beforeVal, 200),
-        after: this.truncate(this.snapshot(value), 200),
-        changed: beforeVal !== value,
-        diff: this.simpleDiff(beforeVal, value as string),
+        after: this.truncate(afterVal, 200),
+        changed: beforeVal !== afterVal,
+        diff: this.simpleDiff(beforeVal, afterVal),
       });
     } else {
-      this.add('after', key, {
-        before: beforeVal,
+      this.record('after', key, {
+        before: typeof beforeVal === 'string' ? this.snapshot(beforeVal) : beforeVal,
         after: this.snapshot(value),
       });
     }
@@ -171,13 +175,22 @@ class DebugTrace {
    *  error so it can't be missed, but stored under its own type so a trace
    *  read (or a CI grep) can tell "we handled this" from "this broke". */
   warn(category: string, data?: any): void {
-    console.warn(`[${category}]`, data ?? '');
-    this.add('warn', category, data);
+    const cleanData = data !== undefined ? this.snapshot(data) : undefined;
+    console.warn(`[${category}]`, cleanData ?? '');
+    this.record('warn', category, cleanData);
   }
 
   error(category: string, err: any): void {
-    // Always log to DevTools console for immediate visibility
-    console.error(`[${category}]`, err?.message || String(err), err);
+    const sanitizedErr = err !== undefined ? this.snapshot(err) : undefined;
+    const cleanMessage = (sanitizedErr && typeof sanitizedErr === 'object' && sanitizedErr.message)
+      ? String(sanitizedErr.message)
+      : typeof sanitizedErr === 'string'
+        ? sanitizedErr
+        : (err !== null && typeof err === 'object')
+          ? (sanitizedErr?.name ? String(sanitizedErr.name) : '[object Object]')
+          : String(sanitizedErr);
+    // Always log sanitized error to DevTools console for immediate visibility
+    console.error(`[${category}]`, cleanMessage, sanitizedErr);
     // `stack` is a string on live Error objects, but errors that crossed the
     // bridge arrive structured-cloned as plain objects whose stack may
     // already be an ARRAY (the sandbox's trace payload shape) — calling
@@ -185,12 +198,13 @@ class DebugTrace {
     // error handler, masking the original failure (live find 2026-07-19:
     // the export capture's failed dynamic import).
     const rawStack = err?.stack;
-    const stack = typeof rawStack === 'string'
+    const stackSlice = typeof rawStack === 'string'
       ? rawStack.split('\n').slice(0, 5)
       : Array.isArray(rawStack) ? rawStack.slice(0, 5) : undefined;
-    this.add('error', category, {
-      message: err?.message || String(err),
-      stack,
+    const cleanStack = stackSlice !== undefined ? this.snapshot(stackSlice) : undefined;
+    this.record('error', category, {
+      message: cleanMessage,
+      stack: cleanStack,
     });
   }
 
@@ -277,12 +291,18 @@ class DebugTrace {
 
   private add(type: TraceEntry['type'], category: string, data?: any): void {
     if (!this.enabled) return;
+    const cleanData = data !== undefined ? this.snapshot(data) : undefined;
+    this.record(type, category, cleanData);
+  }
+
+  private record(type: TraceEntry['type'], category: string, cleanData?: any): void {
+    if (!this.enabled) return;
 
     const entry: TraceEntry = {
       ts: performance.now() - this.startTime,
       type,
       category,
-      data: data !== undefined ? this.snapshot(data) : undefined,
+      data: cleanData,
     };
 
     // Always add to main buffer. AMORTISED trim: the old `slice(-maxSize)` ran
@@ -321,8 +341,8 @@ class DebugTrace {
   }
 
   /** Deep-clone and sanitize data to prevent mutation or secret/URI leakage after recording */
-  private snapshot(value: any): any {
-    return sanitizeTracePayload(value);
+  private snapshot(value: any, maxStringLen?: number): any {
+    return sanitizeTracePayload(value, maxStringLen);
   }
 
   /** Truncate long strings */

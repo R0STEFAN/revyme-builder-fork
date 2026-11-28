@@ -49,7 +49,14 @@ describe('PostMessageBridge — warn traceEvent ferry', () => {
         snapshotUri: 'data:image/png;base64,AAAA',
       },
     );
-    expect(warnConsoleSpy).toHaveBeenCalled();
+    expect(warnConsoleSpy).toHaveBeenCalledWith(
+      '[sandbox:canvas-sandbox:captureElement:blank-frame-retry]',
+      {
+        attempt: 1,
+        token: '[redacted]',
+        snapshotUri: '[redacted]',
+      },
+    );
 
     const warnEntries = trace.getByType('warn');
     expect(warnEntries).toHaveLength(1);
