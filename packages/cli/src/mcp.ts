@@ -22,7 +22,13 @@ const DEFAULT_MCP_BRIDGE_URL = 'http://127.0.0.1:8082';
 const DEFAULT_PREVIEW_URL = 'http://localhost:5175';
 const DEFAULT_BUILDER_URL = 'http://localhost:3333';
 const WRAPPER_ARG_KEYS = ['projectId', 'branchId', 'filePath', 'dryRun', 'headless'] as const;
-const BRIDGE_BACKED_TOOLS = new Set(['observe.screenshot', 'observe.audit', 'observe.viewportSummary']);
+const BRIDGE_BACKED_TOOLS = new Set([
+  'observe.selection',
+  'observe.layout',
+  'observe.visuals',
+  'observe.audit',
+  'observe.screenshot',
+]);
 
 function resolveBridgeUrl(customUrl?: string): string {
   return (
@@ -35,16 +41,24 @@ function resolveBridgeUrl(customUrl?: string): string {
 
 /**
  * Strip MCP wrapper fields from raw tool arguments unless the target
- * operation schema explicitly declares them on its Zod v4 `.shape`.
+ * operation schema explicitly declares them on its Zod v4 `.shape`
+ * (or declares `targetFile` / `path` for the `filePath` alias).
  */
 export function sanitizeWrapperArgs(
   rawArgs: Record<string, unknown>,
   inputSchema: unknown
 ): Record<string, unknown> {
   const shape = (inputSchema as { shape?: Record<string, unknown> } | undefined)?.shape;
+  const hasKey = (key: string) => Boolean(shape && Object.prototype.hasOwnProperty.call(shape, key));
   const cleaned = { ...rawArgs };
   for (const key of WRAPPER_ARG_KEYS) {
-    if (!shape || !Object.prototype.hasOwnProperty.call(shape, key)) {
+    if (key === 'filePath') {
+      if (!hasKey('filePath') && !hasKey('targetFile') && !hasKey('path')) {
+        delete cleaned.filePath;
+      }
+      continue;
+    }
+    if (!hasKey(key)) {
       delete cleaned[key];
     }
   }
@@ -75,8 +89,9 @@ export function resolveCallScope(
 
   const projectId =
     rawProjectId ||
-    effectiveConfig.projectId ||
-    (configOverride ? process.env.REVYME_PROJECT_ID : undefined) ||
+    (configOverride
+      ? configOverride.projectId || process.env.REVYME_PROJECT_ID
+      : effectiveConfig.projectId) ||
     (policy === 'global' ? 'meta-project' : undefined);
 
   if (policy !== 'global' && !projectId) {
@@ -89,8 +104,9 @@ export function resolveCallScope(
     policy === 'project-bound'
       ? 'main'
       : rawBranchId ||
-        effectiveConfig.branchId ||
-        (configOverride ? process.env.REVYME_BRANCH_ID : undefined) ||
+        (configOverride
+          ? configOverride.branchId || process.env.REVYME_BRANCH_ID
+          : effectiveConfig.branchId) ||
         'main';
 
   const scopeFilePath =
@@ -274,7 +290,7 @@ export async function captureHeadlessScreenshot({
 
 export function createBridgeScreenshotService(
   customUrl?: string,
-  deps?: { launchBrowser?: () => Promise<any> }
+  deps?: { launchBrowser?: () => Promise<any>; headless?: boolean }
 ) {
   const bridgeUrl = resolveBridgeUrl(customUrl);
 
@@ -294,9 +310,11 @@ export function createBridgeScreenshotService(
         };
       }
 
-      const preferHeadless = process.env.REVYME_HEADLESS_SCREENSHOT === '1' ||
-                             process.env.REVYME_HEADLESS_SCREENSHOT === 'true' ||
-                             Boolean(headless);
+      const explicitHeadless = Boolean(headless) || Boolean(deps?.headless);
+      const preferHeadless =
+        explicitHeadless ||
+        process.env.REVYME_HEADLESS_SCREENSHOT === '1' ||
+        process.env.REVYME_HEADLESS_SCREENSHOT === 'true';
 
       if (preferHeadless) {
         const headlessResult = await captureHeadlessScreenshot({
@@ -308,7 +326,7 @@ export function createBridgeScreenshotService(
           backgroundColor,
           launchBrowser: deps?.launchBrowser,
         });
-        if (headlessResult?.available) {
+        if (headlessResult?.available || explicitHeadless) {
           return headlessResult;
         }
       }
@@ -607,7 +625,9 @@ export function createMcpServer(options: McpServerOptions): Server {
       throw err;
     }
 
-    if ((BRIDGE_BACKED_TOOLS.has(op.name) || op.environment === 'browser') && !rawArgs.headless) {
+    const headless = Boolean(rawArgs.headless);
+
+    if ((BRIDGE_BACKED_TOOLS.has(op.name) || op.environment === 'browser') && !headless) {
       const bridgeStatusUrl = resolveBridgeUrl(options.bridgeUrl);
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 1_500);
@@ -667,8 +687,8 @@ export function createMcpServer(options: McpServerOptions): Server {
       signal: extra.signal || new AbortController().signal,
       trace,
       adapters: {
-        screenshotService: createBridgeScreenshotService(options.bridgeUrl),
-        auditSnapshotService: createBridgeAuditSnapshotService(options.bridgeUrl),
+        screenshotService: createBridgeScreenshotService(options.bridgeUrl, { headless }),
+        ...(headless ? {} : { auditSnapshotService: createBridgeAuditSnapshotService(options.bridgeUrl) }),
       },
     };
 

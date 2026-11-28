@@ -1,10 +1,15 @@
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import {
+  defaultRegistry,
+  observeAuditOperation,
+  observeScreenshotOperation,
+} from '@revyme/automation-core';
 import { AutomationClient } from '../src/client';
 import { createMcpServer, resolveCallScope, sanitizeWrapperArgs } from '../src/mcp';
 
@@ -102,6 +107,176 @@ describe('MCP dynamic ScopeGate & Zod v4 arg stripping', () => {
         fileSchema,
       ),
     ).toEqual({ filePath: 'app/page.client.tsx', nodeId: 'root' });
+
+    // Preserves filePath alias for operations declaring targetFile or path
+    const targetFileSchema = z.object({ targetFile: z.string() });
+    expect(
+      sanitizeWrapperArgs({ projectId: 'p1', branchId: 'main', filePath: 'app/page.client.tsx', targetFile: 'app/page.client.tsx' }, targetFileSchema),
+    ).toEqual({ filePath: 'app/page.client.tsx', targetFile: 'app/page.client.tsx' });
+
+    const pathOnlySchema = z.object({ path: z.string().min(1) });
+    expect(
+      sanitizeWrapperArgs({ projectId: 'p1', branchId: 'main', filePath: 'components/Card.tsx' }, pathOnlySchema),
+    ).toEqual({ filePath: 'components/Card.tsx' });
+  });
+
+  it('retains declared branchId and filePath alias end-to-end through createMcpServer callTool', async () => {
+    const autoClient = new AutomationClient({ apiUrl: 'http://localhost:3000' });
+    const executeSpy = vi.spyOn(autoClient, 'execute').mockResolvedValue({
+      ok: true,
+      data: { clean: true },
+      meta: { commitStatus: 'not_committed', revision: 1 },
+    } as any);
+
+    const server = createMcpServer({
+      client: autoClient,
+      config: {
+        projectId: 'proj-1',
+        branchId: 'main',
+        apiUrl: 'http://localhost:3000',
+        projectDir: process.cwd(),
+      },
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'e2e-wrapper-client', version: '2.0.0' }, { capabilities: {} });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      // (a) diagnostics.projectCheck declares branchId and targetFile (not filePath)
+      const diagRes = await client.callTool({
+        name: 'diagnostics.projectCheck',
+        arguments: { branchId: 'feat-ui', filePath: 'app/page.client.tsx', strict: true },
+      });
+      expect(diagRes.isError).toBe(false);
+      expect(executeSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ projectId: 'proj-1', branchId: 'feat-ui', filePath: 'app/page.client.tsx' }),
+        'diagnostics.projectCheck',
+        { branchId: 'feat-ui', filePath: 'app/page.client.tsx', strict: true },
+        expect.any(Object),
+      );
+      const diagForwarded = executeSpy.mock.calls[0][2] as Record<string, unknown>;
+      expect(defaultRegistry.validateInput('diagnostics.projectCheck', diagForwarded).ok).toBe(true);
+
+      // (b) codeFiles.read declares path (not filePath) and still accepts filePath alias
+      executeSpy.mockClear();
+      const readRes = await client.callTool({
+        name: 'codeFiles.read',
+        arguments: { filePath: 'components/Hero.tsx' },
+      });
+      expect(readRes.isError).toBe(false);
+      expect(executeSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ projectId: 'proj-1', branchId: 'main', filePath: 'components/Hero.tsx' }),
+        'codeFiles.read',
+        { filePath: 'components/Hero.tsx' },
+        expect.any(Object),
+      );
+      const readForwarded = executeSpy.mock.calls[0][2] as Record<string, unknown>;
+      expect(defaultRegistry.validateInput('codeFiles.read', readForwarded)).toMatchObject({
+        ok: true,
+        data: { path: 'components/Hero.tsx' },
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('enforces SCOPE_AMBIGUOUS across bridge-backed observe.* tools and bypasses /rpc when headless is true', async () => {
+    const autoClient = new AutomationClient({ apiUrl: 'http://localhost:3000' });
+    const executeSpy = vi.spyOn(autoClient, 'execute');
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith('/api/mcp/status')) {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            activeTabs: 1,
+            pendingRequests: 0,
+            activeTabsInfo: [{ websiteId: 'other-proj', role: 'canvas' }],
+          }),
+        } as any;
+      }
+      throw new Error(`Unexpected bridge fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const server = createMcpServer({
+      client: autoClient,
+      config: {
+        projectId: 'target-proj',
+        branchId: 'main',
+        apiUrl: 'http://localhost:3000',
+        projectDir: process.cwd(),
+      },
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'bridge-tools-client', version: '2.0.0' }, { capabilities: {} });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      for (const tool of [
+        { name: 'observe.selection', args: {} },
+        { name: 'observe.layout', args: {} },
+        { name: 'observe.visuals', args: { nodeId: 'root' } },
+        { name: 'observe.audit', args: { filePath: 'app/page.client.tsx', viewport: 'desktop' } },
+        { name: 'observe.screenshot', args: { filePath: 'app/page.client.tsx', viewport: 'desktop' } },
+      ]) {
+        const res = await client.callTool({ name: tool.name, arguments: tool.args });
+        expect(res.isError, tool.name).toBe(true);
+        const payload = JSON.parse(getTextContent(res));
+        expect(payload.error.code, tool.name).toBe('SCOPE_AMBIGUOUS');
+      }
+      expect(executeSpy).not.toHaveBeenCalled();
+
+      // headless: true must bypass BOTH /api/mcp/status AND any /rpc call in adapters
+      fetchMock.mockClear();
+      executeSpy.mockImplementation(async (scope, toolName, input, options) => {
+        const snapshot = {
+          scope,
+          revision: 1,
+          files: new Map([['app/page.client.tsx', '<div data-id="root">Hello</div>']]),
+          config: {},
+        };
+        if (toolName === 'observe.screenshot') {
+          const data = await observeScreenshotOperation.execute(snapshot, input as any, options?.context as any);
+          return { ok: true, data, meta: { commitStatus: 'not_committed', revision: 1 } } as any;
+        }
+        if (toolName === 'observe.audit') {
+          const data = await observeAuditOperation.execute(snapshot, input as any, options?.context as any);
+          return { ok: true, data, meta: { commitStatus: 'not_committed', revision: 1 } } as any;
+        }
+        throw new Error(`Unexpected tool ${toolName}`);
+      });
+
+      const shotRes = await client.callTool({
+        name: 'observe.screenshot',
+        arguments: { filePath: 'app/page.client.tsx', viewport: 'desktop', headless: true },
+      });
+      expect(shotRes.isError).toBe(false);
+      expect(JSON.parse(getTextContent(shotRes)).data.primary.reason).toBe('HEADLESS_CAPTURE_FAILED');
+
+      const auditRes = await client.callTool({
+        name: 'observe.audit',
+        arguments: { filePath: 'app/page.client.tsx', viewport: 'desktop', headless: true },
+      });
+      expect(auditRes.isError).toBe(false);
+      expect(JSON.parse(getTextContent(auditRes)).data.status).toBe('pending');
+
+      const fetchedUrls = fetchMock.mock.calls.map(([url]) => String(url));
+      expect(fetchedUrls.some((u) => u.includes('/api/mcp/status'))).toBe(false);
+      expect(fetchedUrls.some((u) => u.includes('/rpc'))).toBe(false);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('does not export hardcoded REVYME_PROJECT_ID or REVYME_BRANCH_ID fallbacks in server/run-mcp.sh', () => {
+    const runMcpPath = resolve(__dirname, '../../../server/run-mcp.sh');
+    const script = readFileSync(runMcpPath, 'utf8');
+    expect(script).not.toContain('REVYME_PROJECT_ID');
+    expect(script).not.toContain('REVYME_BRANCH_ID');
+    expect(script).not.toContain('proj-1794658551528-jjgs43');
   });
 
   it('returns SCOPE_AMBIGUOUS when active canvas tabs belong solely to a different websiteId', async () => {
