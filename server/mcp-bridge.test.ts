@@ -260,6 +260,48 @@ describe('McpBridge', () => {
       current.res.emit('close');
     });
 
+    it('chooses the viewport summary from the tab matching the requested revision', async () => {
+      const stale = createMockReqRes({ method: 'GET', url: '/bridge/events?websiteId=target-site' });
+      const current = createMockReqRes({ method: 'GET', url: '/bridge/events?websiteId=target-site' });
+      bridge.handleEventsStream(stale.req, stale.res);
+      bridge.handleEventsStream(current.req, current.res);
+      const { res } = createMockReqRes({ method: 'POST', url: '/rpc' });
+
+      const rpcPromise = bridge.handleRpc(JSON.stringify({
+        method: 'observeViewportSummary',
+        params: { projectId: 'target-site', revision: 12, viewport: 'desktop', foldHeight: 800 },
+      }), res);
+      const staleRequest = JSON.parse(stale.res.writtenData[1].slice('data: '.length));
+      const currentRequest = JSON.parse(current.res.writtenData[1].slice('data: '.length));
+      expect(staleRequest.id).not.toBe(currentRequest.id);
+
+      const resultResponse = () => ({ statusCode: 200, headers: {}, setHeader() {}, end() {} });
+      bridge.handleResult(JSON.stringify({ id: staleRequest.id, result: {
+        status: 'unavailable', reason: 'REVISION_MISMATCH', revision: 11,
+      } }), resultResponse());
+      bridge.handleResult(JSON.stringify({ id: currentRequest.id, result: {
+        status: 'ready',
+        revision: 12,
+        viewport: 'desktop',
+        viewportWidth: 1200,
+        foldHeight: 800,
+        items: [{ nodeId: 'hero', role: 'heading', name: 'Hello', place: 'in', box: { left: 10, top: 20, width: 200, height: 40 } }],
+      } }), resultResponse());
+
+      await rpcPromise;
+      expect(res.statusCode).toBe(200);
+      expect(JSON.parse(res.writtenData.join(''))).toMatchObject({
+        ok: true,
+        result: {
+          status: 'ready',
+          revision: 12,
+          items: [{ nodeId: 'hero', role: 'heading', name: 'Hello', place: 'in' }],
+        },
+      });
+      stale.res.emit('close');
+      current.res.emit('close');
+    });
+
     it('does not fall back to a different project tab for project-scoped RPC', async () => {
       const other = createMockReqRes({ method: 'GET', url: '/bridge/events?websiteId=other-site' });
       bridge.handleEventsStream(other.req, other.res);

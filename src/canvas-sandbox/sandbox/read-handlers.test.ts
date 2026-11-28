@@ -3,8 +3,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import path from 'node:path';
 import sandboxConfig from '../../../vite.sandbox.config';
 import previewConfig from '../../../vite.preview.config';
-import { setContentRoot } from './sandbox-state';
-import { captureElement } from './read-handlers';
+import { setContentRoot, setCurrentSandboxTransform } from './sandbox-state';
+import { captureElement, getViewportSummary } from './read-handlers';
 
 const toPngMock = vi.fn().mockResolvedValue('data:image/png;base64,ok');
 const toJpegMock = vi.fn().mockResolvedValue('data:image/jpeg;base64,ok');
@@ -239,6 +239,170 @@ describe('captureElement', () => {
     });
     expect(okRes).toBe('data:image/png;base64,ok-variant');
     expect(plain.hasAttribute('data-variant')).toBe(false);
+  });
+});
+
+function mockRect(el: Element, rect: { left: number; top: number; width: number; height: number }) {
+  vi.spyOn(el, 'getBoundingClientRect').mockReturnValue({
+    left: rect.left,
+    top: rect.top,
+    width: rect.width,
+    height: rect.height,
+    x: rect.left,
+    y: rect.top,
+    right: rect.left + rect.width,
+    bottom: rect.top + rect.height,
+    toJSON: () => ({}),
+  } as DOMRect);
+}
+
+describe('getViewportSummary', () => {
+  it('skips overlay portals, normalizes against vpRoot + scale, maps ARIA roles, and safely falls back when Range.getBoundingClientRect is absent in jsdom', async () => {
+    const root = document.createElement('div');
+    const portal = document.createElement('div');
+    portal.setAttribute('data-viewport', 'desktop');
+    portal.setAttribute('data-overlay-portal', 'desktop');
+    const portalBtn = document.createElement('button');
+    portalBtn.setAttribute('data-id', 'portal-btn');
+    portalBtn.textContent = 'Portal Ghost';
+    mockRect(portalBtn, { left: 100, top: 100, width: 100, height: 40 });
+    portal.appendChild(portalBtn);
+
+    const vpRoot = document.createElement('div');
+    vpRoot.setAttribute('data-viewport', 'desktop');
+    vpRoot.setAttribute('data-viewport-width', '1200');
+    mockRect(vpRoot, { left: 100, top: 50, width: 600, height: 500 });
+
+    const header = document.createElement('header');
+    header.setAttribute('data-id', 'hdr');
+    mockRect(header, { left: 100, top: 50, width: 600, height: 40 });
+
+    const nav = document.createElement('nav');
+    nav.setAttribute('data-id', 'nav');
+    nav.setAttribute('aria-label', 'Primary');
+    mockRect(nav, { left: 110, top: 55, width: 100, height: 30 });
+
+    const link = document.createElement('a');
+    link.setAttribute('data-id', 'docs-link');
+    link.setAttribute('href', '/docs');
+    link.textContent = 'Docs';
+    mockRect(link, { left: 115, top: 60, width: 30, height: 15 });
+
+    const heading = document.createElement('h1');
+    heading.setAttribute('data-id', 'title');
+    heading.textContent = 'Hero Title';
+    mockRect(heading, { left: 110, top: 100, width: 200, height: 25 });
+
+    const section = document.createElement('section');
+    section.setAttribute('data-id', 'sec');
+    section.setAttribute('aria-label', 'Pricing');
+    mockRect(section, { left: 100, top: 440, width: 600, height: 50 });
+
+    const footer = document.createElement('footer');
+    footer.setAttribute('data-id', 'ftr');
+    mockRect(footer, { left: 100, top: 500, width: 600, height: 40 });
+
+    const embeddedBtn = document.createElement('button');
+    embeddedBtn.textContent = 'Inside Code Component';
+    mockRect(embeddedBtn, { left: 710, top: 100, width: 80, height: 20 });
+
+    vpRoot.append(header, nav, link, heading, section, footer, embeddedBtn);
+    root.append(portal, vpRoot);
+    setContentRoot(root);
+    setCurrentSandboxTransform({ x: 0, y: 0, scale: 0.5 });
+
+    try {
+      const items = await getViewportSummary('desktop', 800);
+      expect(items.some((item) => item.nodeId === 'portal-btn')).toBe(false);
+
+      expect(items.find((i) => i.nodeId === 'hdr')).toMatchObject({
+        role: 'banner',
+        place: 'in',
+        box: { left: 0, top: 0, width: 1200, height: 80 },
+      });
+      expect(items.find((i) => i.nodeId === 'nav')).toMatchObject({
+        role: 'navigation',
+        name: 'Primary',
+        place: 'in',
+      });
+      expect(items.find((i) => i.nodeId === 'docs-link')).toMatchObject({
+        role: 'link',
+        name: 'Docs',
+        place: 'in',
+      });
+      expect(items.find((i) => i.nodeId === 'title')).toMatchObject({
+        role: 'heading',
+        name: 'Hero Title',
+        place: 'in',
+        box: { left: 20, top: 100, width: 400, height: 50 },
+      });
+      expect(items.find((i) => i.nodeId === 'sec')).toMatchObject({
+        role: 'region',
+        name: 'Pricing',
+        place: 'partly',
+        box: { left: 0, top: 780, width: 1200, height: 100 },
+      });
+      expect(items.find((i) => i.nodeId === 'ftr')).toMatchObject({
+        role: 'contentinfo',
+        place: 'below',
+        box: { left: 0, top: 900, width: 1200, height: 80 },
+      });
+      expect(items.find((i) => i.nodeId === null && i.name === 'Inside Code Component')).toMatchObject({
+        nodeId: null,
+        role: 'button',
+        place: 'aside',
+        box: { left: 1220, top: 100, width: 160, height: 40 },
+      });
+    } finally {
+      setCurrentSandboxTransform({ x: 0, y: 0, scale: 1 });
+    }
+  });
+
+  it('uses Range.getBoundingClientRect on text-bearing leaf elements when supported', async () => {
+    const root = document.createElement('div');
+    const vpRoot = document.createElement('div');
+    vpRoot.setAttribute('data-viewport', 'desktop');
+    vpRoot.setAttribute('data-viewport-width', '1200');
+    mockRect(vpRoot, { left: 0, top: 0, width: 1200, height: 800 });
+
+    const p = document.createElement('p');
+    p.setAttribute('data-id', 'copy');
+    p.textContent = 'Tight text box';
+    // Element box spans full width, while Range measures the tight glyph bounds
+    mockRect(p, { left: 0, top: 20, width: 1200, height: 24 });
+
+    vpRoot.appendChild(p);
+    root.appendChild(vpRoot);
+    setContentRoot(root);
+    setCurrentSandboxTransform({ x: 0, y: 0, scale: 1 });
+
+    const createRangeSpy = vi.spyOn(document, 'createRange').mockReturnValue({
+      selectNodeContents: vi.fn(),
+      getBoundingClientRect: () => ({
+        left: 24,
+        top: 22,
+        width: 112,
+        height: 18,
+        x: 24,
+        y: 22,
+        right: 136,
+        bottom: 40,
+      }),
+    } as unknown as Range);
+
+    try {
+      const items = await getViewportSummary('desktop', 800);
+      expect(items).toHaveLength(1);
+      expect(items[0]).toMatchObject({
+        nodeId: 'copy',
+        role: 'paragraph',
+        name: 'Tight text box',
+        place: 'in',
+        box: { left: 24, top: 22, width: 112, height: 18 },
+      });
+    } finally {
+      createRangeSpy.mockRestore();
+    }
   });
 });
 

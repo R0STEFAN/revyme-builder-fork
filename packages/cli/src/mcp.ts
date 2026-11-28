@@ -27,6 +27,7 @@ const BRIDGE_BACKED_TOOLS = new Set([
   'observe.layout',
   'observe.visuals',
   'observe.audit',
+  'observe.viewportSummary',
   'observe.screenshot',
 ]);
 
@@ -419,6 +420,30 @@ export function createBridgeScreenshotService(
   };
 }
 
+async function postBridgeRpc(
+  bridgeUrl: string,
+  method: string,
+  params: Record<string, unknown>,
+  label: string,
+): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const response = await fetch(`${bridgeUrl}/rpc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ method, params }),
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(`${label} returned HTTP ${response.status}`);
+    const payload = await response.json() as { ok?: boolean; result?: unknown; error?: string };
+    if (!payload.ok) throw new Error(payload.error || `${label} returned an empty response`);
+    return payload.result;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function createBridgeAuditSnapshotService(customUrl?: string) {
   const bridgeUrl = resolveBridgeUrl(customUrl);
 
@@ -432,33 +457,49 @@ function createBridgeAuditSnapshotService(customUrl?: string) {
       properties?: string[];
       nodeIds?: string[];
     }) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 15_000);
-      try {
-        const response = await fetch(`${bridgeUrl}/rpc`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            method: 'observeAuditSnapshot',
-            params: {
-              projectId,
-              branchId,
-              filePath,
-              revision,
-              viewport,
-              ...(properties ? { properties } : {}),
-              ...(nodeIds ? { nodeIds } : {}),
-            },
-          }),
-          signal: controller.signal,
-        });
-        if (!response.ok) throw new Error(`Audit snapshot bridge returned HTTP ${response.status}`);
-        const payload = await response.json() as { ok?: boolean; result?: unknown; error?: string };
-        if (!payload.ok) throw new Error(payload.error || 'Audit snapshot bridge returned an empty response');
-        return payload.result;
-      } finally {
-        clearTimeout(timer);
-      }
+      return await postBridgeRpc(
+        bridgeUrl,
+        'observeAuditSnapshot',
+        {
+          projectId,
+          branchId,
+          filePath,
+          revision,
+          viewport,
+          ...(properties ? { properties } : {}),
+          ...(nodeIds ? { nodeIds } : {}),
+        },
+        'Audit snapshot bridge',
+      );
+    },
+  };
+}
+
+function createBridgeViewportSummaryService(customUrl?: string) {
+  const bridgeUrl = resolveBridgeUrl(customUrl);
+
+  return {
+    async getViewportSummary({ projectId, branchId, filePath, revision, viewport, foldHeight }: {
+      projectId: string;
+      branchId: string;
+      filePath: string;
+      revision: number;
+      viewport: string;
+      foldHeight?: number;
+    }) {
+      return await postBridgeRpc(
+        bridgeUrl,
+        'observeViewportSummary',
+        {
+          projectId,
+          branchId,
+          filePath,
+          revision,
+          viewport,
+          ...(foldHeight !== undefined ? { foldHeight } : {}),
+        },
+        'Viewport summary bridge',
+      );
     },
   };
 }
@@ -688,7 +729,12 @@ export function createMcpServer(options: McpServerOptions): Server {
       trace,
       adapters: {
         screenshotService: createBridgeScreenshotService(options.bridgeUrl, { headless }),
-        ...(headless ? {} : { auditSnapshotService: createBridgeAuditSnapshotService(options.bridgeUrl) }),
+        ...(headless
+          ? {}
+          : {
+              auditSnapshotService: createBridgeAuditSnapshotService(options.bridgeUrl),
+              viewportSummaryService: createBridgeViewportSummaryService(options.bridgeUrl),
+            }),
       },
     };
 

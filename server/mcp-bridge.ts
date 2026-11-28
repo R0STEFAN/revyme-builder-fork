@@ -239,12 +239,16 @@ export class McpBridge {
     }));
   }
 
-  private async sendAuditSnapshotToEditor(params: any): Promise<any> {
-    const results = await this.sendToEditors('observeAuditSnapshot', params);
+  private async sendRevisionMatchedObservationToEditor(
+    method: string,
+    params: any,
+    emptyError: string,
+  ): Promise<any> {
+    const results = await this.sendToEditors(method, params);
     const successes = results.filter((result): result is { ok: true; result: any } => result.ok);
     if (successes.length === 0) {
       const errors = results.map((result) => result.ok ? '' : result.error).filter(Boolean);
-      throw new Error(errors.join('; ') || 'No editor returned an audit snapshot');
+      throw new Error(errors.join('; ') || emptyError);
     }
 
     // Multiple Builder tabs may be open on the same project at different saved
@@ -399,10 +403,20 @@ export class McpBridge {
       }
       const rpcParams = params || {};
       const result = method === 'observeAuditSnapshot'
-        ? await this.sendAuditSnapshotToEditor(rpcParams)
-        : method === 'captureScreenshot'
-          ? await this.sendScreenshotToEditor(rpcParams)
-          : await this.sendToEditor(method, rpcParams);
+        ? await this.sendRevisionMatchedObservationToEditor(
+            'observeAuditSnapshot',
+            rpcParams,
+            'No editor returned an audit snapshot',
+          )
+        : method === 'observeViewportSummary'
+          ? await this.sendRevisionMatchedObservationToEditor(
+              'observeViewportSummary',
+              rpcParams,
+              'No editor returned a viewport summary',
+            )
+          : method === 'captureScreenshot'
+            ? await this.sendScreenshotToEditor(rpcParams)
+            : await this.sendToEditor(method, rpcParams);
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ ok: true, result }));

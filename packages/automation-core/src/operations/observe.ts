@@ -38,6 +38,14 @@ import {
 } from '@/ai/agent/tools/composition';
 import { getDefaultStore } from 'jotai';
 import { selectedIdsAtom } from '@/code/stores/store';
+import type { ViewportFoldPlace, ViewportSummaryItem } from '@/canvas-sandbox/sandbox-api';
+import {
+  classifyFoldPlacement,
+  resolveSemanticRoleAndName,
+  summarizeFoldCounts,
+} from '@/shared/viewport-summary';
+
+export { classifyFoldPlacement };
 
 const SVG_CHILD_PRIMITIVE_TAGS = new Set([
   'path',
@@ -1996,6 +2004,319 @@ export const observeScreenshotOperation: Operation<
   },
 };
 
+// ─── 7. observe.viewportSummary ─────────────────────────────────────────────
+
+export const viewportFoldPlaceSchema = z.enum(['in', 'partly', 'below', 'above', 'aside']);
+
+export const viewportSummaryBoxSchema = z.object({
+  left: z.number(),
+  top: z.number(),
+  width: z.number(),
+  height: z.number(),
+  x: z.number().optional(),
+  y: z.number().optional(),
+  right: z.number().optional(),
+  bottom: z.number().optional(),
+});
+
+export const viewportSummaryItemSchema = z.object({
+  nodeId: z.string().nullable(),
+  role: z.string(),
+  name: z.string(),
+  place: viewportFoldPlaceSchema,
+  box: viewportSummaryBoxSchema,
+});
+
+export const observeViewportSummaryInputSchema = z.object({
+  filePath: z.string().optional().describe('Target page file path'),
+  targetFile: z.string().optional().describe('Target page file path (alias)'),
+  viewport: z.union([z.string(), z.number()]).optional().describe('Target viewport ID or width in px'),
+  vpId: z.union([z.string(), z.number()]).optional().describe('Target viewport ID or width in px (alias)'),
+  foldHeight: z.number().positive().optional().describe('Viewport fold height in px (defaults to 800)'),
+  places: z.array(viewportFoldPlaceSchema).optional().describe('Optional filter for fold placement buckets'),
+  roles: z.array(z.string()).optional().describe('Optional filter for ARIA roles'),
+});
+
+export const observeViewportSummaryOutputSchema = z.object({
+  viewport: z.string(),
+  viewportWidth: z.number().nullable(),
+  foldHeight: z.number(),
+  source: z.enum(['live-dom', 'static-ast', 'none']),
+  status: z.enum(['ready', 'pending', 'unavailable', 'error']),
+  reason: z.string(),
+  items: z.array(viewportSummaryItemSchema),
+  counts: z.object({
+    total: z.number().int().nonnegative(),
+    in: z.number().int().nonnegative(),
+    partly: z.number().int().nonnegative(),
+    below: z.number().int().nonnegative(),
+    above: z.number().int().nonnegative(),
+    aside: z.number().int().nonnegative(),
+  }),
+  epoch: z.object({
+    renderSeq: z.number().nullable(),
+    projectVersionAtFill: z.number().nullable(),
+    projectVersionNow: z.number().nullable(),
+    stale: z.boolean(),
+  }).optional(),
+});
+
+export type ObserveViewportSummaryInput = z.infer<typeof observeViewportSummaryInputSchema>;
+export type ObserveViewportSummaryOutput = z.infer<typeof observeViewportSummaryOutputSchema>;
+
+function filterSummaryItems(
+  items: ViewportSummaryItem[],
+  places?: ViewportFoldPlace[],
+  roles?: string[],
+): ViewportSummaryItem[] {
+  const placeSet = places && places.length > 0 ? new Set(places) : null;
+  const roleSet = roles && roles.length > 0 ? new Set(roles.map((r) => r.trim().toLowerCase())) : null;
+  if (!placeSet && !roleSet) return items;
+  return items.filter((item) => {
+    if (placeSet && !placeSet.has(item.place)) return false;
+    if (roleSet && !roleSet.has(item.role.toLowerCase())) return false;
+    return true;
+  });
+}
+
+function collectAstOrderNodes(nodeMap: Map<string, CanvasNode>): CanvasNode[] {
+  const ordered: CanvasNode[] = [];
+  const seen = new Set<string>();
+  const walk = (node: CanvasNode) => {
+    if (seen.has(node.id)) return;
+    seen.add(node.id);
+    if (node.attrs?.['aria-hidden'] === 'true') return;
+    ordered.push(node);
+    for (const childId of node.children) {
+      const child = nodeMap.get(childId);
+      if (child) walk(child);
+    }
+  };
+  const roots = Array.from(nodeMap.values()).filter((n) => n.parentId === null || !nodeMap.has(n.parentId));
+  for (const r of roots) walk(r);
+  for (const n of nodeMap.values()) walk(n);
+  return ordered;
+}
+
+function resolveAstNodeSemantic(node: CanvasNode, nodeMap: Map<string, CanvasNode>) {
+  const tag = node.type.toLowerCase();
+  if (SVG_CHILD_PRIMITIVE_TAGS.has(tag)) return null;
+  const attrs = node.attrs ?? {};
+  // Collect leaf or descendant text for non-container semantic elements
+  const collectText = (cur: CanvasNode, depth = 0): string => {
+    if (depth > 8) return '';
+    if (cur.textContent && cur.textContent.trim()) return cur.textContent.trim();
+    if (cur.children.length === 0) return '';
+    return cur.children
+      .map((cid) => nodeMap.get(cid))
+      .filter((c): c is CanvasNode => Boolean(c))
+      .map((c) => collectText(c, depth + 1))
+      .filter(Boolean)
+      .join(' ');
+  };
+
+  return resolveSemanticRoleAndName({
+    tag,
+    roleAttr: attrs.role,
+    ariaHidden: attrs['aria-hidden'],
+    ariaLabel: attrs['aria-label'],
+    alt: attrs.alt,
+    title: attrs.title,
+    placeholder: attrs.placeholder,
+    href: attrs.href,
+    inputType: attrs.type,
+    valueAttr: attrs.value,
+    text: collectText(node),
+    directText: node.textContent ?? '',
+    hasChildElements: node.children.length > 0,
+  });
+}
+
+export const observeViewportSummaryOperation: Operation<
+  ObserveViewportSummaryInput,
+  ObserveViewportSummaryOutput
+> = {
+  name: 'observe.viewportSummary',
+  description: 'Lightweight summary of visible/offscreen ARIA roles, accessible names, and viewport fold placement',
+  category: 'observation',
+  kind: 'observation',
+  permit: 'read',
+  environment: 'headless',
+  ownerTask: 'T24',
+  inputSchema: observeViewportSummaryInputSchema,
+  outputSchema: observeViewportSummaryOutputSchema,
+  async execute(snapshot: Snapshot, input: ObserveViewportSummaryInput, context: OperationContext) {
+    const { path: filePath, code } = getTargetPageFile(snapshot, input.filePath ?? input.targetFile);
+    const vp = resolveTargetViewport(code, input.viewport ?? input.vpId);
+    const foldHeight = input.foldHeight ?? 800;
+
+    if (vp.width === null) {
+      return {
+        viewport: vp.id,
+        viewportWidth: null,
+        foldHeight,
+        source: 'none',
+        status: 'unavailable',
+        reason: `Unknown viewport "${vp.id}" - no width match`,
+        items: [],
+        counts: summarizeFoldCounts([]),
+      };
+    }
+
+    const viewportSummaryService = context.adapters?.viewportSummaryService as {
+      getViewportSummary?: (args: {
+        projectId: string;
+        branchId: string;
+        filePath: string;
+        revision: number;
+        viewport: string;
+        foldHeight: number;
+      }) => Promise<{
+        status: ObservationStatus;
+        reason?: string;
+        note?: string;
+        viewport?: string;
+        viewportWidth?: number;
+        foldHeight?: number;
+        items?: ViewportSummaryItem[];
+        epoch?: ObservationEpoch;
+      }>;
+    } | undefined;
+
+    if (typeof viewportSummaryService?.getViewportSummary === 'function') {
+      try {
+        const live = await viewportSummaryService.getViewportSummary({
+          projectId: snapshot.scope.projectId,
+          branchId: snapshot.scope.branchId,
+          filePath,
+          revision: snapshot.revision,
+          viewport: vp.id,
+          foldHeight,
+        });
+
+        const rawStatus = live?.status === 'error' ? 'unavailable' : (live?.status ?? 'unavailable');
+        if (rawStatus !== 'ready') {
+          return {
+            viewport: vp.id,
+            viewportWidth: live?.viewportWidth ?? vp.width,
+            foldHeight: live?.foldHeight ?? foldHeight,
+            source: 'none',
+            status: rawStatus,
+            reason: live?.reason || live?.note || 'Viewport summary is not ready.',
+            items: [],
+            counts: summarizeFoldCounts([]),
+            ...(live?.epoch ? { epoch: epochSummary(live.epoch) } : {}),
+          };
+        }
+
+        const filtered = filterSummaryItems(
+          Array.isArray(live.items) ? live.items : [],
+          input.places,
+          input.roles,
+        );
+        return {
+          viewport: vp.id,
+          viewportWidth: live.viewportWidth ?? vp.width,
+          foldHeight: live.foldHeight ?? foldHeight,
+          source: 'live-dom',
+          status: 'ready',
+          reason: live.reason || 'Measured viewport summary from the live canvas sandbox.',
+          items: filtered,
+          counts: summarizeFoldCounts(filtered),
+          ...(live.epoch ? { epoch: epochSummary(live.epoch) } : {}),
+        };
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        return {
+          viewport: vp.id,
+          viewportWidth: vp.width,
+          foldHeight,
+          source: 'none',
+          status: 'unavailable',
+          reason: `Viewport summary unavailable: ${reason}`,
+          items: [],
+          counts: summarizeFoldCounts([]),
+        };
+      }
+    }
+
+    // Headless / active CanvasBridge fallback
+    const nodeMap = parseJSXToNodes(code);
+    const orderedNodes = collectAstOrderNodes(nodeMap);
+    const measuredItems: ViewportSummaryItem[] = [];
+    const staticItems: ViewportSummaryItem[] = [];
+
+    for (const node of orderedNodes) {
+      if (node.id === 'root' && node.parentId === null && node.type.toLowerCase() === 'div' && !node.attrs?.role && !node.attrs?.['aria-label']) {
+        continue;
+      }
+      const sem = resolveAstNodeSemantic(node, nodeMap);
+      if (!sem) continue;
+
+      let rect: { x: number; y: number; width: number; height: number } | null = null;
+      try {
+        rect = getRectInViewportSpace(node.id, vp.id) ?? findNodeRect(node.id, vp.id);
+      } catch {
+        rect = null;
+      }
+
+      if (rect) {
+        const box = {
+          left: rect.x,
+          top: rect.y,
+          width: rect.width,
+          height: rect.height,
+          x: rect.x,
+          y: rect.y,
+          right: rect.x + rect.width,
+          bottom: rect.y + rect.height,
+        };
+        measuredItems.push({
+          nodeId: node.id,
+          role: sem.role,
+          name: sem.name,
+          place: classifyFoldPlacement(box, vp.width, foldHeight),
+          box,
+        });
+      }
+
+      staticItems.push({
+        nodeId: node.id,
+        role: sem.role,
+        name: sem.name,
+        place: 'in',
+        box: { left: 0, top: 0, width: 0, height: 0, x: 0, y: 0, right: 0, bottom: 0 },
+      });
+    }
+
+    if (measuredItems.length > 0) {
+      const filtered = filterSummaryItems(measuredItems, input.places, input.roles);
+      return {
+        viewport: vp.id,
+        viewportWidth: vp.width,
+        foldHeight,
+        source: 'live-dom',
+        status: 'ready',
+        reason: 'Measured viewport summary from active canvas bridge.',
+        items: filtered,
+        counts: summarizeFoldCounts(filtered),
+      };
+    }
+
+    const filteredStatic = filterSummaryItems(staticItems, input.places, input.roles);
+    return {
+      viewport: vp.id,
+      viewportWidth: vp.width,
+      foldHeight,
+      source: 'static-ast',
+      status: 'unavailable',
+      reason: 'HEADLESS_VIEWPORT_SUMMARY_UNAVAILABLE: No live canvas bridge is attached; returning static AST ARIA role/name summary without rendered boxes or fold placement.',
+      items: filteredStatic,
+      counts: summarizeFoldCounts(filteredStatic),
+    };
+  },
+};
+
 // ─── Operation Registrations & Aliases ─────────────────────────────────────────
 
 defaultRegistry.register(observeSelectionOperation);
@@ -2004,6 +2325,7 @@ defaultRegistry.register(observeVisualsOperation);
 defaultRegistry.register(observeCompositionOperation);
 defaultRegistry.register(observeAuditOperation);
 defaultRegistry.register(observeScreenshotOperation);
+defaultRegistry.register(observeViewportSummaryOperation);
 
 // Selection aliases
 defaultRegistry.registerAlias('selection.get', 'observe.selection');
@@ -2048,3 +2370,8 @@ defaultRegistry.registerAlias('get_screenshot', 'observe.screenshot');
 defaultRegistry.registerAlias('capture.screenshot', 'observe.screenshot');
 defaultRegistry.registerAlias('screenshot.get', 'observe.screenshot');
 defaultRegistry.registerAlias('revyme_capture_screenshot', 'observe.screenshot');
+
+// Viewport summary aliases
+defaultRegistry.registerAlias('viewport.summary', 'observe.viewportSummary');
+defaultRegistry.registerAlias('observe.viewport', 'observe.viewportSummary');
+defaultRegistry.registerAlias('viewportSummary.get', 'observe.viewportSummary');

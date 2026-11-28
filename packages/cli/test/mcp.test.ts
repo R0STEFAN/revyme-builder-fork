@@ -5,7 +5,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createMcpServer } from '../src/mcp';
 import { AutomationClient } from '../src/client';
 import { defaultRegistry } from '@revyme/automation-core';
-import { observeAuditOperation, observeScreenshotOperation } from '@revyme/automation-core';
+import { observeAuditOperation, observeScreenshotOperation, observeViewportSummaryOperation } from '@revyme/automation-core';
 
 describe('T05: Revyme Model Context Protocol (MCP) Server v2', () => {
   let client: Client;
@@ -406,6 +406,101 @@ function getTextContent(res: any, index = 0): string {
       },
     });
     expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  it('collects viewport summary items from the active Builder canvas', async () => {
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url.endsWith('/api/mcp/status')) {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            activeTabs: 1,
+            pendingRequests: 0,
+            activeTabsInfo: [{ websiteId: 'test-default-proj', role: 'canvas' }],
+          }),
+        } as any;
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          result: {
+            status: 'ready',
+            reason: 'Measured viewport summary from the live canvas sandbox.',
+            viewport: 'desktop',
+            viewportWidth: 1200,
+            foldHeight: 800,
+            items: [
+              { nodeId: 'cta-btn', role: 'button', name: 'Go', place: 'in', box: { left: 20, top: 20, width: 120, height: 48 } },
+            ],
+            epoch: {
+              renderSeq: 4,
+              projectVersionAtFill: 3,
+              projectVersionNow: 3,
+              stale: false,
+              withRect: 1,
+              total: 1,
+              unmeasured: [],
+              unmeasuredTotal: 0,
+            },
+          },
+        }),
+      } as any;
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const execute = vi.spyOn(autoClient, 'execute').mockImplementation(async (scope, toolName, input, options) => {
+        if (toolName !== 'observe.viewportSummary') throw new Error(`Unexpected tool: ${toolName}`);
+        const data = await observeViewportSummaryOperation.execute(
+          {
+            scope,
+            revision: 7,
+            files: new Map([['app/page.client.tsx', '<div data-id="root"><button data-id="cta-btn">Go</button></div>']]),
+            config: {},
+          },
+          input as any,
+          options?.context as any,
+        );
+        return { ok: true, data, meta: { commitStatus: 'not_committed', revision: 7 } } as any;
+      });
+
+      const res = await client.callTool({
+        name: 'observe.viewportSummary',
+        arguments: {
+          projectId: 'test-default-proj',
+          branchId: 'main',
+          filePath: 'app/page.client.tsx',
+          viewport: 'desktop',
+          foldHeight: 800,
+        },
+      });
+
+      expect(res.isError).toBe(false);
+      const payload = JSON.parse(getTextContent(res));
+      expect(payload.data.status).toBe('ready');
+      expect(payload.data.items).toHaveLength(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[0][0]).toBe('http://127.0.0.1:8082/api/mcp/status');
+      const [url, request] = fetchMock.mock.calls[1] as [string, RequestInit];
+      expect(url).toBe('http://127.0.0.1:8082/rpc');
+      expect(JSON.parse(String(request.body))).toEqual({
+        method: 'observeViewportSummary',
+        params: {
+          projectId: 'test-default-proj',
+          branchId: 'main',
+          filePath: 'app/page.client.tsx',
+          revision: 7,
+          viewport: 'desktop',
+          foldHeight: 800,
+        },
+      });
+      expect(execute).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
   });
 
   it('enforces structured error when project operation lacks projectId', async () => {

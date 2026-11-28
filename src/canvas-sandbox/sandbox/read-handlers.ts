@@ -2,7 +2,7 @@
 // (rects, computed styles, hit-testing, bbox, element capture). Extracted
 // verbatim from bridge-sandbox.ts (Phase 7 split).
 
-import type { RectLike, ChildRect, CornersLike } from '../sandbox-api';
+import type { RectLike, ChildRect, CornersLike, ViewportSummaryItem } from '../sandbox-api';
 import {
   type CaptureSetupState,
   hasVisibleChildren,
@@ -11,10 +11,11 @@ import {
 } from './visual-settle';
 import { getScreenCorners } from '@/canvas/resize/geometry-utils';
 import { toKebab } from '@/shared/css-utils';
-import { findElByNodeId } from '../sandbox-dom-utils';
-import { contentRoot } from './sandbox-state';
+import { cssEscape, findElByNodeId } from '../sandbox-dom-utils';
+import { contentRoot, currentSandboxTransform } from './sandbox-state';
 import { trace } from '@/shared/debug-trace';
 import { exportVectorSvg } from '@/shared/vector-svg-export';
+import { classifyFoldPlacement, resolveSemanticRoleAndName } from '@/shared/viewport-summary';
 
 export function getRect(nodeId: string, vpPrefix: string): (RectLike & { culled?: boolean }) | null {
     if (!contentRoot) return null;
@@ -126,6 +127,171 @@ export function getBBox(nodeId: string, vpPrefix: string): { x: number; y: numbe
     } catch {
       return null;
     }
+}
+
+const SKIP_SUBTREE_TAGS = new Set(['style', 'script', 'noscript', 'template', 'meta', 'link', 'head']);
+const NON_TEXT_BOX_TAGS = new Set([
+  'button', 'a', 'input', 'textarea', 'select', 'option',
+  'img', 'svg', 'video', 'audio', 'canvas', 'iframe', 'hr', 'br',
+]);
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function readLabelledByText(el: Element): string | null {
+  const raw = el.getAttribute('aria-labelledby');
+  if (!raw) return null;
+  const doc = el.ownerDocument;
+  if (!doc) return null;
+  const parts = raw
+    .trim()
+    .split(/\s+/)
+    .map((id) => doc.getElementById(id)?.textContent?.trim() || '')
+    .filter(Boolean);
+  return parts.length > 0 ? parts.join(' ') : null;
+}
+
+function getDirectText(el: Element): string {
+  let text = '';
+  for (const child of Array.from(el.childNodes)) {
+    if (child.nodeType === 3) {
+      text += child.textContent || '';
+    }
+  }
+  return text;
+}
+
+function measureElementRect(el: Element): RectLike {
+  const tag = el.tagName.toLowerCase();
+  const isTextBearingLeaf =
+    el.children.length === 0 &&
+    (el.textContent?.trim().length ?? 0) > 0 &&
+    !NON_TEXT_BOX_TAGS.has(tag);
+
+  if (isTextBearingLeaf && typeof document !== 'undefined' && typeof document.createRange === 'function') {
+    try {
+      const range = document.createRange();
+      // jsdom does not implement Range.prototype.getBoundingClientRect.
+      if (typeof range.getBoundingClientRect === 'function') {
+        range.selectNodeContents(el);
+        const rr = range.getBoundingClientRect();
+        if (rr && (rr.width > 0 || rr.height > 0)) {
+          return { left: rr.left, top: rr.top, width: rr.width, height: rr.height };
+        }
+      }
+    } catch {
+      // Fall back to element bounding box
+    }
+  }
+
+  const r = el.getBoundingClientRect();
+  return { left: r.left, top: r.top, width: r.width, height: r.height };
+}
+
+export async function getViewportSummary(vpId: string, foldHeight = 800): Promise<ViewportSummaryItem[]> {
+  if (!contentRoot) return [];
+  const escapedVpId = cssEscape(vpId);
+  const vpRoot =
+    (Array.from(contentRoot.children).find(
+      (child) =>
+        typeof (child as Element).getAttribute === 'function' &&
+        (child as Element).getAttribute('data-viewport') === vpId &&
+        !(child as Element).hasAttribute('data-overlay-portal'),
+    ) as HTMLElement | undefined) ??
+    (contentRoot.querySelector(`[data-viewport="${escapedVpId}"]:not([data-overlay-portal])`) as HTMLElement | null);
+
+  if (!vpRoot) return [];
+
+  const vpRect = vpRoot.getBoundingClientRect();
+  const scale = currentSandboxTransform.scale || 1;
+  const attrWidth = parseFloat(vpRoot.getAttribute('data-viewport-width') || '');
+  const rectWidth = vpRect.width > 0 ? vpRect.width / scale : 0;
+  const viewportWidth = rectWidth > 0
+    ? rectWidth
+    : (Number.isFinite(attrWidth) && attrWidth > 0 ? attrWidth : (vpRoot.offsetWidth > 0 ? vpRoot.offsetWidth : 1200));
+  const safeFoldHeight = typeof foldHeight === 'number' && Number.isFinite(foldHeight) && foldHeight > 0 ? foldHeight : 800;
+
+  const items: ViewportSummaryItem[] = [];
+
+  const visit = (el: Element): void => {
+    const tag = el.tagName.toLowerCase();
+    if (SKIP_SUBTREE_TAGS.has(tag)) return;
+    if (el.hasAttribute('data-overlay-portal')) return;
+    if (el.getAttribute('data-cms-ghost') === 'true') return;
+    if (el.getAttribute('aria-hidden') === 'true') return;
+    if (el.hasAttribute('data-culled') && (el as HTMLElement).style?.display === 'none') return;
+
+    let visibilityHidden = false;
+    if (typeof getComputedStyle === 'function') {
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none') return;
+      visibilityHidden = cs.visibility === 'hidden';
+    }
+
+    if (!visibilityHidden) {
+      const sem = resolveSemanticRoleAndName({
+        tag,
+        roleAttr: el.getAttribute('role'),
+        ariaHidden: el.getAttribute('aria-hidden'),
+        ariaLabel: el.getAttribute('aria-label'),
+        labelledbyText: readLabelledByText(el),
+        alt: el.getAttribute('alt'),
+        title: el.getAttribute('title'),
+        placeholder: el.getAttribute('placeholder'),
+        href: el.getAttribute('href'),
+        inputType: el.getAttribute('type'),
+        valueAttr: el.getAttribute('value'),
+        text: el.textContent,
+        directText: getDirectText(el),
+        hasChildElements: el.children.length > 0,
+      });
+
+      if (sem) {
+        const raw = measureElementRect(el);
+        const left = round2((raw.left - vpRect.left) / scale);
+        const top = round2((raw.top - vpRect.top) / scale);
+        const width = round2(raw.width / scale);
+        const height = round2(raw.height / scale);
+        const box: RectLike = {
+          left,
+          top,
+          width,
+          height,
+          x: left,
+          y: top,
+          right: round2(left + width),
+          bottom: round2(top + height),
+        };
+        const place = classifyFoldPlacement(box, viewportWidth, safeFoldHeight);
+        items.push({
+          nodeId: el.getAttribute('data-id') || null,
+          role: sem.role,
+          name: sem.name,
+          place,
+          box,
+        });
+      }
+    }
+
+    if (tag !== 'svg') {
+      for (const child of Array.from(el.children)) {
+        visit(child);
+      }
+    }
+  };
+
+  for (const child of Array.from(vpRoot.children)) {
+    visit(child);
+  }
+
+  trace.action('sandbox:getViewportSummary', {
+    vpId,
+    count: items.length,
+    viewportWidth,
+    foldHeight: safeFoldHeight,
+  });
+  return items;
 }
 
   // ─── Timeline preview ──────────────────────────────────────────────────

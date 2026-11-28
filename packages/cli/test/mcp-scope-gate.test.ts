@@ -9,6 +9,7 @@ import {
   defaultRegistry,
   observeAuditOperation,
   observeScreenshotOperation,
+  observeViewportSummaryOperation,
 } from '@revyme/automation-core';
 import { AutomationClient } from '../src/client';
 import { createMcpServer, resolveCallScope, sanitizeWrapperArgs } from '../src/mcp';
@@ -219,6 +220,7 @@ describe('MCP dynamic ScopeGate & Zod v4 arg stripping', () => {
         { name: 'observe.layout', args: {} },
         { name: 'observe.visuals', args: { nodeId: 'root' } },
         { name: 'observe.audit', args: { filePath: 'app/page.client.tsx', viewport: 'desktop' } },
+        { name: 'observe.viewportSummary', args: { filePath: 'app/page.client.tsx', viewport: 'desktop' } },
         { name: 'observe.screenshot', args: { filePath: 'app/page.client.tsx', viewport: 'desktop' } },
       ]) {
         const res = await client.callTool({ name: tool.name, arguments: tool.args });
@@ -245,6 +247,10 @@ describe('MCP dynamic ScopeGate & Zod v4 arg stripping', () => {
           const data = await observeAuditOperation.execute(snapshot, input as any, options?.context as any);
           return { ok: true, data, meta: { commitStatus: 'not_committed', revision: 1 } } as any;
         }
+        if (toolName === 'observe.viewportSummary') {
+          const data = await observeViewportSummaryOperation.execute(snapshot, input as any, options?.context as any);
+          return { ok: true, data, meta: { commitStatus: 'not_committed', revision: 1 } } as any;
+        }
         throw new Error(`Unexpected tool ${toolName}`);
       });
 
@@ -261,6 +267,13 @@ describe('MCP dynamic ScopeGate & Zod v4 arg stripping', () => {
       });
       expect(auditRes.isError).toBe(false);
       expect(JSON.parse(getTextContent(auditRes)).data.status).toBe('pending');
+
+      const summaryRes = await client.callTool({
+        name: 'observe.viewportSummary',
+        arguments: { filePath: 'app/page.client.tsx', viewport: 'desktop', headless: true },
+      });
+      expect(summaryRes.isError).toBe(false);
+      expect(JSON.parse(getTextContent(summaryRes)).data.status).toBe('unavailable');
 
       const fetchedUrls = fetchMock.mock.calls.map(([url]) => String(url));
       expect(fetchedUrls.some((u) => u.includes('/api/mcp/status'))).toBe(false);

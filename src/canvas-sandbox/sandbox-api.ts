@@ -37,6 +37,16 @@ export interface ChildRect {
   rect: RectLike;
 }
 
+export type ViewportFoldPlace = 'in' | 'partly' | 'below' | 'above' | 'aside';
+
+export interface ViewportSummaryItem {
+  nodeId: string | null;
+  role: string;
+  name: string;
+  place: ViewportFoldPlace;
+  box: RectLike;
+}
+
 export interface RenderInput {
   /** Full node map. ABSENT when `nodesDelta` is set (delta render). */
   nodes?: SerializedNodeMap;
@@ -190,6 +200,7 @@ export interface SandboxApi {
     nodeId: string,
     vpPrefix: string,
   ): CornersLike | null | Promise<CornersLike | null>;
+  getViewportSummary(vpId: string, foldHeight?: number): Promise<ViewportSummaryItem[]>;
 
   // ─── Transform ─────────────────────────────────────────────────────────
   setViewportTransform(x: number, y: number, scale: number): void | Promise<void>;

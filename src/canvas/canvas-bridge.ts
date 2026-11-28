@@ -8,6 +8,7 @@
 
 import { trace } from '@/shared/debug-trace';
 import type { CaptureSetupState } from '@/canvas-sandbox/sandbox/visual-settle';
+import type { ViewportSummaryItem } from '@/canvas-sandbox/sandbox-api';
 
 // ─── Bridge Interface ──────────────────────────────────────────────────────
 // Methods that read or write canvas DOM. Sync read methods are served from
@@ -64,6 +65,9 @@ export interface CanvasBridge {
     vpPrefix: string,
     opts: { format: 'png' | 'jpeg' | 'svg'; pixelRatio: number; backgroundColor?: string; setupState?: CaptureSetupState },
   ): Promise<string | null>;
+
+  /** Summarize semantic roles and viewport-fold placement inside the sandbox. */
+  getViewportSummaryAsync?(vpId: string, foldHeight?: number): Promise<ViewportSummaryItem[]>;
 
   /** Get container rect (the content root transform container). */
   getContainerRect(): DOMRect | null;
@@ -182,6 +186,7 @@ class NullBridge implements CanvasBridge {
   getComputedValue(): string { return ''; }
   getComputedValues(): Record<string, string> { return {}; }
   async captureElement(): Promise<string | null> { return null; }
+  async getViewportSummaryAsync(): Promise<ViewportSummaryItem[]> { return []; }
   getContainerRect(): DOMRect | null { return null; }
   getElementIdsAtPoint(): string[] { return []; }
   patchStyles(): void {}

@@ -1416,3 +1416,49 @@ export default withResponsiveProps(TestCard);
     await expect(bridgeHandlers.publishListing({ path: 'components/TestCard.tsx', name: 'X' })).rejects.toThrow('Not signed in');
   });
 });
+
+describe('observeViewportSummary', () => {
+  beforeEach(() => {
+    resetProjectFS(new Map([[PAGE_PATH, PAGE]]));
+    getDefaultStore().set(activeFilePathAtom, PAGE_PATH);
+    resetReadTracker();
+  });
+
+  it('delegates to bridge.getViewportSummaryAsync for the matching project revision and returns items + epoch', async () => {
+    const previousPath = window.location.pathname;
+    window.history.pushState({}, '', '/builder/vp-summary-proj');
+    setLoadedRevision(9);
+    getDefaultStore().set(saveStatusAtom, 'saved');
+    const version = getDefaultStore().get(projectVersionAtom);
+    vi.spyOn(renderWait, 'settleObservation').mockResolvedValue(undefined);
+    const getViewportSummaryAsync = vi.fn().mockResolvedValue([
+      { nodeId: 'hero-title', role: 'heading', name: 'Title', place: 'in', box: { left: 10, top: 20, width: 200, height: 40 } },
+    ]);
+    vi.spyOn(canvasBridge, 'getCanvasBridge').mockReturnValue({
+      getCacheEpoch: () => ({ renderSeq: 12, projectVersion: version }),
+      getViewportSummaryAsync,
+    } as any);
+
+    try {
+      const res = await bridgeHandlers.observeViewportSummary({
+        projectId: 'vp-summary-proj',
+        branchId: 'main',
+        filePath: PAGE_PATH,
+        revision: 9,
+        viewport: 'desktop',
+        foldHeight: 750,
+      }) as any;
+
+      expect(getViewportSummaryAsync).toHaveBeenCalledWith('desktop', 750);
+      expect(res.status).toBe('ready');
+      expect(res.revision).toBe(9);
+      expect(res.viewport).toBe('desktop');
+      expect(res.viewportWidth).toBe(1200);
+      expect(res.foldHeight).toBe(750);
+      expect(res.items).toHaveLength(1);
+      expect(res.epoch).toMatchObject({ renderSeq: 12, stale: false });
+    } finally {
+      window.history.pushState({}, '', previousPath);
+    }
+  });
+});

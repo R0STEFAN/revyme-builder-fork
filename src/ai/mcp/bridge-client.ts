@@ -487,6 +487,150 @@ export const bridgeHandlers: Record<string, BridgeHandler> = {
     };
   },
 
+  async observeViewportSummary(params: {
+    projectId?: string;
+    branchId?: string;
+    filePath?: string;
+    revision?: number;
+    viewport?: string;
+    foldHeight?: number;
+  }) {
+    const store = getDefaultStore();
+    const projectId = getProjectId();
+    const activeBranchId = projectFS.getActiveBranchId();
+    const activeFilePath = store.get(activeFilePathAtom);
+    const baseRevision = getBaseRevision();
+    const unavailable = (reason: string, note: string) => ({
+      status: 'unavailable' as const,
+      reason,
+      note,
+      revision: baseRevision,
+    });
+    const pending = (reason: string, note: string) => ({
+      status: 'pending' as const,
+      reason,
+      note,
+      revision: baseRevision,
+    });
+    const isCanvasUnstable = () =>
+      store.get(saveStatusAtom) !== 'saved' ||
+      store.get(canvasInteractingAtom) ||
+      store.get(isTextEditingAtom) ||
+      hasQueuedMutations() ||
+      isMutationQueueProcessing();
+    const recheckBoundary = (stage: 'settling' | 'collection') => {
+      if (
+        getProjectId() !== projectId ||
+        projectFS.getActiveBranchId() !== activeBranchId ||
+        store.get(activeFilePathAtom) !== filePath
+      ) {
+        return unavailable(
+          'CANVAS_SCOPE_CHANGED',
+          `The active project, branch, or page changed during viewport summary ${stage}.`,
+        );
+      }
+      if (getBaseRevision() !== params.revision || isCanvasUnstable()) {
+        return pending(
+          'CANVAS_CHANGED_DURING_OBSERVE',
+          `The page changed during viewport summary ${stage}; retry after it is saved.`,
+        );
+      }
+      return null;
+    };
+
+    if (params?.projectId && params.projectId !== projectId) {
+      return unavailable('PROJECT_MISMATCH', 'The active Builder tab belongs to a different project.');
+    }
+    if (params?.branchId && params.branchId !== activeBranchId) {
+      return unavailable('BRANCH_MISMATCH', `The canvas displays branch "${activeBranchId}", not "${params.branchId}".`);
+    }
+    const filePath = params?.filePath || activeFilePath;
+    if (filePath !== activeFilePath) {
+      return unavailable('ACTIVE_FILE_MISMATCH', `The canvas displays "${activeFilePath}", not "${filePath}".`);
+    }
+    if (typeof params?.revision !== 'number') {
+      return unavailable('REVISION_REQUIRED', 'Viewport summary requests must include the project revision being observed.');
+    }
+    if (baseRevision !== params.revision) {
+      return unavailable('REVISION_MISMATCH', `The active canvas is saved at revision ${baseRevision ?? 'unknown'}, not ${params.revision}.`);
+    }
+    if (isCanvasUnstable()) {
+      return pending('CANVAS_NOT_STABLE', 'Wait for canvas edits and autosave to finish, then retry the viewport summary.');
+    }
+
+    const viewport = resolveViewportArgs(params?.viewport || 'desktop').id;
+    const width = getViewportWidths()[viewport] ?? null;
+    if (width === null) {
+      return unavailable('UNKNOWN_VIEWPORT', `No rendered canvas viewport matches "${viewport}".`);
+    }
+
+    const initialNodes = getNodesSnapshot();
+    if (initialNodes.size === 0) {
+      return pending('CANVAS_NODES_UNAVAILABLE', 'The active canvas has not produced a node tree yet.');
+    }
+
+    await settleObservation({
+      vpId: viewport,
+      nodeIds: [...initialNodes.keys()],
+      branchId: activeBranchId,
+      timeoutMs: 1500,
+    });
+
+    const afterSettleGuard = recheckBoundary('settling');
+    if (afterSettleGuard) return afterSettleGuard;
+
+    const bridge = getCanvasBridge();
+    if (typeof bridge.getViewportSummaryAsync !== 'function') {
+      return unavailable('VIEWPORT_SUMMARY_UNAVAILABLE', 'The active canvas bridge does not expose viewport summary queries.');
+    }
+
+    const foldHeight =
+      typeof params?.foldHeight === 'number' && Number.isFinite(params.foldHeight) && params.foldHeight > 0
+        ? params.foldHeight
+        : 800;
+    const rawItems = await bridge.getViewportSummaryAsync(viewport, foldHeight);
+    const items = Array.isArray(rawItems) ? rawItems : [];
+
+    const afterCollectGuard = recheckBoundary('collection');
+    if (afterCollectGuard) return afterCollectGuard;
+
+    const snapshot = collectEpochSnapshot(getNodesSnapshot(), viewport, []);
+    if (items.length === 0 && snapshot.epoch.withRect === 0) {
+      return {
+        status: 'pending' as const,
+        reason: 'CANVAS_VIEWPORT_UNMEASURED',
+        note: `No rendered items measured yet for viewport "${viewport}".`,
+        revision: params.revision,
+        viewport,
+        viewportWidth: width,
+        foldHeight,
+        items: [],
+        epoch: snapshot.epoch,
+      };
+    }
+
+    trace.action('mcp-bridge:observe-viewport-summary', {
+      projectId,
+      branchId: activeBranchId,
+      filePath,
+      revision: params.revision,
+      viewport,
+      viewportWidth: width,
+      foldHeight,
+      itemCount: items.length,
+    });
+    return {
+      status: 'ready' as const,
+      reason: 'Measured viewport summary from the live canvas sandbox.',
+      revision: params.revision,
+      viewport,
+      viewportWidth: width,
+      foldHeight,
+      items,
+      epoch: snapshot.epoch,
+    };
+  },
+
   async getContext() {
     const store = getDefaultStore();
     const activeFilePath = store.get(activeFilePathAtom);
