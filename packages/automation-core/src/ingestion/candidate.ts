@@ -8,6 +8,7 @@ import { autoInjectMissingDataIds } from '@/code/parsing/heal-data-ids';
 import { healMotionTags } from '@/code/parsing/heal-motion-tags';
 import { lowerUnits } from './units';
 import { IngestionReporter } from './report';
+import { pruneUnusedManagedImports } from './prune-imports';
 
 // Work on source spans so normalization never prints/reorders unrelated JSX or CSS.
 // Unit context is explicit project configuration; there is no assumed 16px root.
@@ -77,7 +78,7 @@ export function normalizeCandidateChanges(snapshot: Snapshot, changes: FileChang
       const { code: motionCode } = healMotionTags(autoCode);
       guaranteed = motionCode;
     }
-    change.content = guaranteed;
+    change.content = pruneUnusedManagedImports(guaranteed);
   }
   return { changes: [...finalChanges.values()], issues, normalizations };
 }

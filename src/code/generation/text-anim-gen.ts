@@ -25,6 +25,7 @@ import { trace } from '@/shared/debug-trace';
 import { nodeIdToVarName } from '@/shared/id-utils';
 import { parseJSX, traverse } from '@/code/parsing/ast-utils';
 import { findJSXDataIdIndex, findTagClose, findMatchingCloseTagIndex, stripTagAttrBalanced, ensureNamedImport } from './generator-utils';
+import { pruneUnusedManagedImports } from './prune-imports';
 
 /** The runtime component every text effect wraps its content in. Prefixed because
  *  `syncImports` rebuilds the `@revyme/runtime` import from a bare-identifier scan of the
@@ -604,6 +605,7 @@ export function removeTextAnimFromCode(code: string, nodeId: string): string {
   const lastGt = openingTag.lastIndexOf('>');
   const newOpen = `${stripSpecAttrs(openingTag.slice(0, lastGt))}>`;
 
+  const next = working.slice(0, loc2.tagStart) + newOpen + content + working.slice(loc2.closeIdx);
   trace.action('text-anim-gen:remove:done', { nodeId });
-  return working.slice(0, loc2.tagStart) + newOpen + content + working.slice(loc2.closeIdx);
+  return pruneUnusedManagedImports(next);
 }

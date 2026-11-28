@@ -1041,7 +1041,7 @@ describe('characterization: spec-driven scroll-fx', () => {
     expect(setScrollFxInCode(cleared, 'frame-x', spec)).toMatchInlineSnapshot(`
       "'use client';
       import React, { useEffect } from 'react';
-      import { motion, useScroll, useTransform, useMotionValue, animate } from 'framer-motion';
+      import { motion, useScroll, useTransform , useMotionValue, animate} from 'framer-motion';
 
       export default function Page() {
         const [frameXScrolled, setFrameXScrolled] = useState(false);
@@ -1078,7 +1078,7 @@ describe('characterization: spec-driven scroll-fx', () => {
     expect(dormant).toMatchInlineSnapshot(`
       "'use client';
       import React, { useEffect } from 'react';
-      import { motion, useScroll, useTransform , useMotionValue, animate} from 'framer-motion';
+      import { motion } from 'framer-motion';
 
       export default function Page() {
                   return (
@@ -1093,7 +1093,7 @@ describe('characterization: spec-driven scroll-fx', () => {
     expect(rehydrateScrollFx(dormant, 'frame-x')).toMatchInlineSnapshot(`
       "'use client';
       import React, { useEffect } from 'react';
-      import { motion, useScroll, useTransform, useMotionValue, animate } from 'framer-motion';
+      import { motion, useScroll, useTransform , useMotionValue, animate} from 'framer-motion';
 
       export default function Page() {
         const [frameXScrolled, setFrameXScrolled] = useState(false);

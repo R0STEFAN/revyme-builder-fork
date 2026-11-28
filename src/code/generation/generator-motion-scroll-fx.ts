@@ -7,6 +7,7 @@ import { nodeIdToVarName } from '@/shared/id-utils';
 import { parseScrollHooks, getScrollDataForNode, parseScrollDirection, parseRange } from '../parsing/scroll-parser';
 import { trace } from '@/shared/debug-trace';
 import { findTagClose, findJSXDataIdIndex, insertBeforeRenderReturn, findStyleObjectEnd, stripTagAttrBalanced, readTagAttrRaw, getJsonAttr, opensAcrossLines, ensureNamedImport } from './generator-utils';
+import { pruneUnusedManagedImports } from './prune-imports';
 import { setScrollVariantInCode } from './scroll-variant-gen';
 import { setInstanceFxInCode } from './instance-fx-gen';
 import { type ResolvedScope } from '@/code/animations/animation-scope';
@@ -781,7 +782,7 @@ export function robustClearScrollFx(code: string, nodeId: string): string {
   result = removeScrollFxCall(result, 'useEffect', e);
   result = removeScrollFxCall(result, 'useMotionValueEvent', e);
   result = removeScrollFxConst(result, e, protectRef);
-  return result;
+  return pruneUnusedManagedImports(result);
 }
 
 /** Read a node's data-scroll-fx spec — the `data-scroll-fx` attr (composed nodes) or,
