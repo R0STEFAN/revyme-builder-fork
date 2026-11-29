@@ -3,10 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { assertSafeGitArgs } from './destructive-git';
+import { assertSafeGitArgs, assertSafeGitEnv, canonicalizePath } from './destructive-git';
 import {
+  buildGitCeilingDirectories,
   ensureGuardedGitShimDir,
   ensureProjectWorktree,
+  resolveRealGitPath,
   resolveWorktreesRoot,
   sanitizePathSegment,
 } from './worktree-manager';
@@ -72,6 +74,8 @@ describe('assertSafeGitArgs', () => {
       ['push', 'origin', ':old-branch'],
       ['branch', '--delete', '--force', 'main'],
       ['branch', '-df', 'main'],
+      ['branch', '-M', 'main', 'hijack'],
+      ['branch', '-C', 'main', 'copy'],
       ['rebase', 'main'],
       ['filter-branch', '--tree-filter', 'rm -f secret'],
       ['filter-repo', '--force'],
@@ -80,35 +84,66 @@ describe('assertSafeGitArgs', () => {
       ['update-ref', '-d', 'refs/heads/main'],
       ['config', '--global', 'user.email', 'evil@example.com'],
       ['-C', '/outside/path', 'status'],
+      ['-C', '..', 'status'],
       ['-C', '../..', 'status'],
       ['--git-dir=/outside/.git', 'status'],
       ['--work-tree=/outside', 'status'],
       ['-c', 'alias.pwn=!echo evil', 'pwn'],
       ['-c', 'clean.requireForce=false', 'clean'],
+      ['-c', 'clean.requireForce=0', 'clean'],
+      ['-c', 'clean.requireForce=no', 'clean'],
+      ['-c', 'clean.requireForce=off', 'clean'],
+      ['-c', 'clean.requireForce=', 'clean'],
+      ['--config-env=alias.x=FOO', 'x'],
+      ['--config-env', 'clean.requireForce=MY_VAR', 'clean'],
+      ['--config-env=core.hooksPath=HOOKS', 'status'],
+      ['worktree', 'add', '--', '/outside/wt'],
+      ['worktree', 'remove', '--', '/outside/wt'],
     ]) {
       const res = assertSafeGitArgs(blockedArgs, worktree, root);
       expect(res.ok, `Expected blocked for: ${blockedArgs.join(' ')}`).toBe(false);
     }
 
-    // Exact allowedRoot itself is rejected (must be inside a worktree subdir)
+    // Exact allowedRoot and depth-1 / hidden dirs are rejected (must sit inside <root>/<proj>/<branch>)
     expect(assertSafeGitArgs(['status'], root, root).ok).toBe(false);
+    expect(assertSafeGitArgs(['status'], `${root}/proj-1`, root).ok).toBe(false);
+    expect(assertSafeGitArgs(['status'], `${root}/.git-shim`, root).ok).toBe(false);
+    expect(assertSafeGitArgs(['status'], `${root}/.git-shim/sub`, root).ok).toBe(false);
+
+    // Environment-based git config injection is blocked
+    expect(assertSafeGitEnv({ GIT_CONFIG_COUNT: '1' }, root).ok).toBe(false);
+    expect(assertSafeGitEnv({ GIT_CONFIG_PARAMETERS: "'alias.x=!echo pwn'" }, root).ok).toBe(false);
+    expect(assertSafeGitEnv({ GIT_DIR: `${root}/proj-1` }, root).ok).toBe(false);
+    expect(assertSafeGitEnv({ GIT_DIR: `${root}/proj-1/main/.git` }, root).ok).toBe(true);
   });
 
-  it('rejects symlink escapes and existing files targeted by checkout on real filesystem', () => {
+  it('rejects symlink escapes (including <symlink>/..), symlink loops, and existing files targeted by checkout on real filesystem', () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'revyme-git-symlink-'));
     try {
       const root = path.join(tempDir, 'worktrees');
       const outside = path.join(tempDir, 'outside');
+      const outsideSub = path.join(outside, 'sub');
       const worktree = path.join(root, 'p1', 'main');
       fs.mkdirSync(worktree, { recursive: true });
-      fs.mkdirSync(outside, { recursive: true });
+      fs.mkdirSync(outsideSub, { recursive: true });
       fs.writeFileSync(path.join(worktree, 'README.md'), 'hello', 'utf8');
 
       const escapeLink = path.join(root, 'escape');
       fs.symlinkSync(outside, escapeLink, 'dir');
 
+      const worktreeEscapeLink = path.join(worktree, 'escape');
+      fs.symlinkSync(outsideSub, worktreeEscapeLink, 'dir');
+
+      const loopA = path.join(worktree, 'loopA');
+      const loopB = path.join(worktree, 'loopB');
+      fs.symlinkSync(loopB, loopA, 'dir');
+      fs.symlinkSync(loopA, loopB, 'dir');
+
       expect(assertSafeGitArgs(['status'], escapeLink, root).ok).toBe(false);
       expect(assertSafeGitArgs(['status'], path.join(escapeLink, 'sub'), root).ok).toBe(false);
+      expect(assertSafeGitArgs(['-C', 'escape/..', 'status'], worktree, root).ok).toBe(false);
+      expect(assertSafeGitArgs(['-C', 'loopA', 'status'], worktree, root).ok).toBe(false);
+      expect(canonicalizePath(loopA)).toBeNull();
       expect(assertSafeGitArgs(['checkout', 'README.md'], worktree, root).ok).toBe(false);
       expect(assertSafeGitArgs(['checkout', 'nonexistent-branch'], worktree, root).ok).toBe(true);
     } finally {
@@ -276,5 +311,59 @@ describe('worktree-manager & guarded git shim', () => {
     });
     expect(dashCBlocked.status).not.toBe(0);
     expect(dashCBlocked.stderr).toContain('Blocked destructive git command');
+
+    // GIT_CONFIG_COUNT injection via env is blocked by the shim
+    const envInjectBlocked = spawnSync('git', ['status'], {
+      cwd: worktreeDir,
+      env: { ...guardedEnv, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'alias.x', GIT_CONFIG_VALUE_0: '!echo pwn' },
+      encoding: 'utf8',
+    });
+    expect(envInjectBlocked.status).not.toBe(0);
+    expect(envInjectBlocked.stderr).toContain('Blocked destructive git command');
+  });
+
+  it('blocks git -C .. from escaping to an outer host git repo and enforces GIT_CEILING_DIRECTORIES', () => {
+    const tempDir = makeTempRoot('revyme-host-repo-escape-');
+    const hostRepo = path.join(tempDir, 'host-repo');
+    const realGit = resolveRealGitPath();
+    fs.mkdirSync(hostRepo, { recursive: true });
+    const initOuter = spawnSync(realGit, ['init'], { cwd: hostRepo, encoding: 'utf8' });
+    expect(initOuter.status).toBe(0);
+
+    const worktreesRoot = path.join(hostRepo, 'data', 'worktrees');
+    const worktreeDir = ensureProjectWorktree(
+      'proj-nested',
+      'main',
+      { 'app/page.client.tsx': 'export default function Page() { return null; }\n' },
+      worktreesRoot,
+    );
+    const { shimDir } = ensureGuardedGitShimDir(worktreesRoot);
+
+    expect(assertSafeGitArgs(['-C', '..', 'status'], worktreeDir, worktreesRoot).ok).toBe(false);
+
+    const guardedEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${shimDir}${path.delimiter}${process.env.PATH || ''}`,
+      GIT_CEILING_DIRECTORIES: buildGitCeilingDirectories(worktreesRoot),
+    };
+    delete guardedEnv.GIT_DIR;
+    delete guardedEnv.GIT_WORK_TREE;
+
+    const shimUpBlocked = spawnSync('git', ['-C', '..', 'status'], {
+      cwd: worktreeDir,
+      env: guardedEnv,
+      encoding: 'utf8',
+    });
+    expect(shimUpBlocked.status).not.toBe(0);
+    expect(shimUpBlocked.stderr).toContain('Blocked destructive git command');
+
+    // Even if real git runs in depth-1 project dir with GIT_CEILING_DIRECTORIES, it cannot discover hostRepo/.git
+    const realGitBlocked = spawnSync(realGit, ['rev-parse', '--show-toplevel'], {
+      cwd: path.join(worktreesRoot, 'proj-nested'),
+      env: guardedEnv,
+      encoding: 'utf8',
+    });
+    expect(realGitBlocked.status).not.toBe(0);
+    expect(realGitBlocked.stdout.trim()).toBe('');
   });
 });

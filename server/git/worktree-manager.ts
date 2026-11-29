@@ -14,7 +14,23 @@ const GIT_ENV_KEYS_TO_STRIP = [
   'GIT_COMMON_DIR',
   'GIT_OBJECT_DIRECTORY',
   'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_CONFIG',
+  'GIT_CONFIG_COUNT',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CEILING_DIRECTORIES',
 ] as const;
+
+export function buildGitCeilingDirectories(allowedRoot: string): string {
+  const resolvedRoot = path.resolve(allowedRoot);
+  const canonRoot = canonicalizePath(resolvedRoot) ?? resolvedRoot;
+  const dirs: string[] = [];
+  for (const dir of [canonRoot, path.dirname(canonRoot), resolvedRoot, path.dirname(resolvedRoot)]) {
+    if (dir && !dirs.includes(dir)) {
+      dirs.push(dir);
+    }
+  }
+  return dirs.join(path.delimiter);
+}
 
 export function resolveWorktreesRoot(baseRoot?: string): string {
   if (typeof baseRoot === 'string' && baseRoot.trim()) {
@@ -81,7 +97,9 @@ function isExecutableFile(filePath: string): boolean {
 }
 
 export function resolveRealGitPath(excludeDirs: readonly string[] = []): string {
-  const excluded = new Set(excludeDirs.map((dir) => canonicalizePath(dir)));
+  const excluded = new Set(
+    excludeDirs.map((dir) => canonicalizePath(dir)).filter((d): d is string => Boolean(d)),
+  );
   const candidates = process.platform === 'win32'
     ? ['git.exe', 'git.cmd', 'git.bat', 'git']
     : ['git'];
@@ -91,7 +109,7 @@ export function resolveRealGitPath(excludeDirs: readonly string[] = []): string 
 
   for (const entry of pathEntries) {
     const canonicalDir = canonicalizePath(entry);
-    if (seenDirs.has(canonicalDir) || excluded.has(canonicalDir)) continue;
+    if (!canonicalDir || seenDirs.has(canonicalDir) || excluded.has(canonicalDir)) continue;
     seenDirs.add(canonicalDir);
 
     for (const name of candidates) {
@@ -107,7 +125,8 @@ export function resolveRealGitPath(excludeDirs: readonly string[] = []): string 
     : ['/usr/bin/git', '/usr/local/bin/git', '/opt/homebrew/bin/git', '/bin/git'];
 
   for (const fallback of fallbacks) {
-    if (excluded.has(canonicalizePath(path.dirname(fallback)))) continue;
+    const canonFallbackDir = canonicalizePath(path.dirname(fallback));
+    if (canonFallbackDir && excluded.has(canonFallbackDir)) continue;
     if (isExecutableFile(fallback) && !isShimScript(fallback)) {
       return fallback;
     }
@@ -327,12 +346,16 @@ export function ensureGuardedGitShimDir(
 ): { shimDir: string; realGitPath: string } {
   fs.mkdirSync(path.resolve(allowedRoot), { recursive: true });
   const resolvedAllowedRoot = canonicalizePath(allowedRoot);
+  if (!resolvedAllowedRoot) {
+    throw new Error(`Unable to resolve worktrees root "${allowedRoot}"`);
+  }
   const targetShimDir = path.resolve(
     shimDir && shimDir.trim() ? shimDir.trim() : path.join(resolvedAllowedRoot, '.git-shim'),
   );
   fs.mkdirSync(targetShimDir, { recursive: true });
 
   const realGitPath = resolveRealGitPath([targetShimDir]);
+  const ceilingDirs = buildGitCeilingDirectories(resolvedAllowedRoot);
   const coreSource = fs.readFileSync(resolveCoreModuleSourcePath(), 'utf8');
   writeFileAtomicSync(path.join(targetShimDir, 'destructive-git-core.mjs'), coreSource, 'utf8');
 
@@ -343,6 +366,7 @@ import { assertSafeGitArgs, assertSafeGitEnv } from './destructive-git-core.mjs'
 
 const ALLOWED_ROOT = ${JSON.stringify(resolvedAllowedRoot)};
 const REAL_GIT_PATH = ${JSON.stringify(realGitPath)};
+const GIT_CEILING_DIRECTORIES = ${JSON.stringify(ceilingDirs)};
 const args = process.argv.slice(2);
 
 const envCheck = assertSafeGitEnv(process.env, ALLOWED_ROOT);
@@ -359,6 +383,10 @@ if (!check.ok) {
 
 const result = spawnSync(REAL_GIT_PATH, args, {
   stdio: 'inherit',
+  env: {
+    ...process.env,
+    GIT_CEILING_DIRECTORIES,
+  },
 });
 if (result.error) {
   process.stderr.write(\`Failed to execute git (\${REAL_GIT_PATH}): \${result.error.message}\\n\`);

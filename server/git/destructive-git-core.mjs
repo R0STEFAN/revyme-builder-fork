@@ -54,66 +54,153 @@ const ALWAYS_BLOCKED_SUBCOMMANDS = new Set([
   'filter-repo',
 ]);
 
+const TRUE_GIT_BOOLS = new Set(['true', '1', 'yes', 'on']);
+
 function hasNullByte(value) {
   return typeof value !== 'string' || value.includes('\0');
 }
 
-export function canonicalizePath(inputPath, depth = 0) {
-  const resolved = path.resolve(inputPath);
-  const suffixParts = [];
-  let cursor = resolved;
-
-  while (true) {
-    let stat = null;
-    try {
-      stat = fs.lstatSync(cursor);
-    } catch {
-      stat = null;
-    }
-
-    if (stat) {
-      if (stat.isSymbolicLink() && depth < MAX_SYMLINK_DEPTH) {
-        try {
-          const linkTarget = fs.readlinkSync(cursor);
-          const resolvedTarget = path.resolve(path.dirname(cursor), linkTarget);
-          const nextPath = suffixParts.length > 0
-            ? path.join(resolvedTarget, ...suffixParts)
-            : resolvedTarget;
-          return canonicalizePath(nextPath, depth + 1);
-        } catch {
-          return suffixParts.length > 0 ? path.join(cursor, ...suffixParts) : cursor;
-        }
-      }
-
-      let realBase = cursor;
-      try {
-        realBase = fs.realpathSync(cursor);
-      } catch {
-        realBase = cursor;
-      }
-      return suffixParts.length > 0 ? path.join(realBase, ...suffixParts) : realBase;
-    }
-
-    const parent = path.dirname(cursor);
-    if (parent === cursor) {
-      break;
-    }
-    suffixParts.unshift(path.basename(cursor));
-    cursor = parent;
+function parsePathRootAndSegments(rawPath) {
+  const driveMatch = /^([a-zA-Z]:)([/\\]|$)/.exec(rawPath);
+  if (driveMatch) {
+    const driveRoot = `${driveMatch[1]}${path.sep}`;
+    const rest = rawPath.slice(driveMatch[0].length);
+    return {
+      isAbsolute: true,
+      root: driveRoot,
+      segments: rest.split(/[/\\]+/).filter(Boolean),
+    };
   }
 
-  return resolved;
+  if (rawPath.startsWith('\\\\') || rawPath.startsWith('//')) {
+    const normalized = rawPath.replace(/\//g, '\\');
+    const parts = normalized.slice(2).split('\\').filter(Boolean);
+    if (parts.length >= 2) {
+      return {
+        isAbsolute: true,
+        root: `\\\\${parts[0]}\\${parts[1]}\\`,
+        segments: parts.slice(2),
+      };
+    }
+  }
+
+  if (rawPath.startsWith('/') || rawPath.startsWith('\\')) {
+    return {
+      isAbsolute: true,
+      root: '/',
+      segments: rawPath.slice(1).split(/[/\\]+/).filter(Boolean),
+    };
+  }
+
+  return {
+    isAbsolute: false,
+    root: '',
+    segments: rawPath.split(/[/\\]+/).filter(Boolean),
+  };
 }
 
-export function isPathInsideRoot(targetPath, rootPath, allowEqual = false) {
+/**
+ * Resolve a filesystem path left-to-right, resolving symlinks on each component
+ * BEFORE applying `..` segments. Returns `null` (fail closed) on symlink loops,
+ * excessive symlink depth, or unexpected lstat/readlink errors.
+ */
+export function canonicalizePath(inputPath, baseDir) {
+  if (!inputPath || hasNullByte(inputPath)) {
+    return null;
+  }
+
+  const parsed = parsePathRootAndSegments(inputPath);
+  let root = parsed.root;
+  let stack = [];
+
+  if (!parsed.isAbsolute) {
+    const anchor = baseDir !== undefined ? baseDir : process.cwd();
+    const resolvedBase = canonicalizePath(anchor);
+    if (!resolvedBase) {
+      return null;
+    }
+    const baseParsed = parsePathRootAndSegments(resolvedBase);
+    if (!baseParsed.isAbsolute) {
+      return null;
+    }
+    root = baseParsed.root;
+    stack = [...baseParsed.segments];
+  }
+
+  const queue = [...parsed.segments];
+  let symlinkCount = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (!seg || seg === '.') {
+      continue;
+    }
+    if (seg === '..') {
+      if (stack.length > 0) {
+        stack.pop();
+      }
+      continue;
+    }
+
+    const candidate = path.join(root, ...stack, seg);
+    let stat = null;
+    try {
+      stat = fs.lstatSync(candidate);
+    } catch (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+        stack.push(seg);
+        continue;
+      }
+      return null;
+    }
+
+    if (stat.isSymbolicLink()) {
+      symlinkCount += 1;
+      if (symlinkCount > MAX_SYMLINK_DEPTH) {
+        return null;
+      }
+
+      let linkTarget;
+      try {
+        linkTarget = fs.readlinkSync(candidate);
+      } catch {
+        return null;
+      }
+      if (hasNullByte(linkTarget)) {
+        return null;
+      }
+
+      const targetParsed = parsePathRootAndSegments(linkTarget);
+      if (targetParsed.isAbsolute) {
+        root = targetParsed.root;
+        stack = [];
+      }
+      queue.unshift(...targetParsed.segments);
+      continue;
+    }
+
+    stack.push(seg);
+  }
+
+  return path.join(root, ...stack);
+}
+
+export function isPathInsideRoot(targetPath, rootPath, allowEqual = false, baseDir) {
   if (!targetPath || !rootPath || hasNullByte(targetPath) || hasNullByte(rootPath)) {
     return { ok: false, reason: 'Invalid empty or null-byte path' };
   }
 
   const resolvedRoot = canonicalizePath(rootPath);
-  const resolvedTarget = canonicalizePath(targetPath);
-  const rel = path.relative(resolvedRoot, resolvedTarget);
+  if (!resolvedRoot) {
+    return { ok: false, reason: `Failed to resolve allowedRoot "${rootPath}"` };
+  }
 
+  const resolvedTarget = canonicalizePath(targetPath, baseDir);
+  if (!resolvedTarget) {
+    return { ok: false, reason: `Failed to resolve target path "${targetPath}" (possible symlink loop)` };
+  }
+
+  const rel = path.relative(resolvedRoot, resolvedTarget);
   const escapesParent =
     rel === '..' ||
     rel.startsWith(`..${path.sep}`) ||
@@ -138,6 +225,39 @@ export function isPathInsideRoot(targetPath, rootPath, allowEqual = false) {
   return { ok: true, resolvedTarget, resolvedRoot };
 }
 
+export function isPathInsideWorktree(targetPath, rootPath, baseDir) {
+  const inside = isPathInsideRoot(targetPath, rootPath, false, baseDir);
+  if (!inside.ok) {
+    return inside;
+  }
+
+  const rel = path.relative(inside.resolvedRoot, inside.resolvedTarget);
+  const segments = rel.split(path.sep).filter(Boolean);
+  if (segments.length < 2) {
+    return {
+      ok: false,
+      reason: `Path "${inside.resolvedTarget}" must be inside a project/branch worktree under "${inside.resolvedRoot}"`,
+    };
+  }
+  if (segments[0].startsWith('.') || segments[1].startsWith('.')) {
+    return {
+      ok: false,
+      reason: `Path "${inside.resolvedTarget}" cannot target hidden directory "${segments[0]}/${segments[1]}"`,
+    };
+  }
+  return inside;
+}
+
+function isSensitiveConfigKey(key) {
+  return (
+    key === 'clean.requireforce' ||
+    key === 'core.hookspath' ||
+    key === 'core.fsmonitor' ||
+    key === 'uploadpack.packobjectshook' ||
+    key.startsWith('alias.')
+  );
+}
+
 function validateConfigOverride(kv) {
   if (typeof kv !== 'string') {
     return { ok: false, reason: 'Invalid git -c config entry' };
@@ -146,14 +266,26 @@ function validateConfigOverride(kv) {
   const key = (eqIdx === -1 ? kv : kv.slice(0, eqIdx)).trim().toLowerCase();
   const val = (eqIdx === -1 ? '' : kv.slice(eqIdx + 1)).trim();
 
-  if (key === 'clean.requireforce' && val.toLowerCase() === 'false') {
-    return { ok: false, reason: 'git -c clean.requireForce=false is blocked' };
+  if (key === 'clean.requireforce' && eqIdx !== -1 && !TRUE_GIT_BOOLS.has(val.toLowerCase())) {
+    return { ok: false, reason: `git -c clean.requireForce=${val} is blocked` };
   }
   if (key === 'core.hookspath' || key === 'core.fsmonitor' || key === 'uploadpack.packobjectshook') {
     return { ok: false, reason: `git -c ${key} override is blocked` };
   }
   if (key.startsWith('alias.') && val.startsWith('!')) {
     return { ok: false, reason: `Shell alias via git -c ${key} is blocked` };
+  }
+  return { ok: true };
+}
+
+function validateConfigEnvOverride(spec) {
+  if (typeof spec !== 'string' || !spec.includes('=')) {
+    return { ok: false, reason: 'Invalid git --config-env entry' };
+  }
+  const eqIdx = spec.indexOf('=');
+  const key = spec.slice(0, eqIdx).trim().toLowerCase();
+  if (!key || isSensitiveConfigKey(key)) {
+    return { ok: false, reason: `git --config-env for "${key || spec}" is blocked` };
   }
   return { ok: true };
 }
@@ -256,8 +388,8 @@ function validateCheckout(subArgs, effectiveCwd) {
       return { ok: false, reason: 'git checkout with pathspec/ref target is blocked' };
     }
     if (positionals.length === 1) {
-      const candidatePath = path.resolve(effectiveCwd, positionals[0]);
-      if (fs.existsSync(candidatePath)) {
+      const candidatePath = canonicalizePath(positionals[0], effectiveCwd);
+      if (!candidatePath || fs.existsSync(candidatePath)) {
         return {
           ok: false,
           reason: `git checkout "${positionals[0]}" matches an existing working tree path and would overwrite local edits`,
@@ -327,6 +459,9 @@ function validateBranch(subArgs) {
   if (hasShortFlag(flagSection, 'D')) {
     return { ok: false, reason: 'git branch -D is blocked' };
   }
+  if (hasShortFlag(flagSection, 'M') || hasShortFlag(flagSection, 'C')) {
+    return { ok: false, reason: 'git branch -M / -C is blocked (force move/copy)' };
+  }
   if (hasLongFlag(flagSection, '--force') || hasShortFlag(flagSection, 'f')) {
     return { ok: false, reason: 'git branch --force / -f is blocked' };
   }
@@ -363,7 +498,7 @@ function validateConfig(subArgs, effectiveCwd, allowedRoot) {
     if (!target) {
       return { ok: false, reason: 'git config --file requires a path inside allowedRoot' };
     }
-    const check = isPathInsideRoot(path.resolve(effectiveCwd, target), allowedRoot, false);
+    const check = isPathInsideWorktree(target, allowedRoot, effectiveCwd);
     if (!check.ok) {
       return { ok: false, reason: `git config --file "${target}" escapes allowedRoot` };
     }
@@ -376,18 +511,27 @@ export function assertSafeGitEnv(env, allowedRoot) {
     return { ok: true };
   }
 
+  const blockedConfigEnvVars = ['GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS'];
+  for (const key of blockedConfigEnvVars) {
+    const val = env[key];
+    if (typeof val === 'string' && val.length > 0) {
+      return { ok: false, reason: `Environment variable ${key} is blocked` };
+    }
+  }
+
   const singlePathVars = [
     'GIT_DIR',
     'GIT_WORK_TREE',
     'GIT_COMMON_DIR',
     'GIT_INDEX_FILE',
     'GIT_OBJECT_DIRECTORY',
+    'GIT_CONFIG',
   ];
 
   for (const key of singlePathVars) {
     const val = env[key];
     if (typeof val === 'string' && val.length > 0) {
-      const check = isPathInsideRoot(val, allowedRoot, false);
+      const check = isPathInsideWorktree(val, allowedRoot);
       if (!check.ok) {
         return { ok: false, reason: `Environment variable ${key}="${val}" escapes allowedRoot` };
       }
@@ -398,7 +542,7 @@ export function assertSafeGitEnv(env, allowedRoot) {
   if (typeof altDirs === 'string' && altDirs.length > 0) {
     for (const entry of altDirs.split(path.delimiter)) {
       if (!entry) continue;
-      const check = isPathInsideRoot(entry, allowedRoot, false);
+      const check = isPathInsideWorktree(entry, allowedRoot);
       if (!check.ok) {
         return { ok: false, reason: `Environment variable GIT_ALTERNATE_OBJECT_DIRECTORIES entry "${entry}" escapes allowedRoot` };
       }
@@ -413,7 +557,7 @@ export function assertSafeGitArgs(args, cwd, allowedRoot) {
     return { ok: false, reason: 'git args must be an array' };
   }
 
-  const cwdCheck = isPathInsideRoot(cwd, allowedRoot, false);
+  const cwdCheck = isPathInsideWorktree(cwd, allowedRoot);
   if (!cwdCheck.ok) {
     return { ok: false, reason: `cwd is not permitted: ${cwdCheck.reason}` };
   }
@@ -443,10 +587,9 @@ export function assertSafeGitArgs(args, cwd, allowedRoot) {
         return { ok: false, reason: 'Missing directory argument for git -C' };
       }
       const dirArg = args[i + 1];
-      const nextCwd = path.resolve(effectiveCwd, dirArg);
-      const check = isPathInsideRoot(nextCwd, allowedRoot, false);
+      const check = isPathInsideWorktree(dirArg, allowedRoot, effectiveCwd);
       if (!check.ok) {
-        return { ok: false, reason: `git -C "${dirArg}" escapes allowedRoot` };
+        return { ok: false, reason: `git -C "${dirArg}" escapes allowedRoot: ${check.reason}` };
       }
       effectiveCwd = check.resolvedTarget;
       i += 1;
@@ -455,10 +598,9 @@ export function assertSafeGitArgs(args, cwd, allowedRoot) {
 
     if (arg.startsWith('-C') && arg.length > 2) {
       const dirArg = arg.slice(2);
-      const nextCwd = path.resolve(effectiveCwd, dirArg);
-      const check = isPathInsideRoot(nextCwd, allowedRoot, false);
+      const check = isPathInsideWorktree(dirArg, allowedRoot, effectiveCwd);
       if (!check.ok) {
-        return { ok: false, reason: `git -C "${dirArg}" escapes allowedRoot` };
+        return { ok: false, reason: `git -C "${dirArg}" escapes allowedRoot: ${check.reason}` };
       }
       effectiveCwd = check.resolvedTarget;
       continue;
@@ -484,8 +626,7 @@ export function assertSafeGitArgs(args, cwd, allowedRoot) {
       if (i + 1 >= args.length || !args[i + 1]) {
         return { ok: false, reason: `Missing path argument for git ${arg}` };
       }
-      const target = path.resolve(effectiveCwd, args[i + 1]);
-      const check = isPathInsideRoot(target, allowedRoot, false);
+      const check = isPathInsideWorktree(args[i + 1], allowedRoot, effectiveCwd);
       if (!check.ok) {
         return { ok: false, reason: `git ${arg} "${args[i + 1]}" escapes allowedRoot` };
       }
@@ -500,8 +641,7 @@ export function assertSafeGitArgs(args, cwd, allowedRoot) {
       if (!val) {
         return { ok: false, reason: `Empty path for git ${flagName}` };
       }
-      const target = path.resolve(effectiveCwd, val);
-      const check = isPathInsideRoot(target, allowedRoot, false);
+      const check = isPathInsideWorktree(val, allowedRoot, effectiveCwd);
       if (!check.ok) {
         return { ok: false, reason: `git ${flagName} "${val}" escapes allowedRoot` };
       }
@@ -512,14 +652,14 @@ export function assertSafeGitArgs(args, cwd, allowedRoot) {
       if (i + 1 >= args.length) {
         return { ok: false, reason: 'Missing argument for git --config-env' };
       }
-      const cfgCheck = validateConfigOverride(args[i + 1]);
+      const cfgCheck = validateConfigEnvOverride(args[i + 1]);
       if (!cfgCheck.ok) return cfgCheck;
       i += 1;
       continue;
     }
 
     if (arg.startsWith('--config-env=')) {
-      const cfgCheck = validateConfigOverride(arg.slice('--config-env='.length));
+      const cfgCheck = validateConfigEnvOverride(arg.slice('--config-env='.length));
       if (!cfgCheck.ok) return cfgCheck;
       continue;
     }
@@ -637,8 +777,12 @@ export function assertSafeGitArgs(args, cwd, allowedRoot) {
     }
 
     case 'worktree': {
-      const { flagSection } = splitSubcommandArgs(subArgs);
-      const positionals = extractPositionalArgs(flagSection);
+      const { flagSection, afterDoubleDash } = splitSubcommandArgs(subArgs);
+      const worktreeValueFlags = new Set(['-b', '-B', '--reason', '--orphan']);
+      const positionals = [
+        ...extractPositionalArgs(flagSection, worktreeValueFlags),
+        ...afterDoubleDash,
+      ];
       const action = positionals[0]?.toLowerCase();
       if (action === 'prune') {
         return { ok: false, reason: 'git worktree prune is blocked' };
@@ -647,8 +791,7 @@ export function assertSafeGitArgs(args, cwd, allowedRoot) {
         return { ok: false, reason: 'git worktree remove --force is blocked' };
       }
       for (const target of positionals.slice(1)) {
-        const resolvedTarget = path.resolve(effectiveCwd, target);
-        const check = isPathInsideRoot(resolvedTarget, allowedRoot, false);
+        const check = isPathInsideWorktree(target, allowedRoot, effectiveCwd);
         if (!check.ok) {
           return { ok: false, reason: `git worktree target "${target}" escapes allowedRoot` };
         }

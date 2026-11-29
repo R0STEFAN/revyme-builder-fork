@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import { listProjects, getProject } from './storage';
 import { writeJsonAtomicSync } from './fs-atomic';
 import {
+  buildGitCeilingDirectories,
   ensureGuardedGitShimDir,
   ensureProjectWorktree,
   resolveWorktreesRoot,
@@ -929,6 +930,13 @@ function refreshModelsInBackground(): void {
             ? parsed.branchId.trim()
             : 'main';
           const branchId = sanitizePathSegment(rawBranchId, 'main');
+          const hasUnsafeBranchTraversal =
+            rawBranchId.includes('..') ||
+            rawBranchId.includes('\0') ||
+            rawBranchId.startsWith('/') ||
+            rawBranchId.includes('\\') ||
+            /^[a-zA-Z]:/.test(rawBranchId);
+          const snapshotBranchKey = hasUnsafeBranchTraversal ? branchId : rawBranchId;
           const contextBlock = typeof parsed.contextBlock === 'string' ? parsed.contextBlock.trim() : '';
 
           let effectiveProjectId = rawWebsiteId;
@@ -977,15 +985,13 @@ function refreshModelsInBackground(): void {
           }
 
           let projectSummaryText = '';
-          let snapshotBranchKey = branchId;
           try {
             const pr = getProject(effectiveProjectId);
-            if (branchId !== 'main' && pr?.data?.branches?.[rawBranchId]?.files) {
-              snapshotBranchKey = rawBranchId;
-            }
             const summaryFiles = snapshotBranchKey !== 'main' && pr?.data?.branches?.[snapshotBranchKey]?.files
               ? pr.data.branches[snapshotBranchKey].files
-              : pr?.data?.files;
+              : (branchId !== 'main' && pr?.data?.branches?.[branchId]?.files)
+                ? pr.data.branches[branchId].files
+                : pr?.data?.files;
             if (summaryFiles) {
               const fileKeys = Object.keys(summaryFiles);
               const pages = fileKeys.filter(k => k.startsWith('app/') && (k.endsWith('/page.client.tsx') || k.endsWith('/page.tsx') || k === 'app/page.tsx' || k === 'app/page.client.tsx'));
@@ -1006,7 +1012,7 @@ You are embedded directly inside Revyme Website Builder — a visual, code-first
 
 [Active Project Details]
 - Project ID: ${effectiveProjectId}
-- Active Branch: ${branchId}
+- Active Branch: ${snapshotBranchKey}
 - Bridge URL: http://127.0.0.1:8082
 - API URL: http://localhost:3333
 ${projectSummaryText ? `${projectSummaryText}\n` : ''}
@@ -1091,10 +1097,11 @@ ${userPrompt}`
             const childEnv: NodeJS.ProcessEnv = {
               ...process.env,
               PATH: guardedPath,
+              GIT_CEILING_DIRECTORIES: buildGitCeilingDirectories(worktreesRoot),
               REVYME_PROJECT_ID: effectiveProjectId,
               REVYME_API_URL: 'http://localhost:3333',
               REVYME_MCP_BRIDGE_URL: 'http://127.0.0.1:8082',
-              REVYME_BRANCH_ID: branchId,
+              REVYME_BRANCH_ID: snapshotBranchKey,
             };
             delete childEnv.GIT_DIR;
             delete childEnv.GIT_WORK_TREE;
@@ -1102,6 +1109,9 @@ ${userPrompt}`
             delete childEnv.GIT_COMMON_DIR;
             delete childEnv.GIT_OBJECT_DIRECTORY;
             delete childEnv.GIT_ALTERNATE_OBJECT_DIRECTORIES;
+            delete childEnv.GIT_CONFIG;
+            delete childEnv.GIT_CONFIG_COUNT;
+            delete childEnv.GIT_CONFIG_PARAMETERS;
             childProcess = this.spawnFn(bin, args, {
               cwd: worktreeDir,
               env: childEnv,

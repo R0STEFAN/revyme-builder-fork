@@ -804,12 +804,14 @@ export default function Page() {
       const projectId = 'proj-worktree-isolation';
       const mainPage = `<div data-id="root"><h1 data-id="title">Main</h1></div>`;
       const branchPage = `<div data-id="root"><h1 data-id="title">Feature Branch</h1></div>`;
+      const slashBranchPage = `<div data-id="root"><h1 data-id="title">Slash Feature</h1></div>`;
       saveProject(
         projectId,
         {
           files: { 'app/page.client.tsx': mainPage },
           branches: {
             'feat-hero': { files: { 'app/page.client.tsx': branchPage } },
+            'feat/hero': { files: { 'app/page.client.tsx': slashBranchPage } },
           },
         },
         'Worktree Isolation Test',
@@ -886,8 +888,26 @@ export default function Page() {
       expect(fs.readFileSync(path.join(featCall.opts.cwd, 'app/page.client.tsx'), 'utf8')).toBe(branchPage);
       expect(featCall.opts.env.REVYME_BRANCH_ID).toBe('feat-hero');
       expect(featCall.opts.env.PATH.split(path.delimiter)[0]).toBe(expectedShimDir);
+      expect(featCall.opts.env.GIT_CEILING_DIRECTORIES).toContain(expectedWorktreesRoot);
       const featPrompt = featCall.args[featCall.args.indexOf('-p') + 1];
       expect(featPrompt).toContain('- Active Branch: feat-hero');
+
+      // 3. Slash branchId ('feat/hero') preserves logical REVYME_BRANCH_ID & prompt while sanitizing cwd folder
+      await runTurn({
+        websiteId: projectId,
+        branchId: 'feat/hero',
+        chatId: 'chat-wt-slash-feat',
+        messages: [{ role: 'user', content: 'Check feat/hero' }],
+      });
+
+      expect(capturedCalls).toHaveLength(3);
+      const slashCall = capturedCalls[2];
+      expect(slashCall.opts.cwd).toBe(path.join(expectedWorktreesRoot, projectId, 'feat_hero'));
+      expect(fs.readFileSync(path.join(slashCall.opts.cwd, 'app/page.client.tsx'), 'utf8')).toBe(slashBranchPage);
+      expect(slashCall.opts.env.REVYME_BRANCH_ID).toBe('feat/hero');
+      expect(slashCall.opts.env.GIT_CEILING_DIRECTORIES).toContain(expectedWorktreesRoot);
+      const slashPrompt = slashCall.args[slashCall.args.indexOf('-p') + 1];
+      expect(slashPrompt).toContain('- Active Branch: feat/hero');
     });
   });
 });
