@@ -4,6 +4,12 @@ import { exec, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { listProjects, getProject } from './storage';
 import { writeJsonAtomicSync } from './fs-atomic';
+import {
+  ensureGuardedGitShimDir,
+  ensureProjectWorktree,
+  resolveWorktreesRoot,
+  sanitizePathSegment,
+} from './git/worktree-manager';
 import { SHARED_WRITER_DIRECTIVE, composeSystemInstructions } from '../src/ai/instructions/index';
 
 export interface TurnFileChange {
@@ -193,16 +199,35 @@ function extractJsxDataIdSignatures(code: string | undefined): Map<string, strin
   return result;
 }
 
-export function snapshotProjectFiles(projectId: string): Map<string, string> {
+export function snapshotProjectFiles(projectId: string, branchId = 'main'): Map<string, string> {
   const files = new Map<string, string>();
   if (!projectId) return files;
   try {
     const record = getProject(projectId);
-    const rawFiles = record?.data?.files;
-    if (rawFiles && typeof rawFiles === 'object') {
-      for (const [filePath, content] of Object.entries(rawFiles)) {
-        if (typeof content === 'string') {
+    const branchFiles = branchId && branchId !== 'main'
+      ? record?.data?.branches?.[branchId]?.files
+      : undefined;
+    if (branchFiles && typeof branchFiles === 'object') {
+      for (const [filePath, content] of Object.entries(branchFiles)) {
+        if (!filePath.startsWith('_meta/') && typeof content === 'string') {
           files.set(filePath, content);
+        }
+      }
+      const mainFiles = record?.data?.files;
+      if (mainFiles && typeof mainFiles === 'object') {
+        for (const [filePath, content] of Object.entries(mainFiles)) {
+          if (filePath.startsWith('_meta/') && typeof content === 'string') {
+            files.set(filePath, content);
+          }
+        }
+      }
+    } else {
+      const rawFiles = record?.data?.files;
+      if (rawFiles && typeof rawFiles === 'object') {
+        for (const [filePath, content] of Object.entries(rawFiles)) {
+          if (typeof content === 'string') {
+            files.set(filePath, content);
+          }
         }
       }
     }
@@ -900,6 +925,10 @@ function refreshModelsInBackground(): void {
           const chatId = parsed.chatId || 'default';
           const existingSessionId = chatSessionMap.get(chatId) || parsed.conversationId;
           const rawWebsiteId = parsed.websiteId || '';
+          const rawBranchId = typeof parsed.branchId === 'string' && parsed.branchId.trim()
+            ? parsed.branchId.trim()
+            : 'main';
+          const branchId = sanitizePathSegment(rawBranchId, 'main');
           const contextBlock = typeof parsed.contextBlock === 'string' ? parsed.contextBlock.trim() : '';
 
           let effectiveProjectId = rawWebsiteId;
@@ -948,10 +977,17 @@ function refreshModelsInBackground(): void {
           }
 
           let projectSummaryText = '';
+          let snapshotBranchKey = branchId;
           try {
             const pr = getProject(effectiveProjectId);
-            if (pr?.data?.files) {
-              const fileKeys = Object.keys(pr.data.files);
+            if (branchId !== 'main' && pr?.data?.branches?.[rawBranchId]?.files) {
+              snapshotBranchKey = rawBranchId;
+            }
+            const summaryFiles = snapshotBranchKey !== 'main' && pr?.data?.branches?.[snapshotBranchKey]?.files
+              ? pr.data.branches[snapshotBranchKey].files
+              : pr?.data?.files;
+            if (summaryFiles) {
+              const fileKeys = Object.keys(summaryFiles);
               const pages = fileKeys.filter(k => k.startsWith('app/') && (k.endsWith('/page.client.tsx') || k.endsWith('/page.tsx') || k === 'app/page.tsx' || k === 'app/page.client.tsx'));
               const components = fileKeys.filter(k => k.startsWith('components/') && (k.endsWith('.tsx') || k.endsWith('.jsx')));
               projectSummaryText = [
@@ -970,7 +1006,7 @@ You are embedded directly inside Revyme Website Builder — a visual, code-first
 
 [Active Project Details]
 - Project ID: ${effectiveProjectId}
-- Active Branch: main
+- Active Branch: ${branchId}
 - Bridge URL: http://127.0.0.1:8082
 - API URL: http://localhost:3333
 ${projectSummaryText ? `${projectSummaryText}\n` : ''}
@@ -1039,18 +1075,35 @@ ${userPrompt}`
             args.push('--conversation', existingSessionId);
           }
 
-          const beforeFiles = snapshotProjectFiles(effectiveProjectId);
+          const beforeFiles = snapshotProjectFiles(effectiveProjectId, snapshotBranchKey);
           let childProcess: any = null;
           try {
-            const childEnv = {
+            const worktreesRoot = resolveWorktreesRoot();
+            const worktreeFiles = Object.fromEntries(beforeFiles);
+            const worktreeDir = ensureProjectWorktree(effectiveProjectId, branchId, worktreeFiles, worktreesRoot);
+            const { shimDir } = ensureGuardedGitShimDir(worktreesRoot);
+            const currentPath = process.env.PATH || '';
+            const guardedPath = currentPath.split(path.delimiter)[0] === shimDir
+              ? currentPath
+              : currentPath
+                ? `${shimDir}${path.delimiter}${currentPath}`
+                : shimDir;
+            const childEnv: NodeJS.ProcessEnv = {
               ...process.env,
+              PATH: guardedPath,
               REVYME_PROJECT_ID: effectiveProjectId,
               REVYME_API_URL: 'http://localhost:3333',
               REVYME_MCP_BRIDGE_URL: 'http://127.0.0.1:8082',
-              REVYME_BRANCH_ID: 'main',
+              REVYME_BRANCH_ID: branchId,
             };
+            delete childEnv.GIT_DIR;
+            delete childEnv.GIT_WORK_TREE;
+            delete childEnv.GIT_INDEX_FILE;
+            delete childEnv.GIT_COMMON_DIR;
+            delete childEnv.GIT_OBJECT_DIRECTORY;
+            delete childEnv.GIT_ALTERNATE_OBJECT_DIRECTORIES;
             childProcess = this.spawnFn(bin, args, {
-              cwd: process.cwd(),
+              cwd: worktreeDir,
               env: childEnv,
             });
           } catch (spawnErr: any) {
@@ -1146,7 +1199,7 @@ ${userPrompt}`
                 sendEvent({ type: 'text', text: buffer.trim() });
               }
             }
-            const afterFiles = snapshotProjectFiles(effectiveProjectId);
+            const afterFiles = snapshotProjectFiles(effectiveProjectId, snapshotBranchKey);
             const changes = diffTurnChanges(beforeFiles, afterFiles);
             if (changes.length > 0) {
               sendEvent({ type: 'turn_changes', changes });

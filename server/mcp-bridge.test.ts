@@ -799,5 +799,95 @@ export default function Page() {
       expect(events.some((ev) => ev.type === 'turn_changes')).toBe(false);
       expect(events.some((ev) => ev.type === 'done')).toBe(true);
     });
+
+    it('spawns agent inside isolated REVYME_DATA_DIR/worktrees cwd with guarded git shim on PATH and dynamic REVYME_BRANCH_ID', async () => {
+      const projectId = 'proj-worktree-isolation';
+      const mainPage = `<div data-id="root"><h1 data-id="title">Main</h1></div>`;
+      const branchPage = `<div data-id="root"><h1 data-id="title">Feature Branch</h1></div>`;
+      saveProject(
+        projectId,
+        {
+          files: { 'app/page.client.tsx': mainPage },
+          branches: {
+            'feat-hero': { files: { 'app/page.client.tsx': branchPage } },
+          },
+        },
+        'Worktree Isolation Test',
+      );
+
+      const capturedCalls: Array<{ args: string[]; opts: any }> = [];
+      const mockSpawn = vi.fn((_bin: string, args: string[], opts: any) => {
+        capturedCalls.push({ args, opts });
+        const cp = new EventEmitter() as any;
+        cp.stdout = new EventEmitter();
+        cp.stderr = new EventEmitter();
+        cp.killed = false;
+        cp.kill = vi.fn();
+
+        queueMicrotask(() => {
+          cp.stdout.emit('data', Buffer.from(`${JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'Done.' } })}\n`));
+          cp.emit('close', 0);
+        });
+        return cp;
+      });
+
+      const turnBridge = new McpBridge({ requestTimeoutMs: 1000, spawn: mockSpawn as any });
+      const middleware = turnBridge.middleware();
+
+      const runTurn = async (body: Record<string, any>) => {
+        const { req, res, bodyData } = createMockReqRes({
+          method: 'POST',
+          url: '/api/agent/turn',
+          body,
+        });
+        const ended = new Promise<void>((resolve) => {
+          const origEnd = res.end;
+          res.end = function (chunk?: string) {
+            origEnd.call(this, chunk);
+            resolve();
+          };
+        });
+        middleware(req, res, vi.fn());
+        req.emit('data', Buffer.from(bodyData));
+        req.emit('end');
+        await ended;
+      };
+
+      // 1. Default branchId -> 'main'
+      await runTurn({
+        websiteId: projectId,
+        chatId: 'chat-wt-main',
+        messages: [{ role: 'user', content: 'Check main' }],
+      });
+
+      // 2. Explicit branchId -> 'feat-hero'
+      await runTurn({
+        websiteId: projectId,
+        branchId: 'feat-hero',
+        chatId: 'chat-wt-feat',
+        messages: [{ role: 'user', content: 'Check feat-hero' }],
+      });
+
+      expect(capturedCalls).toHaveLength(2);
+      const expectedWorktreesRoot = path.resolve(tempDataDir, 'worktrees');
+      const expectedShimDir = path.join(expectedWorktreesRoot, '.git-shim');
+
+      const [mainCall, featCall] = capturedCalls;
+      expect(mainCall.opts.cwd).toBe(path.join(expectedWorktreesRoot, projectId, 'main'));
+      expect(mainCall.opts.cwd).not.toBe(process.cwd());
+      expect(fs.existsSync(path.join(mainCall.opts.cwd, '.git'))).toBe(true);
+      expect(fs.readFileSync(path.join(mainCall.opts.cwd, 'app/page.client.tsx'), 'utf8')).toBe(mainPage);
+      expect(mainCall.opts.env.REVYME_BRANCH_ID).toBe('main');
+      expect(mainCall.opts.env.PATH.split(path.delimiter)[0]).toBe(expectedShimDir);
+      expect(fs.existsSync(path.join(expectedShimDir, 'git'))).toBe(true);
+
+      expect(featCall.opts.cwd).toBe(path.join(expectedWorktreesRoot, projectId, 'feat-hero'));
+      expect(featCall.opts.cwd).not.toBe(process.cwd());
+      expect(fs.readFileSync(path.join(featCall.opts.cwd, 'app/page.client.tsx'), 'utf8')).toBe(branchPage);
+      expect(featCall.opts.env.REVYME_BRANCH_ID).toBe('feat-hero');
+      expect(featCall.opts.env.PATH.split(path.delimiter)[0]).toBe(expectedShimDir);
+      const featPrompt = featCall.args[featCall.args.indexOf('-p') + 1];
+      expect(featPrompt).toContain('- Active Branch: feat-hero');
+    });
   });
 });
