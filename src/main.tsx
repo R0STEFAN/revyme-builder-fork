@@ -1,6 +1,5 @@
 import { createRoot } from 'react-dom/client';
 import { Provider, getDefaultStore } from 'jotai';
-import ProjectLoader from './ProjectLoader';
 import './styles/globals.css';
 import { subscribeBuilderTheme } from './editor/builder-theme';
 
@@ -39,8 +38,27 @@ if (typeof window !== 'undefined') {
 // `store=`, <Provider> creates a fresh scoped store and any
 // `getDefaultStore()` call lands on a different instance — atom writes
 // from one path become invisible to readers on the other.
-createRoot(document.getElementById('root')!).render(
-  <Provider store={getDefaultStore()}>
-    <ProjectLoader />
-  </Provider>
-);
+const root = createRoot(document.getElementById('root')!);
+const store = getDefaultStore();
+
+const showroomName = import.meta.env.DEV
+  ? new URLSearchParams(window.location.search).get('showroom')
+  : null;
+
+if (showroomName) {
+  import('./dev/Showroom').then(({ default: Showroom }) => {
+    root.render(
+      <Provider store={store}>
+        <Showroom name={showroomName} />
+      </Provider>
+    );
+  });
+} else {
+  import('./ProjectLoader').then(({ default: ProjectLoader }) => {
+    root.render(
+      <Provider store={store}>
+        <ProjectLoader />
+      </Provider>
+    );
+  });
+}
