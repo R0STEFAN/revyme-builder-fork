@@ -40,6 +40,7 @@ import ToolbarGhost from './ui/ToolbarGhost';
 import CanvasRulers from './ui/CanvasRulers';
 import RulerGuides from './ui/RulerGuides';
 import Comments from './ui/Comments';
+import SketchArtifactLayer from './ui/SketchArtifactLayer';
 import { getContentRoot, getViewportPrefix, setStyleContext, setUpdatingFromCanvasFlagger, setForceCanvasRender, setReplicaOverridesGetter, getNodeHitsAtPoint, injectCanvasCSS, removeCanvasCSS, forceCanvasRender, vpIdFromPrefix, redirectToComponentInstance, redirectToFitTextWrapper } from './node-ops';
 import { getScreenCornersById } from '@/canvas/resize/geometry-utils';
 import { reclaimKeyboardFocus } from './reclaim-keyboard-focus';
@@ -1449,6 +1450,9 @@ export default function Canvas() {
           only when `commentModeActiveAtom` is true; otherwise null
           (the canvas stays uncluttered during normal editing). */}
       <Comments />
+
+      {/* Null-origin HTML/CSS/JS sketch artifact cards (sandbox="allow-scripts" only) */}
+      <SketchArtifactLayer />
 
       {/* Selection + hover overlays */}
       <CanvasOverlay>

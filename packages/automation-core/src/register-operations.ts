@@ -52,6 +52,7 @@ export * from './operations/branches';
 export * from './operations/history';
 export * from './operations/folders';
 export * from './operations/comments';
+export * from './operations/artifacts';
 export * from './operations/guides';
 export * from './operations/plugins';
 export * from './operations/marketplace';
