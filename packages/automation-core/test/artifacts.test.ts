@@ -399,6 +399,43 @@ describe('artifacts operations (create, update, fork, promote)', () => {
     expect(validation.ok).toBe(true);
   });
 
+  it('strips single-line // script comments, unclosed /* block comments, and string literals containing </script> without truncating HTML', async () => {
+    const context = createOperationContext();
+    const snap = createSnapshot({ projectId: 'p1', branchId: 'main' }, 1, {
+      'app/page.client.tsx': BASE_PAGE,
+    });
+
+    expect(normalizeHtmlToJsx('<script>// comment</script><div>Hello</div>')).toBe('<div>Hello</div>');
+    expect(
+      normalizeHtmlToJsx('<script>// comment</script>\n<div>Keep Between</div>\n<script>alert(1)</script>'),
+    ).toBe('<div>Keep Between</div>');
+    expect(normalizeHtmlToJsx('<style>/* unclosed</style><div>After</div>')).toBe('<div>After</div>');
+    expect(
+      normalizeHtmlToJsx('<style>/* unclosed</style>\n<div>Keep Style</div>\n<style>.a{}</style>'),
+    ).toBe('<div>Keep Style</div>');
+    expect(
+      normalizeHtmlToJsx('<script>const s = "</script>"; alert(1);</script><div>Safe</div>'),
+    ).toBe('<div>Safe</div>');
+
+    const prep = await prepareOperation(
+      snap,
+      'artifacts.promote',
+      {
+        html: '<script>// comment</script><style>/* unclosed</style><section><p>Preserved</p></section><script>const x = "</script>"; evil();</script>',
+        targetFile: 'app/page.client.tsx',
+        parentId: 'root',
+      },
+      context,
+    );
+    expect(prep.ok).toBe(true);
+    const data = prep.data as { insertedIds: string[]; changes: FileChange[] };
+    const code = data.changes.find((c) => c.path === 'app/page.client.tsx')!.content!;
+    expect(code).toContain('Preserved');
+    expect(code).not.toContain('evil(');
+    expect(code).not.toContain('<script');
+    expect(code).not.toContain('<style');
+  });
+
   it('rejects passing both id and html (or neither) to artifacts.promote', async () => {
     const context = createOperationContext();
     const snap = createSnapshot({ projectId: 'p1', branchId: 'main' }, 1, {

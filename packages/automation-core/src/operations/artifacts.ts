@@ -435,9 +435,19 @@ function scanOpeningTagEnd(str: string, startAfterTagName: number): number {
   return -1;
 }
 
+function matchCloseTagLength(html: string, idx: number, tagName: string): number | null {
+  if (html[idx] !== '<' || html[idx + 1] !== '/') return null;
+  const afterSlash = idx + 2;
+  if (html.slice(afterSlash, afterSlash + tagName.length).toLowerCase() !== tagName) {
+    return null;
+  }
+  let j = afterSlash + tagName.length;
+  while (j < html.length && /\s/.test(html[j])) j++;
+  return html[j] === '>' ? j + 1 - idx : null;
+}
+
 function stripRawElementBlocks(html: string, tagName: 'script' | 'style'): string {
   const openRe = new RegExp(`<${tagName}(?=[\\s/>])`, 'gi');
-  const closeRe = new RegExp(`^<\\/${tagName}\\s*>`, 'i');
   let out = '';
   let cursor = 0;
 
@@ -465,7 +475,9 @@ function stripRawElementBlocks(html: string, tagName: 'script' | 'style'): strin
 
     // Quote- and comment-aware scan so "</script>" or "</style>" inside JS/CSS
     // string literals does not prematurely terminate stripping; falls back to
-    // the first closing tag if a string literal is unclosed at EOF.
+    // the first closing tag if a string literal is unclosed at EOF. Closing tags
+    // inside // line comments or unclosed /* block comments terminate the block
+    // immediately per HTML rawtext boundaries.
     let i = openEnd + 1;
     let quote: string | null = null;
     let inLineComment = false;
@@ -476,11 +488,21 @@ function stripRawElementBlocks(html: string, tagName: 'script' | 'style'): strin
     while (i < html.length) {
       const ch = html[i];
       if (inLineComment) {
+        const closeLen = matchCloseTagLength(html, i, tagName);
+        if (closeLen !== null) {
+          closeEnd = i + closeLen;
+          break;
+        }
         if (ch === '\n' || ch === '\r') inLineComment = false;
         i++;
         continue;
       }
       if (inBlockComment) {
+        const closeLen = matchCloseTagLength(html, i, tagName);
+        if (closeLen !== null) {
+          closeEnd = i + closeLen;
+          break;
+        }
         if (ch === '*' && html[i + 1] === '/') {
           inBlockComment = false;
           i += 2;
@@ -499,11 +521,9 @@ function stripRawElementBlocks(html: string, tagName: 'script' | 'style'): strin
           i++;
           continue;
         }
-        if (html[i] === '<' && html[i + 1] === '/') {
-          const closeMatch = closeRe.exec(html.slice(i));
-          if (closeMatch && firstCloseFallback === null) {
-            firstCloseFallback = i + closeMatch[0].length;
-          }
+        const closeLen = matchCloseTagLength(html, i, tagName);
+        if (closeLen !== null && firstCloseFallback === null) {
+          firstCloseFallback = i + closeLen;
         }
         i++;
         continue;
@@ -524,12 +544,10 @@ function stripRawElementBlocks(html: string, tagName: 'script' | 'style'): strin
         i += 2;
         continue;
       }
-      if (ch === '<' && html[i + 1] === '/') {
-        const closeMatch = closeRe.exec(html.slice(i));
-        if (closeMatch) {
-          closeEnd = i + closeMatch[0].length;
-          break;
-        }
+      const closeLen = matchCloseTagLength(html, i, tagName);
+      if (closeLen !== null) {
+        closeEnd = i + closeLen;
+        break;
       }
       i++;
     }
