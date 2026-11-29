@@ -180,6 +180,10 @@ function operationExample(name: string, generated: unknown): unknown {
       name: 'example-plugin',
       code: `'use client';\nimport React from 'react';\nimport { createPlugin } from '@revyme/plugin-sdk';\nimport { createRoot } from 'react-dom/client';\nfunction App() { return <div>Example plugin</div>; }\nconst rootEl = ${pluginDocument}.getElementById('root');\nif (rootEl) createPlugin({ pluginId: 'local.example-plugin' }).then(() => createRoot(rootEl).render(<App />));`,
     },
+    'artifacts.promote': {
+      html: '<div>Sketch</div>',
+      parentId: 'root',
+    },
   };
   return name in examples ? structuredClone(examples[name]) : generated;
 }

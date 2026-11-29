@@ -11,6 +11,7 @@ import {
   artifactsUpdateOperation,
   artifactsForkOperation,
   artifactsPromoteOperation,
+  normalizeHtmlToJsx,
 } from '../src/index';
 import { createPlan } from '../src/plan';
 import { parseJSXToNodes } from '@/code/parsing/parser';
@@ -44,7 +45,7 @@ function applyChangesToSnapshot(snapshot: Snapshot, changes: FileChange[]): Snap
 }
 
 describe('artifacts operations (create, update, fork, promote)', () => {
-  it('registers all 4 artifact operations on defaultRegistry with schema-valid examples', async () => {
+  it('registers all 4 artifact operations on defaultRegistry with executable meta.tools examples', async () => {
     const names = ['artifacts.create', 'artifacts.update', 'artifacts.fork', 'artifacts.promote'];
     for (const name of names) {
       expect(defaultRegistry.get(name)).toBeDefined();
@@ -57,6 +58,11 @@ describe('artifacts operations (create, update, fork, promote)', () => {
       const op = defaultRegistry.get(tool.name)!;
       expect(op.inputSchema.safeParse(tool.example).success, tool.name).toBe(true);
     }
+
+    const promoteTool = toolsRes.tools.find((t) => t.name === 'artifacts.promote')!;
+    expect(promoteTool.example).toMatchObject({ html: '<div>Sketch</div>', parentId: 'root' });
+    const prep = await prepareOperation(snap, 'artifacts.promote', promoteTool.example, createOperationContext());
+    expect(prep.ok).toBe(true);
   });
 
   it('creates, updates with expectedUpdatedAt CAS, and forks artifacts in _meta/artifacts.json', async () => {
@@ -249,5 +255,180 @@ describe('artifacts operations (create, update, fork, promote)', () => {
     expect(pageChange.content).toContain('className="banner"');
     expect(pageChange.content).toContain('Inline Sketch');
     expect(pageChange.content).toContain('<img');
+  });
+
+  it('strips mixed/uppercase event handlers and dangerous URIs during normalization and promotion', async () => {
+    const context = createOperationContext();
+    const snap = createSnapshot({ projectId: 'p1', branchId: 'main' }, 1, {
+      'app/page.client.tsx': BASE_PAGE,
+    });
+
+    const dangerousHtml = `
+      <div>
+        <button onClick="alert(1)" ONCLICK="evil()" onError="steal()">Press</button>
+        <a href="javascript:alert(1)">Bad JS Link</a>
+        <a href="java&#x09;script:alert(2)">Entity Link</a>
+        <img src="vbscript:msgbox(1)" onError="x()" alt="safe alt">
+        <form action="data:text/html,<script>alert(3)</script>">
+          <button formaction="javascript:alert(4)">Submit</button>
+        </form>
+        <script>const decoy = "</script>"; alert(1);</script>
+        <style>.x::before { content: "</style>"; }</style>
+      </div>
+    `;
+
+    const prep = await prepareOperation(
+      snap,
+      'artifacts.promote',
+      { html: dangerousHtml, targetFile: 'app/page.client.tsx', parentId: 'root' },
+      context,
+    );
+    expect(prep.ok).toBe(true);
+    const data = prep.data as { insertedIds: string[]; changes: FileChange[] };
+    const code = data.changes.find((c) => c.path === 'app/page.client.tsx')!.content!;
+
+    expect(code).not.toMatch(/onClick|ONCLICK|onError|onclick|onerror/);
+    expect(code).not.toContain('javascript:');
+    expect(code).not.toContain('vbscript:');
+    expect(code).not.toContain('data:text/html');
+    expect(code).not.toContain('alert(');
+    expect(code).toContain('href="#"');
+    expect(code).toContain('Press');
+  });
+
+  it('escapes HTML text curly braces ({a: 1}, {{price}}, unmatched {) cleanly without breaking JSX ingestion', async () => {
+    const context = createOperationContext();
+    const snap = createSnapshot({ projectId: 'p1', branchId: 'main' }, 1, {
+      'app/page.client.tsx': BASE_PAGE,
+    });
+
+    const htmlWithBraces = `
+      <section>
+        <p>Object {a: 1}</p>
+        <p>{{price}}</p>
+        <div>{</div>
+        <span>}</span>
+      </section>
+    `;
+
+    const normalized = normalizeHtmlToJsx(htmlWithBraces);
+    expect(normalized).toContain("{'{'}a: 1{'}'}");
+    expect(normalized).toContain("{'{'}{'{'}price{'}'}{'}'}");
+
+    const prep = await prepareOperation(
+      snap,
+      'artifacts.promote',
+      { html: htmlWithBraces, targetFile: 'app/page.client.tsx', parentId: 'root' },
+      context,
+    );
+    expect(prep.ok).toBe(true);
+    const data = prep.data as { rootId: string; insertedIds: string[]; changes: FileChange[] };
+    const plan = createPlan({
+      scope: snap.scope,
+      baseRevision: snap.revision,
+      operationId: context.createId('op'),
+      changes: data.changes,
+      createdIds: data.insertedIds,
+    });
+    const validation = validatePlan(snap, plan);
+    expect(validation.issues).toEqual([]);
+    expect(validation.ok).toBe(true);
+
+    const code = data.changes.find((c) => c.path === 'app/page.client.tsx')!.content!;
+    const nodes = parseJSXToNodes(code);
+    expect(nodes.has(data.rootId)).toBe(true);
+  });
+
+  it('maps SVG and HTML JSX attributes cleanly and strips xmlns:xlink without Babel namespace errors', async () => {
+    const context = createOperationContext();
+    const snap = createSnapshot({ projectId: 'p1', branchId: 'main' }, 1, {
+      'app/page.client.tsx': BASE_PAGE,
+    });
+
+    const svgAndFormHtml = `
+      <div>
+        <svg viewbox="0 0 24 24" preserveaspectratio="xMidYMid meet" xmlns:xlink="http://www.w3.org/1999/xlink">
+          <path d="M2 2h20v20H2z" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 2" stroke-dashoffset="1" stroke-miterlimit="4" stroke-opacity="0.8" fill-rule="evenodd" fill-opacity="0.5" clip-rule="evenodd" clip-path="url(#c)" />
+          <use xlink:href="#icon-star"></use>
+          <use xlink:href="javascript:alert(1)"></use>
+        </svg>
+        <form novalidate enctype="multipart/form-data">
+          <time datetime="2026-11-29">Nov 29</time>
+        </form>
+      </div>
+    `;
+
+    const normalized = normalizeHtmlToJsx(svgAndFormHtml);
+    expect(normalized).toContain('viewBox="0 0 24 24"');
+    expect(normalized).toContain('preserveAspectRatio="xMidYMid meet"');
+    expect(normalized).not.toContain('xmlns:xlink');
+    expect(normalized).toContain('strokeWidth="2"');
+    expect(normalized).toContain('strokeLinecap="round"');
+    expect(normalized).toContain('strokeLinejoin="round"');
+    expect(normalized).toContain('strokeDasharray="4 2"');
+    expect(normalized).toContain('strokeDashoffset="1"');
+    expect(normalized).toContain('strokeMiterlimit="4"');
+    expect(normalized).toContain('strokeOpacity="0.8"');
+    expect(normalized).toContain('fillRule="evenodd"');
+    expect(normalized).toContain('fillOpacity="0.5"');
+    expect(normalized).toContain('clipRule="evenodd"');
+    expect(normalized).toContain('clipPath="url(#c)"');
+    expect(normalized).toContain('xlinkHref="#icon-star"');
+    expect(normalized).not.toContain('javascript:');
+    expect(normalized).toContain('noValidate');
+    expect(normalized).toContain('encType="multipart/form-data"');
+    expect(normalized).toContain('dateTime="2026-11-29"');
+
+    const prep = await prepareOperation(
+      snap,
+      'artifacts.promote',
+      { html: svgAndFormHtml, targetFile: 'app/page.client.tsx', parentId: 'root' },
+      context,
+    );
+    expect(prep.ok).toBe(true);
+    const data = prep.data as { insertedIds: string[]; changes: FileChange[] };
+    const plan = createPlan({
+      scope: snap.scope,
+      baseRevision: snap.revision,
+      operationId: context.createId('op'),
+      changes: data.changes,
+      createdIds: data.insertedIds,
+    });
+    const validation = validatePlan(snap, plan);
+    expect(validation.issues).toEqual([]);
+    expect(validation.ok).toBe(true);
+  });
+
+  it('rejects passing both id and html (or neither) to artifacts.promote', async () => {
+    const context = createOperationContext();
+    const snap = createSnapshot({ projectId: 'p1', branchId: 'main' }, 1, {
+      'app/page.client.tsx': BASE_PAGE,
+    });
+
+    const bothValidation = defaultRegistry.validateInput('artifacts.promote', {
+      id: 'art-1',
+      html: '<div>Conflict</div>',
+    });
+    expect(bothValidation.ok).toBe(false);
+
+    const neitherValidation = defaultRegistry.validateInput('artifacts.promote', {});
+    expect(neitherValidation.ok).toBe(false);
+
+    const bothPrep = await prepareOperation(
+      snap,
+      'artifacts.promote',
+      { id: 'art-1', html: '<div>Conflict</div>', parentId: 'root' },
+      context,
+    );
+    expect(bothPrep.ok).toBe(false);
+    expect(bothPrep.error?.code).toBe('SCHEMA_VALIDATION_FAILED');
+
+    await expect(
+      artifactsPromoteOperation.execute(
+        snap,
+        { id: 'art-1', html: '<div>Conflict</div>', parentId: 'root' },
+        context,
+      ),
+    ).rejects.toThrow(/VALIDATION_ERROR/);
   });
 });

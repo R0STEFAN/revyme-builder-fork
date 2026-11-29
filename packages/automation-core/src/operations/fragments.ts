@@ -181,6 +181,14 @@ function resolvePresetForNode(
   return null;
 }
 
+function escapeJsxPlainText(text: string): string {
+  return text
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\{/g, '&#123;')
+    .replace(/\}/g, '&#125;');
+}
+
 /** Convert IngestedNode to generator AddNodeDef recursively */
 function ingestedToNodeDef(
   node: IngestedNode,
@@ -310,7 +318,7 @@ function ingestedToNodeDef(
     name: node.name || (node.props?.['data-name'] as string) || (tag.charAt(0).toUpperCase() + tag.slice(1)),
     styles,
     attrs: Object.keys(attrs).length > 0 ? attrs : undefined,
-    textContent: node.text,
+    textContent: node.text ? escapeJsxPlainText(node.text) : undefined,
     children: children.length > 0 ? children : undefined,
   };
 }

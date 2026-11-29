@@ -104,7 +104,78 @@ const HTML_TO_JSX_ATTR_MAP: Record<string, string> = {
   autofocus: 'autoFocus',
   contenteditable: 'contentEditable',
   srcdoc: 'srcDoc',
+  novalidate: 'noValidate',
+  charset: 'charSet',
+  enctype: 'encType',
+  datetime: 'dateTime',
+  'xlink:href': 'xlinkHref',
+  'xml:space': 'xmlSpace',
+  'xml:lang': 'xmlLang',
+  'stroke-width': 'strokeWidth',
+  'stroke-linecap': 'strokeLinecap',
+  'stroke-linejoin': 'strokeLinejoin',
+  'stroke-dasharray': 'strokeDasharray',
+  'stroke-dashoffset': 'strokeDashoffset',
+  'stroke-miterlimit': 'strokeMiterlimit',
+  'stroke-opacity': 'strokeOpacity',
+  'fill-rule': 'fillRule',
+  'fill-opacity': 'fillOpacity',
+  'clip-rule': 'clipRule',
+  'clip-path': 'clipPath',
+  viewbox: 'viewBox',
+  'stop-color': 'stopColor',
+  'stop-opacity': 'stopOpacity',
+  preserveaspectratio: 'preserveAspectRatio',
 };
+
+const DANGEROUS_URI_ATTRS = new Set([
+  'href',
+  'src',
+  'action',
+  'formaction',
+  'xlink:href',
+  'xlinkhref',
+]);
+
+function decodeHtmlEntitiesForUriCheck(raw: string): string {
+  return raw
+    .replace(/&#x([0-9a-fA-F]+);?/g, (_, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#(\d+);?/g, (_, dec) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&colon;/gi, ':')
+    .replace(/&tab;/gi, '\t')
+    .replace(/&newline;/gi, '\n')
+    .replace(/&amp;/gi, '&');
+}
+
+function isDangerousUri(rawValue: string): boolean {
+  const decoded = decodeHtmlEntitiesForUriCheck(rawValue);
+  // Strip ASCII control chars & whitespace so obfuscated schemes like "java\tscript:" are caught
+  const compact = decoded.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+  return (
+    compact.startsWith('javascript:') ||
+    compact.startsWith('vbscript:') ||
+    /^data:text\/html(?:[;,]|$)/.test(compact)
+  );
+}
+
+function extractStaticJsxStringExpr(exprWrapper: string): string | null {
+  if (!exprWrapper.startsWith('{') || !exprWrapper.endsWith('}')) return null;
+  const inner = exprWrapper.slice(1, -1).trim();
+  if (
+    (inner.startsWith('"') && inner.endsWith('"')) ||
+    (inner.startsWith("'") && inner.endsWith("'")) ||
+    (inner.startsWith('`') && inner.endsWith('`') && !inner.includes('${'))
+  ) {
+    return inner.slice(1, -1);
+  }
+  return null;
+}
 
 function splitCssDeclarations(cssText: string): string[] {
   const out: string[] = [];
@@ -282,12 +353,32 @@ function transformTagAttributes(rawAttrs: string): string {
     }
 
     const lowerName = rawName.toLowerCase();
-    // Strip inline HTML string event handlers (e.g. onclick="...") for XSS safety
-    if (/^on[a-z]+$/.test(rawName) && rawValue !== null && !rawValue.startsWith('{')) {
+    // Strip inline HTML event handlers (case-insensitive, e.g. onclick, onClick, ONCLICK, onError)
+    if (/^on[a-z]+$/.test(lowerName) && (rawValue === null || !rawValue.startsWith('{'))) {
+      continue;
+    }
+
+    // Strip XML namespace attributes (e.g. xmlns:xlink) which Babel JSX rejects by default
+    if (lowerName === 'xmlns:xlink' || lowerName.startsWith('xmlns:')) {
       continue;
     }
 
     const mappedName = HTML_TO_JSX_ATTR_MAP[lowerName] ?? rawName;
+
+    if (
+      (DANGEROUS_URI_ATTRS.has(lowerName) || DANGEROUS_URI_ATTRS.has(mappedName.toLowerCase())) &&
+      rawValue !== null
+    ) {
+      const candidateUri = rawValue.startsWith('{')
+        ? extractStaticJsxStringExpr(rawValue)
+        : unquoteAttrString(rawValue);
+      if (candidateUri !== null && isDangerousUri(candidateUri)) {
+        if (mappedName === 'href') {
+          out.push('href="#"');
+        }
+        continue;
+      }
+    }
 
     if (mappedName === 'style' && rawValue !== null && !rawValue.startsWith('{')) {
       const styleObj = cssStringToJsxStyleObject(unquoteAttrString(rawValue));
@@ -344,21 +435,156 @@ function scanOpeningTagEnd(str: string, startAfterTagName: number): number {
   return -1;
 }
 
+function stripRawElementBlocks(html: string, tagName: 'script' | 'style'): string {
+  const openRe = new RegExp(`<${tagName}(?=[\\s/>])`, 'gi');
+  const closeRe = new RegExp(`^<\\/${tagName}\\s*>`, 'i');
+  let out = '';
+  let cursor = 0;
+
+  while (cursor < html.length) {
+    openRe.lastIndex = cursor;
+    const match = openRe.exec(html);
+    if (!match) {
+      out += html.slice(cursor);
+      break;
+    }
+
+    const start = match.index;
+    out += html.slice(cursor, start);
+
+    const openEnd = scanOpeningTagEnd(html, start + 1 + tagName.length);
+    if (openEnd === -1) {
+      break;
+    }
+
+    const openTagText = html.slice(start, openEnd + 1);
+    if (openTagText.trimEnd().endsWith('/>')) {
+      cursor = openEnd + 1;
+      continue;
+    }
+
+    // Quote- and comment-aware scan so "</script>" or "</style>" inside JS/CSS
+    // string literals does not prematurely terminate stripping; falls back to
+    // the first closing tag if a string literal is unclosed at EOF.
+    let i = openEnd + 1;
+    let quote: string | null = null;
+    let inLineComment = false;
+    let inBlockComment = false;
+    let firstCloseFallback: number | null = null;
+    let closeEnd: number | null = null;
+
+    while (i < html.length) {
+      const ch = html[i];
+      if (inLineComment) {
+        if (ch === '\n' || ch === '\r') inLineComment = false;
+        i++;
+        continue;
+      }
+      if (inBlockComment) {
+        if (ch === '*' && html[i + 1] === '/') {
+          inBlockComment = false;
+          i += 2;
+          continue;
+        }
+        i++;
+        continue;
+      }
+      if (quote) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) {
+          quote = null;
+          i++;
+          continue;
+        }
+        if (html[i] === '<' && html[i + 1] === '/') {
+          const closeMatch = closeRe.exec(html.slice(i));
+          if (closeMatch && firstCloseFallback === null) {
+            firstCloseFallback = i + closeMatch[0].length;
+          }
+        }
+        i++;
+        continue;
+      }
+
+      if (ch === "'" || ch === '"' || (tagName === 'script' && ch === '`')) {
+        quote = ch;
+        i++;
+        continue;
+      }
+      if (ch === '/' && html[i + 1] === '*') {
+        inBlockComment = true;
+        i += 2;
+        continue;
+      }
+      if (tagName === 'script' && ch === '/' && html[i + 1] === '/') {
+        inLineComment = true;
+        i += 2;
+        continue;
+      }
+      if (ch === '<' && html[i + 1] === '/') {
+        const closeMatch = closeRe.exec(html.slice(i));
+        if (closeMatch) {
+          closeEnd = i + closeMatch[0].length;
+          break;
+        }
+      }
+      i++;
+    }
+
+    if (closeEnd !== null) {
+      cursor = closeEnd;
+    } else if (firstCloseFallback !== null) {
+      cursor = firstCloseFallback;
+    } else {
+      cursor = html.length;
+    }
+  }
+
+  return out;
+}
+
+function matchEscapedStringExpr(str: string, startIdx: number): number | null {
+  if (str[startIdx] !== '{') return null;
+  let j = startIdx + 1;
+  while (j < str.length && (str[j] === ' ' || str[j] === '\t')) j++;
+  const quote = str[j];
+  if (quote !== "'" && quote !== '"') return null;
+  j++;
+  while (j < str.length) {
+    const c = str[j];
+    if (c === '\\') {
+      j += 2;
+      continue;
+    }
+    if (c === '\n' || c === '\r') return null;
+    if (c === quote) {
+      j++;
+      break;
+    }
+    j++;
+  }
+  if (j > str.length || str[j - 1] !== quote) return null;
+  while (j < str.length && (str[j] === ' ' || str[j] === '\t')) j++;
+  if (str[j] === '}') return j + 1;
+  return null;
+}
+
 /**
  * Normalize an HTML/JSX snippet (possibly a full HTML document with wrappers,
- * scripts, inline CSS style strings, class=/for=, and unclosed void tags)
+ * scripts, inline CSS style strings, class=/for=, SVG attrs, and unclosed void tags)
  * into clean JSX ready for `ingestJSXNodes` / `fragments.insert`.
  */
 export function normalizeHtmlToJsx(rawHtml: string): string {
-  let cleaned = rawHtml
+  let cleaned = stripRawElementBlocks(rawHtml, 'script');
+  cleaned = stripRawElementBlocks(cleaned, 'style');
+  cleaned = cleaned
     .replace(/<!DOCTYPE\b[^>]*>/gi, '')
     .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<script\b[^>]*\/>/gi, '')
-    .replace(/<script\b[^>]*>[\s\S]*?(?:<\/script\s*>|$)/gi, '')
     .replace(/<head\b[^>]*\/>/gi, '')
     .replace(/<head\b[^>]*>[\s\S]*?(?:<\/head\s*>|$)/gi, '')
-    .replace(/<style\b[^>]*\/>/gi, '')
-    .replace(/<style\b[^>]*>[\s\S]*?(?:<\/style\s*>|$)/gi, '')
     .replace(/<\/?html\b[^>]*>/gi, '')
     .replace(/<\/?body\b[^>]*>/gi, '')
     .replace(/<\/(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)\s*>/gi, '');
@@ -369,27 +595,20 @@ export function normalizeHtmlToJsx(rawHtml: string): string {
   while (i < cleaned.length) {
     const ch = cleaned[i];
     if (ch === '{') {
-      const start = i;
-      let depth = 0;
-      let quote: string | null = null;
-      while (i < cleaned.length) {
-        const c = cleaned[i];
-        if (quote) {
-          if (c === quote && cleaned[i - 1] !== '\\') quote = null;
-        } else if (c === '"' || c === "'" || c === '`') {
-          quote = c;
-        } else if (c === '{') {
-          depth++;
-        } else if (c === '}') {
-          depth--;
-          if (depth === 0) {
-            i++;
-            break;
-          }
-        }
+      const escapedEnd = matchEscapedStringExpr(cleaned, i);
+      if (escapedEnd !== null) {
+        result += cleaned.slice(i, escapedEnd);
+        i = escapedEnd;
+      } else {
+        result += "{'{'}";
         i++;
       }
-      result += cleaned.slice(start, i);
+      continue;
+    }
+
+    if (ch === '}') {
+      result += "{'}'}";
+      i++;
       continue;
     }
 
@@ -662,6 +881,8 @@ export const artifactsPromoteInputSchema = z.object({
   where: z.enum(['before', 'after', 'prepend', 'append', 'inside']).optional(),
   insertIndex: z.number().int().nonnegative().optional(),
   removeArtifact: z.boolean().optional().default(false).describe('Remove the source artifact from _meta/artifacts.json after promotion'),
+}).refine((val) => Boolean(val.id) !== Boolean(val.html), {
+  message: 'Provide exactly one of "id" or "html" (not both, not neither).',
 });
 export type ArtifactsPromoteInput = z.input<typeof artifactsPromoteInputSchema>;
 
@@ -685,13 +906,15 @@ export const artifactsPromoteOperation: Operation<
   ownerTask: 'T10',
   inputSchema: artifactsPromoteInputSchema,
   async execute(snapshot, input, context: OperationContext) {
-    if (!input.id && !input.html) {
-      throw new Error('VALIDATION_ERROR: Either "id" or "html" must be provided for artifacts.promote.');
+    const hasId = Boolean(input.id && input.id.trim());
+    const hasHtml = Boolean(input.html && input.html.trim());
+    if (hasId === hasHtml) {
+      throw new Error('VALIDATION_ERROR: Provide exactly one of "id" or "html" (not both, not neither) for artifacts.promote.');
     }
 
     const { beforeHash, artifacts } = readArtifactsState(snapshot);
     let sourceHtml = input.html;
-    let artifactId = input.id;
+    const artifactId = input.id;
 
     if (sourceHtml === undefined && artifactId !== undefined) {
       const found = artifacts.find((a) => a.id === artifactId);
