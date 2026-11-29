@@ -184,6 +184,10 @@ function operationExample(name: string, generated: unknown): unknown {
       html: '<div>Sketch</div>',
       parentId: 'root',
     },
+    'nodes.create': {
+      parentId: 'root',
+      type: 'div',
+    },
   };
   return name in examples ? structuredClone(examples[name]) : generated;
 }

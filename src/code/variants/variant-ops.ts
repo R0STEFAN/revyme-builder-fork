@@ -12,9 +12,84 @@ import { setVariantVisibilityInCode } from '../generation/variant-visibility-gen
 import { removeObjectEntryBalanced, extractObjectEntryBalanced } from '../generation/generator-utils';
 import { parseJSX } from '../parsing/ast-utils';
 import { trace } from '@/shared/debug-trace';
+import { parseOptionalPx, resolveBesidePlacement, type PlacedBox, type PlacementSide } from '@/shared/spatial-placement';
 
 const VARIANT_GAP = 200; // px gap between variant blocks on canvas
 const HP_STATE_GAP = 200; // px gap between a variant and its hover/pressed states
+const DEFAULT_VARIANT_BOX_SIZE = 400;
+
+/**
+ * Build canvas bounding boxes for all variants in a component master, using
+ * per-variant root pixel sizes when available and falling back to 400x400.
+ */
+export function extractVariantBoxes(
+  code: string,
+  configs: VariantConfig[] = parseVariantConfig(code),
+): { boxes: PlacedBox[]; sizeOf: (variantName?: string) => { width: number; height: number } } {
+  let rootNode: ReturnType<typeof parseJSXToNodes> extends Map<string, infer N> ? N | undefined : never;
+  try {
+    const nodes = parseJSXToNodes(code);
+    rootNode = Array.from(nodes.values()).find((node) => !node.parentId && !node.isCanvasNode);
+  } catch {
+    rootNode = undefined;
+  }
+
+  const baseWidth = parseOptionalPx(rootNode?.styles.width) ?? DEFAULT_VARIANT_BOX_SIZE;
+  const baseHeight =
+    parseOptionalPx(rootNode?.styles.height) ??
+    parseOptionalPx(rootNode?.styles.minHeight) ??
+    DEFAULT_VARIANT_BOX_SIZE;
+
+  const sizeOf = (variantName?: string): { width: number; height: number } => {
+    const key = variantName || 'default';
+    const width =
+      parseOptionalPx(rootNode?.conditionalStyles?.width?.[key]) ??
+      parseOptionalPx(rootNode?.motionVariants?.[key]?.width) ??
+      baseWidth;
+    const height =
+      parseOptionalPx(rootNode?.conditionalStyles?.height?.[key]) ??
+      parseOptionalPx(rootNode?.motionVariants?.[key]?.height) ??
+      baseHeight;
+    return { width, height };
+  };
+
+  const boxes: PlacedBox[] = configs.map((v) => ({
+    id: v.name,
+    x: v.x,
+    y: v.y,
+    ...sizeOf(v.name),
+  }));
+
+  return { boxes, sizeOf };
+}
+
+function resolveVariantPosition(
+  code: string,
+  configs: VariantConfig[],
+  opts: {
+    position?: { x: number; y: number };
+    beside?: string;
+    side?: PlacementSide;
+    sourceVariant?: string;
+    interactionParent?: string;
+    gap?: number;
+  },
+): { x: number; y: number } {
+  if (opts.position) {
+    return { x: opts.position.x, y: opts.position.y };
+  }
+  if (opts.beside !== undefined || opts.side !== undefined) {
+    const { boxes, sizeOf } = extractVariantBoxes(code, configs);
+    const anchorId = opts.beside ?? opts.interactionParent ?? opts.sourceVariant;
+    const size = sizeOf(opts.sourceVariant ?? opts.interactionParent ?? anchorId);
+    return resolveBesidePlacement(boxes, anchorId, opts.side ?? 'right', size, opts.gap ?? VARIANT_GAP);
+  }
+  let maxBottom = 0;
+  for (const v of configs) {
+    maxBottom = Math.max(maxBottom, v.y + DEFAULT_VARIANT_BOX_SIZE);
+  }
+  return { x: 0, y: maxBottom + VARIANT_GAP };
+}
 
 /**
  * Add a new variant to a component file.
@@ -34,6 +109,7 @@ export function addVariant(
   label?: string,
   sourceVariant?: string,
   interaction?: { type: 'hover' | 'pressed'; parent: string },
+  placement?: { beside?: string; side?: PlacementSide },
 ): VariantConfig[] | null {
   try {
     let configs: VariantConfig[] | null = null;
@@ -41,19 +117,14 @@ export function addVariant(
     modifyProjectFile(filePath, (code) => {
       configs = parseVariantConfig(code);
 
-      // Use provided position, or fall back to below last variant
-      let x: number, y: number;
-      if (position) {
-        x = position.x;
-        y = position.y;
-      } else {
-        let maxBottom = 0;
-        for (const v of configs) {
-          maxBottom = Math.max(maxBottom, v.y + 400);
-        }
-        x = 0;
-        y = maxBottom + VARIANT_GAP;
-      }
+      // Use provided position, declarative beside/side placement, or fall back to below last variant
+      const { x, y } = resolveVariantPosition(code, configs, {
+        position,
+        beside: placement?.beside,
+        side: placement?.side,
+        sourceVariant,
+        interactionParent: interaction?.parent,
+      });
 
       const newConfig: VariantConfig = {
         name,
@@ -156,6 +227,7 @@ export function addInteractionState(
   parentVariant: string,
   type: 'hover' | 'pressed',
   positionOverride?: { x: number; y: number },
+  placement?: { beside?: string; side?: PlacementSide },
 ): VariantConfig[] | null {
   try {
     const code = projectFS.readFile(filePath);
@@ -194,6 +266,14 @@ export function addInteractionState(
     let position: { x: number; y: number };
     if (positionOverride) {
       position = positionOverride;
+    } else if (placement?.beside !== undefined || placement?.side !== undefined) {
+      position = resolveVariantPosition(code, configs, {
+        beside: placement.beside,
+        side: placement.side,
+        sourceVariant: parentVariant,
+        interactionParent: parentVariant,
+        gap: HP_STATE_GAP,
+      });
     } else if (sibling) {
       position = { x: sibling.x + 600, y: sibling.y };
     } else {
@@ -862,24 +942,21 @@ export function addVariantToCode(
     label?: string;
     sourceVariant?: string;
     interaction?: { type: 'hover' | 'pressed'; parent: string };
+    beside?: string;
+    side?: PlacementSide;
   },
 ): { code: string; configs: VariantConfig[] } {
-  const { name, position, label, sourceVariant, interaction } = opts;
+  const { name, position, label, sourceVariant, interaction, beside, side } = opts;
   const configs = parseVariantConfig(code);
 
-  // Use provided position, or fall back to below last variant
-  let x: number, y: number;
-  if (position) {
-    x = position.x;
-    y = position.y;
-  } else {
-    let maxBottom = 0;
-    for (const v of configs) {
-      maxBottom = Math.max(maxBottom, v.y + 400);
-    }
-    x = 0;
-    y = maxBottom + VARIANT_GAP;
-  }
+  // Use provided position, declarative beside/side placement, or fall back to below last variant
+  const { x, y } = resolveVariantPosition(code, configs, {
+    position,
+    beside,
+    side,
+    sourceVariant,
+    interactionParent: interaction?.parent,
+  });
 
   const newConfig: VariantConfig = {
     name,

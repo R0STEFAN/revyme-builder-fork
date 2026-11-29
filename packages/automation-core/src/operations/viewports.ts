@@ -4,7 +4,9 @@ import type { Operation, FileChange, Snapshot } from '../contracts';
 import { defaultRegistry } from '../registry';
 import { updateContainerQueryStyle } from '@/code/generation/generator-styles';
 import { parseCanvasConfig, updateCanvasConfigInCode } from '@/code/project/canvas-config';
+import { parseJSXToNodes } from '@/code/parsing/parser';
 import { DEFAULT_BREAKPOINT_STARTS, VIEWPORT_GAP } from '@/shared/constants';
+import { parseOptionalPx, resolveBesidePlacement, type PlacedBox, type PlacementSide } from '@/shared/spatial-placement';
 import { validateStylesNotForbiddenAuto } from './styles';
 import { normalizeStylePatch } from '../ingestion/styles';
 
@@ -64,6 +66,8 @@ export const viewportsSetOverrideOperation: Operation<
     nodeId: string;
     viewport: string | number;
     styles: Record<string, string>;
+    beside?: string;
+    side?: PlacementSide;
   },
   {
     nodeId: string;
@@ -83,6 +87,8 @@ export const viewportsSetOverrideOperation: Operation<
     nodeId: z.string().min(1),
     viewport: z.union([z.string(), z.number()]),
     styles: z.record(z.string(), z.string()),
+    beside: z.string().min(1).optional(),
+    side: z.enum(['right', 'below', 'left', 'above']).optional(),
   }),
   async execute(snapshot, input) {
     validateStylesNotForbiddenAuto(input.styles);
@@ -146,19 +152,65 @@ export const viewportsSetOverrideOperation: Operation<
           id = `${preset?.id ?? `bp-${width}`}-${suffix}`;
         }
         const label = preset?.name ?? `${width}px`;
-        const rightmost = viewports.reduce((right, viewport) => {
-          const position = positions[viewport.id] ?? { x: 0, y: 0 };
-          const renderedWidth = viewport.designWidth ?? viewport.width;
-          return Math.max(right, position.x + renderedWidth);
-        }, 0);
+        let nextPos: { x: number; y: number };
+        if (input.beside !== undefined || input.side !== undefined) {
+          let defaultHeight = 900;
+          try {
+            const rootNode = Array.from(parseJSXToNodes(code).values()).find(
+              (node) => !node.parentId && !node.isCanvasNode,
+            );
+            const parsedHeight =
+              parseOptionalPx(rootNode?.styles.height) ??
+              parseOptionalPx(rootNode?.styles.minHeight);
+            if (parsedHeight && parsedHeight > 0) defaultHeight = parsedHeight;
+          } catch {
+            // Keep default 900px height when JSX is partial
+          }
+
+          const boxes: PlacedBox[] = viewports.map((viewport) => {
+            const position = positions[viewport.id] ?? { x: viewport.x ?? 0, y: viewport.y ?? 0 };
+            const renderedWidth =
+              viewport.designWidth && viewport.designWidth > 0 ? viewport.designWidth : viewport.width;
+            const renderedHeight =
+              typeof viewport.height === 'number' && viewport.height > 0 ? viewport.height : defaultHeight;
+            return {
+              id: viewport.id,
+              x: position.x,
+              y: position.y,
+              width: renderedWidth,
+              height: renderedHeight,
+            };
+          });
+          const matchedAnchor = input.beside
+            ? viewports.find(
+                (viewport) =>
+                  viewport.id === input.beside ||
+                  viewport.label.toLowerCase() === input.beside!.toLowerCase(),
+              )
+            : undefined;
+          nextPos = resolveBesidePlacement(
+            boxes,
+            matchedAnchor?.id ?? input.beside,
+            input.side ?? 'right',
+            { width, height: defaultHeight },
+            VIEWPORT_GAP,
+          );
+        } else {
+          const rightmost = viewports.reduce((right, viewport) => {
+            const position = positions[viewport.id] ?? { x: 0, y: 0 };
+            const renderedWidth = viewport.designWidth ?? viewport.width;
+            return Math.max(right, position.x + renderedWidth);
+          }, 0);
+          nextPos = { x: rightmost + VIEWPORT_GAP, y: 0 };
+        }
         const addedViewport = {
           id,
           label,
           width,
           isPrimary: false,
           order: Math.max(-1, ...viewports.map((viewport) => viewport.order ?? 0)) + 1,
-          x: rightmost + VIEWPORT_GAP,
-          y: 0,
+          x: nextPos.x,
+          y: nextPos.y,
         };
         viewports = [...viewports, addedViewport];
         positions = { ...positions, [id]: { x: addedViewport.x, y: addedViewport.y } };

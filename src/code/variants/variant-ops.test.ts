@@ -13,7 +13,7 @@ vi.mock('../project/modify-file', () => ({
   },
 }));
 
-import { addVariant, removeVariant, updateVariantPosition, renameVariant } from './variant-ops';
+import { addVariant, addVariantToCode, removeVariant, updateVariantPosition, renameVariant } from './variant-ops';
 
 beforeEach(() => {
   capturedTransform = null;
@@ -981,5 +981,39 @@ export default function Nav({ initialVariant = 'default' }: { initialVariant?: s
     const result = capturedTransform!(broken);
     // The write goes THROUGH (variantConfig row added) — not reverted.
     expect(result).toContain("name: 'variant-2'");
+  });
+
+  test('places new variant declaratively beside an anchor without colliding (addVariant & addVariantToCode)', () => {
+    const code = `const variantConfig = [
+  { name: 'default', label: 'Default', x: 0, y: 0, isPrimary: true },
+  { name: 'compact', label: 'Compact', x: 600, y: 0 },
+];
+
+const cardVariants = {
+  default: { width: '360px', height: '240px', backgroundColor: '#fff' },
+  compact: { width: '260px', height: '240px', backgroundColor: '#eee' },
+};
+
+export default function Card({ style, initialVariant = 'default' }: { style?: React.CSSProperties; initialVariant?: string }) {
+  return <motion.div data-id="card-root" variants={cardVariants} style={{ width: '360px', height: '240px', ...style }} />;
+}`;
+
+    // addVariant beside 'default' on 'right' skips 'compact' (at x: 600, width: 260) -> 600 + 260 + 200 = 1060
+    addVariant('test.tsx', 'active', undefined, 'Active', 'default', undefined, { beside: 'default', side: 'right' });
+    const viaAddVariant = capturedTransform!(code);
+    expect(viaAddVariant).toContain("{ name: 'active', label: 'Active', x: 1060, y: 0 }");
+
+    // addVariantToCode places 'below' anchor directly
+    const viaPure = addVariantToCode(code, {
+      name: 'below-compact',
+      label: 'Below Compact',
+      sourceVariant: 'compact',
+      beside: 'compact',
+      side: 'below',
+    });
+    expect(viaPure.configs.find((v) => v.name === 'below-compact')).toMatchObject({
+      x: 600,
+      y: 440,
+    });
   });
 });

@@ -55,14 +55,27 @@ describe('T05: Revyme Model Context Protocol (MCP) Server v2', () => {
   });
 
   it('publishes standard mutation operations without weakening their schemas', async () => {
-    let res = await client.listTools();
-    let tool = res.tools.find(tool => tool.name === 'nodes.create');
-    while (!tool && res.nextCursor) {
-      res = await client.listTools({ cursor: res.nextCursor });
-      tool = res.tools.find(tool => tool.name === 'nodes.create');
-    }
-    expect(tool).toBeDefined();
-    expect(tool!.inputSchema.required).toEqual(expect.arrayContaining(['parentId']));
+    const findTool = async (name: string) => {
+      let res = await client.listTools();
+      let found = res.tools.find((t) => t.name === name);
+      while (!found && res.nextCursor) {
+        res = await client.listTools({ cursor: res.nextCursor });
+        found = res.tools.find((t) => t.name === name);
+      }
+      return found;
+    };
+
+    const createTool = await findTool('nodes.create');
+    expect(createTool).toBeDefined();
+    expect(createTool!.inputSchema.required).toEqual(expect.arrayContaining(['type']));
+    expect(createTool!.inputSchema.properties?.parentId).toBeDefined();
+    expect(createTool!.inputSchema.properties?.isCanvasNode).toBeDefined();
+    expect(createTool!.inputSchema.properties?.beside).toBeDefined();
+    expect(createTool!.inputSchema.properties?.side).toBeDefined();
+
+    const moveTool = await findTool('nodes.move');
+    expect(moveTool).toBeDefined();
+    expect(moveTool!.inputSchema.required).toEqual(expect.arrayContaining(['nodeId', 'newParentId']));
   });
 
 function getTextContent(res: any, index = 0): string {

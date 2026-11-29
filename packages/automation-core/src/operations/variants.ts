@@ -14,6 +14,7 @@ import {
 import { addConnectionToCode, removeConnectionFromCode } from '@/code/variants/connection-config';
 import { setVariantVisibilityInCode } from '@/code/generation/variant-visibility-gen';
 import { parseJSXToNodes } from '@/code/parsing/parser';
+import type { PlacementSide } from '@/shared/spatial-placement';
 
 // 1. variants.list
 export const variantsListOperation: Operation<
@@ -48,6 +49,8 @@ export const variantsCreateOperation: Operation<
     name: string;
     label?: string;
     position?: { x: number; y: number };
+    beside?: string;
+    side?: PlacementSide;
     sourceVariant?: string;
     interaction?: { type: 'hover' | 'pressed'; parent: string; sourceNode?: string };
   },
@@ -68,6 +71,8 @@ export const variantsCreateOperation: Operation<
     name: z.string().min(1),
     label: z.string().optional(),
     position: z.object({ x: z.number(), y: z.number() }).optional(),
+    beside: z.string().min(1).optional(),
+    side: z.enum(['right', 'below', 'left', 'above']).optional(),
     sourceVariant: z.string().optional(),
     interaction: z
       .object({
@@ -91,6 +96,8 @@ export const variantsCreateOperation: Operation<
       name: input.name,
       label: input.label,
       position: input.position,
+      beside: input.beside,
+      side: input.side,
       sourceVariant: input.sourceVariant,
       interaction: input.interaction,
     });

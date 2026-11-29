@@ -565,4 +565,108 @@ export default ProjectCard;
     const mainNode = parsed.get('main-1')!;
     expect(mainNode.children.length).toBe(50);
   });
+
+  it('viewports.setOverride supports declarative beside/side placement without collision', async () => {
+    const code = INITIAL_PAGE_CODE.replace(
+      '/* @canvas { single: true, height: \'auto\' } */',
+      `/** @canvas { "viewports": [{ "id": "desktop", "label": "Desktop", "width": 1200, "isPrimary": true, "order": 0 }, { "id": "tablet", "label": "Tablet", "width": 810, "isPrimary": false, "order": 1 }], "positions": { "desktop": { "x": 0, "y": 0 }, "tablet": { "x": 1360, "y": 0 } } } */`,
+    );
+    files.set('app/page.client.tsx', code);
+
+    const vpOverrideOp = defaultRegistry.get('viewports.setOverride')!;
+    // Placing mobile beside 'desktop' on 'right' skips 'tablet' at (1360, width 810) -> 1360 + 810 + 160 = 2330
+    const rightRes = await vpOverrideOp.execute(snapshot, {
+      nodeId: 'main-1',
+      viewport: 'mobile',
+      styles: { gridTemplateColumns: '1fr' },
+      beside: 'desktop',
+      side: 'right',
+    }, context);
+    const rightConfig = parseCanvasConfig(rightRes.changes[0].content!)!;
+    expect(rightConfig.positions.mobile).toEqual({ x: 2330, y: 0 });
+
+    // Placing mobile below 'desktop' puts it at (0, 900 + 160 = 1060)
+    const belowRes = await vpOverrideOp.execute(snapshot, {
+      nodeId: 'main-1',
+      viewport: 'mobile',
+      styles: { gridTemplateColumns: '1fr' },
+      beside: 'desktop',
+      side: 'below',
+    }, context);
+    const belowConfig = parseCanvasConfig(belowRes.changes[0].content!)!;
+    expect(belowConfig.positions.mobile).toEqual({ x: 0, y: 1060 });
+  });
+
+  it('nodes.create supports isCanvasNode with beside/side placement, skips flow order, and rejects missing parentId when isCanvasNode is false', async () => {
+    const pageWithCanvas = INITIAL_PAGE_CODE.replace(
+      '/* @canvas { single: true, height: \'auto\' } */',
+      `/** @canvas { "viewports": [{ "id": "desktop", "label": "Desktop", "width": 1200, "isPrimary": true, "order": 0 }], "positions": { "desktop": { "x": 0, "y": 0 } } } */`,
+    );
+    files.set('app/page.client.tsx', pageWithCanvas);
+
+    const createOp = defaultRegistry.get('nodes.create')!;
+
+    // 1. Missing parentId when isCanvasNode is false/omitted rejects via both validation and execute
+    expect(defaultRegistry.validateInput('nodes.create', { type: 'div' }).ok).toBe(false);
+    expect(defaultRegistry.validateInput('nodes.create', { type: 'div', isCanvasNode: false }).ok).toBe(false);
+    await expect(createOp.execute(snapshot, { type: 'div' }, context)).rejects.toThrow(/MISSING_PARENT_ID/);
+    await expect(createOp.execute(snapshot, { type: 'div', isCanvasNode: false }, context)).rejects.toThrow(/MISSING_PARENT_ID/);
+
+    // 2. isCanvasNode: true passes validation without parentId and places beside desktop without collision
+    expect(defaultRegistry.validateInput('nodes.create', { isCanvasNode: true, type: 'div' }).ok).toBe(true);
+    const firstCanvasRes = await createOp.execute(snapshot, {
+      isCanvasNode: true,
+      id: 'canvas-card-1',
+      type: 'div',
+      name: 'Canvas Card 1',
+      beside: 'desktop',
+      side: 'right',
+      styles: { width: '300px', height: '200px', backgroundColor: '#f8fafc' },
+      textContent: 'Scratchpad 1',
+    }, context);
+    applyChanges(firstCanvasRes.changes);
+
+    let parsed = parseJSXToNodes(files.get('app/page.client.tsx')!);
+    const card1 = parsed.get('canvas-card-1')!;
+    expect(card1.isCanvasNode).toBe(true);
+    expect(card1.parentId).toBeNull();
+    expect(card1.styles.position).toBe('absolute');
+    expect(card1.styles.left).toBe('1240px');
+    expect(card1.styles.top).toBe('0px');
+    // Skipped ensureFlowChildOrder
+    expect(card1.styles.order).toBeUndefined();
+
+    // 3. Second canvas node beside desktop on right skips canvas-card-1 -> 1240 + 300 + 40 = 1580
+    const secondCanvasRes = await createOp.execute(snapshot, {
+      isCanvasNode: true,
+      id: 'canvas-card-2',
+      type: 'div',
+      name: 'Canvas Card 2',
+      beside: 'desktop',
+      side: 'right',
+      styles: { width: '250px', height: '180px' },
+    }, context);
+    applyChanges(secondCanvasRes.changes);
+
+    parsed = parseJSXToNodes(files.get('app/page.client.tsx')!);
+    const card2 = parsed.get('canvas-card-2')!;
+    expect(card2.isCanvasNode).toBe(true);
+    expect(card2.styles.left).toBe('1580px');
+    expect(card2.styles.top).toBe('0px');
+
+    // 4. Default placement without beside/side still avoids viewports & existing canvas nodes
+    const thirdCanvasRes = await createOp.execute(snapshot, {
+      isCanvasNode: true,
+      id: 'canvas-card-3',
+      type: 'div',
+      styles: { width: '200px', height: '150px' },
+    }, context);
+    applyChanges(thirdCanvasRes.changes);
+
+    parsed = parseJSXToNodes(files.get('app/page.client.tsx')!);
+    const card3 = parsed.get('canvas-card-3')!;
+    expect(card3.styles.left).toBe('1870px');
+    expect(card3.styles.top).toBe('0px');
+    expect(checkFile(files.get('app/page.client.tsx')!, { kind: 'page', path: 'app/page.client.tsx' })).toEqual([]);
+  });
 });

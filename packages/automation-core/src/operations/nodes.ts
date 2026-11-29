@@ -5,6 +5,7 @@ import { defaultRegistry } from '../registry';
 import { parseJSXToNodes, type CanvasNode } from '@/code/parsing/parser';
 import {
   addNodeInCode,
+  addCanvasNodeInCode,
   removeNodeInCode,
   updateNodeInCode,
   moveNodeInCode,
@@ -12,8 +13,93 @@ import {
   updateNodeNameInCode,
   type AddNodeDef,
 } from '@/code/generation/generator-crud';
+import { parseCanvasConfig } from '@/code/project/canvas-config';
+import { parseVariantConfig } from '@/code/variants/variant-config';
+import { extractVariantBoxes } from '@/code/variants/variant-ops';
+import { parseOptionalPx, resolveBesidePlacement, type PlacedBox, type PlacementSide } from '@/shared/spatial-placement';
 import { normalizeStylePatch } from '../ingestion/styles';
 import { mergeNodeVariantStyles, resolveTargetNode } from './styles';
+
+const DEFAULT_VIEWPORT_WIDTH = 1200;
+const DEFAULT_VIEWPORT_HEIGHT = 900;
+const DEFAULT_CANVAS_NODE_SIZE = 200;
+
+function buildCanvasPlacementBoxes(code: string): {
+  boxes: PlacedBox[];
+  resolveAnchorId: (beside?: string) => string | undefined;
+} {
+  const boxes: PlacedBox[] = [];
+  const parsedNodes = parseJSXToNodes(code);
+  const rootNode = Array.from(parsedNodes.values()).find((n) => !n.parentId && !n.isCanvasNode);
+  const rootWidth = parseOptionalPx(rootNode?.styles.width) ?? DEFAULT_VIEWPORT_WIDTH;
+  const rootHeight =
+    parseOptionalPx(rootNode?.styles.height) ??
+    parseOptionalPx(rootNode?.styles.minHeight) ??
+    DEFAULT_VIEWPORT_HEIGHT;
+
+  const aliasMap = new Map<string, string>();
+  const canvas = parseCanvasConfig(code);
+
+  if (canvas && canvas.viewports.length > 0) {
+    const sortedViewports = [...canvas.viewports].sort((a, b) => {
+      if (a.isPrimary && !b.isPrimary) return -1;
+      if (!a.isPrimary && b.isPrimary) return 1;
+      return (a.order ?? 0) - (b.order ?? 0);
+    });
+    for (const vp of sortedViewports) {
+      const pos = canvas.positions[vp.id] ?? { x: vp.x ?? 0, y: vp.y ?? 0 };
+      const width = vp.designWidth && vp.designWidth > 0 ? vp.designWidth : vp.width;
+      const height = typeof vp.height === 'number' && vp.height > 0 ? vp.height : rootHeight;
+      boxes.push({ id: vp.id, x: pos.x, y: pos.y, width, height });
+      aliasMap.set(vp.label.toLowerCase(), vp.id);
+    }
+    const primaryVp = sortedViewports[0];
+    if (primaryVp) {
+      aliasMap.set('root', primaryVp.id);
+      if (rootNode && !boxes.some((b) => b.id === rootNode.id)) {
+        aliasMap.set(rootNode.id.toLowerCase(), primaryVp.id);
+      }
+    }
+  } else if (/\bconst\s+variantConfig\s*=/.test(code)) {
+    const variants = parseVariantConfig(code);
+    const sortedVariants = [...variants].sort((a, b) => (a.isPrimary ? -1 : b.isPrimary ? 1 : 0));
+    boxes.push(...extractVariantBoxes(code, sortedVariants).boxes);
+    const primaryVariant = sortedVariants[0];
+    if (primaryVariant) {
+      aliasMap.set('root', primaryVariant.name);
+      if (rootNode && !boxes.some((b) => b.id === rootNode.id)) {
+        aliasMap.set(rootNode.id.toLowerCase(), primaryVariant.name);
+      }
+    }
+  } else if (rootNode) {
+    boxes.push({
+      id: rootNode.id,
+      x: 0,
+      y: 0,
+      width: rootWidth,
+      height: rootHeight,
+    });
+  }
+
+  for (const node of parsedNodes.values()) {
+    if (!node.isCanvasNode || node.parentId || node.componentInstanceId) continue;
+    boxes.push({
+      id: node.id,
+      x: parseOptionalPx(node.styles.left) ?? 0,
+      y: parseOptionalPx(node.styles.top) ?? 0,
+      width: parseOptionalPx(node.styles.width) ?? DEFAULT_CANVAS_NODE_SIZE,
+      height: parseOptionalPx(node.styles.height) ?? DEFAULT_CANVAS_NODE_SIZE,
+    });
+  }
+
+  const resolveAnchorId = (beside?: string): string | undefined => {
+    if (!beside) return undefined;
+    if (boxes.some((b) => b.id === beside)) return beside;
+    return aliasMap.get(beside.toLowerCase()) ?? beside;
+  };
+
+  return { boxes, resolveAnchorId };
+}
 
 function getTargetFile(snapshot: Snapshot, filePath?: string): { path: string; code: string } {
   let target = filePath;
@@ -102,10 +188,28 @@ export const nodesGetOperation: Operation<
 };
 
 // 2. nodes.create
+export const nodesCreateInputSchema = z.object({
+  filePath: z.string().optional(),
+  parentId: z.string().min(1).optional(),
+  type: z.string().optional().default('div'),
+  name: z.string().optional(),
+  styles: z.record(z.string(), z.string()).optional(),
+  attrs: z.record(z.string(), z.string()).optional(),
+  textContent: z.string().optional(),
+  index: z.number().int().optional(),
+  id: z.string().optional(),
+  isCanvasNode: z.boolean().optional(),
+  beside: z.string().min(1).optional(),
+  side: z.enum(['right', 'below', 'left', 'above']).optional(),
+}).refine((input) => Boolean(input.isCanvasNode || input.parentId), {
+  message: 'MISSING_PARENT_ID: parentId is required unless isCanvasNode is true',
+  path: ['parentId'],
+});
+
 export const nodesCreateOperation: Operation<
   {
     filePath?: string;
-    parentId: string;
+    parentId?: string;
     type?: string;
     name?: string;
     styles?: Record<string, string>;
@@ -113,6 +217,9 @@ export const nodesCreateOperation: Operation<
     textContent?: string;
     index?: number;
     id?: string;
+    isCanvasNode?: boolean;
+    beside?: string;
+    side?: PlacementSide;
   },
   {
     nodeId: string;
@@ -120,38 +227,85 @@ export const nodesCreateOperation: Operation<
   }
 > = {
   name: 'nodes.create',
-  description: 'Create and insert a new JSX node under a parent container',
+  description: 'Create and insert a new JSX node under a parent container or as a freeform canvas node',
   category: 'nodes',
   kind: 'mutation',
   permit: 'write',
   environment: 'headless',
   ownerTask: 'T07',
-  inputSchema: z.object({
-    filePath: z.string().optional(),
-    parentId: z.string().min(1),
-    type: z.string().optional().default('div'),
-    name: z.string().optional(),
-    styles: z.record(z.string(), z.string()).optional(),
-    attrs: z.record(z.string(), z.string()).optional(),
-    textContent: z.string().optional(),
-    index: z.number().int().optional(),
-    id: z.string().optional(),
-  }),
+  inputSchema: nodesCreateInputSchema,
   async execute(snapshot, input, context) {
+    if (!input.isCanvasNode && !input.parentId) {
+      throw new Error('MISSING_PARENT_ID: parentId is required unless isCanvasNode is true');
+    }
+
     const { path, code } = getTargetFile(snapshot, input.filePath);
     const nodeId = input.id || context.createId(input.type || 'node');
+    const normalizedStyles = input.styles ? normalizeStylePatch(input.styles) : {};
+
+    if (input.isCanvasNode) {
+      const cleanedStyles: Record<string, string> = {};
+      for (const [k, v] of Object.entries(normalizedStyles)) {
+        if (v !== '') cleanedStyles[k] = v;
+      }
+
+      if (
+        input.beside !== undefined ||
+        input.side !== undefined ||
+        (cleanedStyles.left === undefined && cleanedStyles.top === undefined)
+      ) {
+        const { boxes, resolveAnchorId } = buildCanvasPlacementBoxes(code);
+        const size = {
+          width: parseOptionalPx(cleanedStyles.width) ?? DEFAULT_CANVAS_NODE_SIZE,
+          height: parseOptionalPx(cleanedStyles.height) ?? DEFAULT_CANVAS_NODE_SIZE,
+        };
+        const pos = resolveBesidePlacement(
+          boxes,
+          resolveAnchorId(input.beside),
+          input.side ?? 'right',
+          size,
+        );
+        cleanedStyles.left = `${Math.round(pos.x)}px`;
+        cleanedStyles.top = `${Math.round(pos.y)}px`;
+      }
+
+      if (!cleanedStyles.position) {
+        cleanedStyles.position = 'absolute';
+      }
+
+      const canvasNodeDef: AddNodeDef = {
+        id: nodeId,
+        type: input.type || 'div',
+        name: input.name || input.type || 'Node',
+        styles: cleanedStyles,
+        attrs: input.attrs,
+        textContent: input.textContent,
+      };
+      const nextCode = addCanvasNodeInCode(code, canvasNodeDef);
+
+      return {
+        nodeId,
+        changes: [
+          {
+            path,
+            beforeHash: null,
+            content: nextCode,
+          },
+        ],
+      };
+    }
 
     const nodeDef: AddNodeDef = {
       id: nodeId,
       type: input.type || 'div',
       name: input.name || input.type || 'Node',
-      styles: input.styles ? normalizeStylePatch(input.styles) : {},
+      styles: normalizedStyles,
       attrs: input.attrs,
       textContent: input.textContent,
     };
 
-    const insertedCode = addNodeInCode(code, input.parentId, nodeDef, input.index);
-    const nextCode = ensureFlowChildOrder(insertedCode, input.parentId);
+    const insertedCode = addNodeInCode(code, input.parentId!, nodeDef, input.index);
+    const nextCode = ensureFlowChildOrder(insertedCode, input.parentId!);
 
     return {
       nodeId,

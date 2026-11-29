@@ -12,6 +12,7 @@ import {
 } from '../../src/operations/styles';
 import { layoutSetOperation } from '../../src/operations/layout';
 import { textGetOperation, textSetOperation } from '../../src/operations/text';
+import { variantsCreateOperation } from '../../src/operations/variants';
 import { applyVariantStyleUpdateInCode } from '@/code/generation/generator-styles';
 
 const mockContext = createOperationContext();
@@ -424,5 +425,54 @@ describe('Design Component & Variant MCP operations', () => {
     expect(checkFile(out, { kind: 'component', path: 'components/Card.tsx' })).toEqual([]);
     expect(out).toContain("gap: initialVariant === 'compact' ? '10px' : '16px'");
     expect(out).toContain("flexDirection: initialVariant === 'compact' ? 'row' : 'column'");
+  });
+
+  it('variants.create supports declarative beside/side placement without colliding and preserves default fallback', async () => {
+    const files = new Map<string, string>([['components/Card.tsx', DESIGN_COMPONENT]]);
+    let snapshot = createMockSnapshot(Object.fromEntries(files.entries()));
+
+    // DESIGN_COMPONENT has default (x:0, w:360), compact (x:400, w:260), hover (x:800, w:360)
+    // Placing beside 'default' on 'right' skips 'compact' and 'hover' -> 800 + 360 + 200 = 1360
+    const rightRes = await variantsCreateOperation.execute(
+      snapshot,
+      {
+        componentFile: 'components/Card.tsx',
+        name: 'featured',
+        label: 'Featured',
+        beside: 'default',
+        side: 'right',
+      },
+      mockContext,
+    );
+    expect(rightRes.configs.find((v) => v.name === 'featured')).toMatchObject({ x: 1360, y: 0 });
+
+    applyChanges(files, rightRes.changes);
+    snapshot = createMockSnapshot(Object.fromEntries(files.entries()));
+
+    // Placing below 'compact' lands directly below at (400, 600)
+    const belowRes = await variantsCreateOperation.execute(
+      snapshot,
+      {
+        componentFile: 'components/Card.tsx',
+        name: 'compact-alt',
+        beside: 'compact',
+        side: 'below',
+      },
+      mockContext,
+    );
+    expect(belowRes.configs.find((v) => v.name === 'compact-alt')).toMatchObject({ x: 400, y: 600 });
+
+    // Omitting position and beside/side preserves default fallback (x: 0, maxBottom + 200)
+    applyChanges(files, belowRes.changes);
+    snapshot = createMockSnapshot(Object.fromEntries(files.entries()));
+    const fallbackRes = await variantsCreateOperation.execute(
+      snapshot,
+      {
+        componentFile: 'components/Card.tsx',
+        name: 'default-fallback',
+      },
+      mockContext,
+    );
+    expect(fallbackRes.configs.find((v) => v.name === 'default-fallback')).toMatchObject({ x: 0, y: 1200 });
   });
 });

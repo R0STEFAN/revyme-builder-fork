@@ -155,7 +155,11 @@ describe('T05: Revyme CLI Command Line Interface', () => {
     expect(await runCli({ argv: ['meta.tools', '--name', 'nodes.create'], stdout: message => outputs.push(message) })).toBe(0);
     const tool = JSON.parse(outputs.join('')).data.tools[0];
     expect(tool.name).toBe('nodes.create');
-    expect(tool.inputSchema.required).toEqual(expect.arrayContaining(['parentId']));
+    expect(tool.inputSchema.required).toEqual(expect.arrayContaining(['type']));
+    expect(tool.inputSchema.properties.parentId).toBeDefined();
+    expect(tool.inputSchema.properties.isCanvasNode).toBeDefined();
+    expect(tool.inputSchema.properties.beside).toBeDefined();
+    expect(tool.inputSchema.properties.side).toBeDefined();
   });
 
   it('accepts tool arguments via standard input', async () => {

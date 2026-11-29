@@ -170,4 +170,19 @@ describe('addInteractionState', () => {
     expect(pressed.x).toBe(hover.x + 600);
     expect(pressed.y).toBe(hover.y);
   });
+
+  test('declarative beside/side places interaction state without colliding with existing variants', () => {
+    const withExistingRight = BASE_CODE.replace(
+      "{ name: 'default', label: 'Card', x: 0, y: 0, isPrimary: true },",
+      "{ name: 'default', label: 'Card', x: 0, y: 0, isPrimary: true },\n  { name: 'variant-1', label: 'V1', x: 600, y: 0 },",
+    );
+    resetProjectFS(new Map([[FILE, withExistingRight]]));
+
+    addInteractionState(FILE, 'default', 'hover', undefined, { beside: 'default', side: 'right' });
+    const configs = parseVariantConfig(projectFS.readFile(FILE)!);
+    const hover = configs.find(c => c.name === 'default-hover')!;
+    // 'default' is at x=0 (width 400), 'variant-1' occupies [600..1000] -> lands at 1000 + 200 = 1200
+    expect(hover.x).toBe(1200);
+    expect(hover.y).toBe(0);
+  });
 });
