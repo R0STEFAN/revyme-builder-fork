@@ -1112,6 +1112,8 @@ ${userPrompt}`
             delete childEnv.GIT_CONFIG;
             delete childEnv.GIT_CONFIG_COUNT;
             delete childEnv.GIT_CONFIG_PARAMETERS;
+            delete childEnv.GIT_CONFIG_GLOBAL;
+            delete childEnv.GIT_CONFIG_SYSTEM;
             childProcess = this.spawnFn(bin, args, {
               cwd: worktreeDir,
               env: childEnv,

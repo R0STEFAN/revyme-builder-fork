@@ -84,9 +84,13 @@ describe('assertSafeGitArgs', () => {
       ['update-ref', '-d', 'refs/heads/main'],
       ['config', '--global', 'user.email', 'evil@example.com'],
       ['-C', '/outside/path', 'status'],
+      ['-C', '//outside/dir', 'status'],
+      ['-C', '///etc', 'status'],
       ['-C', '..', 'status'],
       ['-C', '../..', 'status'],
       ['--git-dir=/outside/.git', 'status'],
+      ['--git-dir=//outside/.git', 'status'],
+      ['--work-tree=//outside/dir', 'status'],
       ['--work-tree=/outside', 'status'],
       ['-c', 'alias.pwn=!echo evil', 'pwn'],
       ['-c', 'clean.requireForce=false', 'clean'],
@@ -97,6 +101,8 @@ describe('assertSafeGitArgs', () => {
       ['--config-env=alias.x=FOO', 'x'],
       ['--config-env', 'clean.requireForce=MY_VAR', 'clean'],
       ['--config-env=core.hooksPath=HOOKS', 'status'],
+      ['worktree', 'add', '//outside/wt'],
+      ['worktree', 'add', '--orphan', '/outside/wt'],
       ['worktree', 'add', '--', '/outside/wt'],
       ['worktree', 'remove', '--', '/outside/wt'],
     ]) {
@@ -113,6 +119,9 @@ describe('assertSafeGitArgs', () => {
     // Environment-based git config injection is blocked
     expect(assertSafeGitEnv({ GIT_CONFIG_COUNT: '1' }, root).ok).toBe(false);
     expect(assertSafeGitEnv({ GIT_CONFIG_PARAMETERS: "'alias.x=!echo pwn'" }, root).ok).toBe(false);
+    expect(assertSafeGitEnv({ GIT_CONFIG_GLOBAL: '/tmp/evil.gitconfig' }, root).ok).toBe(false);
+    expect(assertSafeGitEnv({ GIT_CONFIG_SYSTEM: '/tmp/evil.gitconfig' }, root).ok).toBe(false);
+    expect(assertSafeGitEnv({ GIT_DIR: '//outside/.git' }, root).ok).toBe(false);
     expect(assertSafeGitEnv({ GIT_DIR: `${root}/proj-1` }, root).ok).toBe(false);
     expect(assertSafeGitEnv({ GIT_DIR: `${root}/proj-1/main/.git` }, root).ok).toBe(true);
   });
@@ -312,7 +321,7 @@ describe('worktree-manager & guarded git shim', () => {
     expect(dashCBlocked.status).not.toBe(0);
     expect(dashCBlocked.stderr).toContain('Blocked destructive git command');
 
-    // GIT_CONFIG_COUNT injection via env is blocked by the shim
+    // GIT_CONFIG_COUNT, GIT_CONFIG_GLOBAL, and GIT_CONFIG_SYSTEM injection via env are blocked by the shim
     const envInjectBlocked = spawnSync('git', ['status'], {
       cwd: worktreeDir,
       env: { ...guardedEnv, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'alias.x', GIT_CONFIG_VALUE_0: '!echo pwn' },
@@ -320,6 +329,42 @@ describe('worktree-manager & guarded git shim', () => {
     });
     expect(envInjectBlocked.status).not.toBe(0);
     expect(envInjectBlocked.stderr).toContain('Blocked destructive git command');
+
+    const globalCfgBlocked = spawnSync('git', ['status'], {
+      cwd: worktreeDir,
+      env: { ...guardedEnv, GIT_CONFIG_GLOBAL: '/tmp/evil.gitconfig' },
+      encoding: 'utf8',
+    });
+    expect(globalCfgBlocked.status).not.toBe(0);
+    expect(globalCfgBlocked.stderr).toContain('Blocked destructive git command');
+
+    const systemCfgBlocked = spawnSync('git', ['status'], {
+      cwd: worktreeDir,
+      env: { ...guardedEnv, GIT_CONFIG_SYSTEM: '/tmp/evil.gitconfig' },
+      encoding: 'utf8',
+    });
+    expect(systemCfgBlocked.status).not.toBe(0);
+    expect(systemCfgBlocked.stderr).toContain('Blocked destructive git command');
+
+    // ensureProjectWorktree strips GIT_CONFIG_GLOBAL / GIT_CONFIG_SYSTEM internally even if set in parent env
+    const prevCfgGlobal = process.env.GIT_CONFIG_GLOBAL;
+    const prevCfgSystem = process.env.GIT_CONFIG_SYSTEM;
+    try {
+      process.env.GIT_CONFIG_GLOBAL = '/nonexistent/evil-global.gitconfig';
+      process.env.GIT_CONFIG_SYSTEM = '/nonexistent/evil-system.gitconfig';
+      const wtFromDirtyEnv = ensureProjectWorktree(
+        'proj-clean-env',
+        'main',
+        { 'app/page.client.tsx': 'export default function Page() { return null; }\n' },
+        worktreesRoot,
+      );
+      expect(fs.existsSync(path.join(wtFromDirtyEnv, '.git'))).toBe(true);
+    } finally {
+      if (prevCfgGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = prevCfgGlobal;
+      if (prevCfgSystem === undefined) delete process.env.GIT_CONFIG_SYSTEM;
+      else process.env.GIT_CONFIG_SYSTEM = prevCfgSystem;
+    }
   });
 
   it('blocks git -C .. from escaping to an outer host git repo and enforces GIT_CEILING_DIRECTORIES', () => {

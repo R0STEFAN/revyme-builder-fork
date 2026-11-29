@@ -855,12 +855,23 @@ export default function Page() {
         await ended;
       };
 
-      // 1. Default branchId -> 'main'
-      await runTurn({
-        websiteId: projectId,
-        chatId: 'chat-wt-main',
-        messages: [{ role: 'user', content: 'Check main' }],
-      });
+      // 1. Default branchId -> 'main' (also verifies GIT_CONFIG_GLOBAL / GIT_CONFIG_SYSTEM are stripped)
+      const prevGlobalCfg = process.env.GIT_CONFIG_GLOBAL;
+      const prevSystemCfg = process.env.GIT_CONFIG_SYSTEM;
+      process.env.GIT_CONFIG_GLOBAL = '/tmp/evil-global.gitconfig';
+      process.env.GIT_CONFIG_SYSTEM = '/tmp/evil-system.gitconfig';
+      try {
+        await runTurn({
+          websiteId: projectId,
+          chatId: 'chat-wt-main',
+          messages: [{ role: 'user', content: 'Check main' }],
+        });
+      } finally {
+        if (prevGlobalCfg === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+        else process.env.GIT_CONFIG_GLOBAL = prevGlobalCfg;
+        if (prevSystemCfg === undefined) delete process.env.GIT_CONFIG_SYSTEM;
+        else process.env.GIT_CONFIG_SYSTEM = prevSystemCfg;
+      }
 
       // 2. Explicit branchId -> 'feat-hero'
       await runTurn({
@@ -880,6 +891,8 @@ export default function Page() {
       expect(fs.existsSync(path.join(mainCall.opts.cwd, '.git'))).toBe(true);
       expect(fs.readFileSync(path.join(mainCall.opts.cwd, 'app/page.client.tsx'), 'utf8')).toBe(mainPage);
       expect(mainCall.opts.env.REVYME_BRANCH_ID).toBe('main');
+      expect(mainCall.opts.env.GIT_CONFIG_GLOBAL).toBeUndefined();
+      expect(mainCall.opts.env.GIT_CONFIG_SYSTEM).toBeUndefined();
       expect(mainCall.opts.env.PATH.split(path.delimiter)[0]).toBe(expectedShimDir);
       expect(fs.existsSync(path.join(expectedShimDir, 'git'))).toBe(true);
 

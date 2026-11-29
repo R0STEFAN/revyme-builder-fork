@@ -61,41 +61,57 @@ function hasNullByte(value) {
 }
 
 function parsePathRootAndSegments(rawPath) {
-  const driveMatch = /^([a-zA-Z]:)([/\\]|$)/.exec(rawPath);
-  if (driveMatch) {
-    const driveRoot = `${driveMatch[1]}${path.sep}`;
-    const rest = rawPath.slice(driveMatch[0].length);
+  if (process.platform === 'win32') {
+    const driveMatch = /^([a-zA-Z]:)([/\\]|$)/.exec(rawPath);
+    if (driveMatch) {
+      const driveRoot = `${driveMatch[1]}${path.sep}`;
+      const rest = rawPath.slice(driveMatch[0].length);
+      return {
+        isAbsolute: true,
+        root: driveRoot,
+        segments: rest.split(/[/\\]+/).filter(Boolean),
+      };
+    }
+
+    if (rawPath.startsWith('\\\\') || rawPath.startsWith('//')) {
+      const normalized = rawPath.replace(/\//g, '\\');
+      const parts = normalized.slice(2).split('\\').filter(Boolean);
+      if (parts.length >= 2) {
+        return {
+          isAbsolute: true,
+          root: `\\\\${parts[0]}\\${parts[1]}\\`,
+          segments: parts.slice(2),
+        };
+      }
+    }
+
+    if (rawPath.startsWith('/') || rawPath.startsWith('\\')) {
+      return {
+        isAbsolute: true,
+        root: path.parse(process.cwd()).root || '\\',
+        segments: rawPath.replace(/^[/\\]+/, '').split(/[/\\]+/).filter(Boolean),
+      };
+    }
+
     return {
-      isAbsolute: true,
-      root: driveRoot,
-      segments: rest.split(/[/\\]+/).filter(Boolean),
+      isAbsolute: false,
+      root: '',
+      segments: rawPath.split(/[/\\]+/).filter(Boolean),
     };
   }
 
-  if (rawPath.startsWith('\\\\') || rawPath.startsWith('//')) {
-    const normalized = rawPath.replace(/\//g, '\\');
-    const parts = normalized.slice(2).split('\\').filter(Boolean);
-    if (parts.length >= 2) {
-      return {
-        isAbsolute: true,
-        root: `\\\\${parts[0]}\\${parts[1]}\\`,
-        segments: parts.slice(2),
-      };
-    }
-  }
-
-  if (rawPath.startsWith('/') || rawPath.startsWith('\\')) {
+  if (rawPath.startsWith('/')) {
     return {
       isAbsolute: true,
       root: '/',
-      segments: rawPath.slice(1).split(/[/\\]+/).filter(Boolean),
+      segments: rawPath.replace(/^\/+/, '').split('/').filter(Boolean),
     };
   }
 
   return {
     isAbsolute: false,
     root: '',
-    segments: rawPath.split(/[/\\]+/).filter(Boolean),
+    segments: rawPath.split('/').filter(Boolean),
   };
 }
 
@@ -511,7 +527,12 @@ export function assertSafeGitEnv(env, allowedRoot) {
     return { ok: true };
   }
 
-  const blockedConfigEnvVars = ['GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS'];
+  const blockedConfigEnvVars = [
+    'GIT_CONFIG_COUNT',
+    'GIT_CONFIG_PARAMETERS',
+    'GIT_CONFIG_GLOBAL',
+    'GIT_CONFIG_SYSTEM',
+  ];
   for (const key of blockedConfigEnvVars) {
     const val = env[key];
     if (typeof val === 'string' && val.length > 0) {
@@ -778,7 +799,7 @@ export function assertSafeGitArgs(args, cwd, allowedRoot) {
 
     case 'worktree': {
       const { flagSection, afterDoubleDash } = splitSubcommandArgs(subArgs);
-      const worktreeValueFlags = new Set(['-b', '-B', '--reason', '--orphan']);
+      const worktreeValueFlags = new Set(['-b', '-B', '--reason']);
       const positionals = [
         ...extractPositionalArgs(flagSection, worktreeValueFlags),
         ...afterDoubleDash,
