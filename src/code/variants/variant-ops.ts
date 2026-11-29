@@ -81,7 +81,7 @@ function resolveVariantPosition(
   if (opts.beside !== undefined || opts.side !== undefined) {
     const { boxes, sizeOf } = extractVariantBoxes(code, configs);
     const anchorId = opts.beside ?? opts.interactionParent ?? opts.sourceVariant;
-    const size = sizeOf(opts.sourceVariant ?? opts.interactionParent ?? anchorId);
+    const size = sizeOf(opts.sourceVariant ?? opts.interactionParent ?? 'default');
     return resolveBesidePlacement(boxes, anchorId, opts.side ?? 'right', size, opts.gap ?? VARIANT_GAP);
   }
   let maxBottom = 0;

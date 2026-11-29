@@ -1016,4 +1016,60 @@ export default function Card({ style, initialVariant = 'default' }: { style?: Re
       y: 440,
     });
   });
+
+  test('sizes new variant from default (effectiveSource) when sourceVariant is omitted beside an asymmetric anchor', () => {
+    // default is 500px wide at x=0; compact is 200px wide at x=700; wide is 400px wide at x=1300
+    const asymmetricCode = `const variantConfig = [
+  { name: 'default', label: 'Default', x: 0, y: 0, isPrimary: true },
+  { name: 'compact', label: 'Compact', x: 700, y: 0 },
+  { name: 'wide', label: 'Wide', x: 1300, y: 0 },
+];
+
+const cardVariants = {
+  default: { width: '500px', height: '300px', backgroundColor: '#fff' },
+  compact: { width: '200px', height: '300px', backgroundColor: '#eee' },
+  wide: { width: '400px', height: '300px', backgroundColor: '#ddd' },
+};
+
+export default function Card({ style, initialVariant = 'default' }: { style?: React.CSSProperties; initialVariant?: string }) {
+  return <motion.div data-id="card-root" variants={cardVariants} style={{ width: '500px', height: '300px', ...style }} />;
+}`;
+
+    // Omitting sourceVariant clones from 'default' (width 500).
+    // Placing 'left' of 'compact' (x=700): 700 - 500 - 200 = 0 -> overlaps 'default' [0..500] -> steps past 'default' to -700 ([-700..-200]).
+    addVariant('test.tsx', 'left-of-compact', undefined, 'Left', undefined, undefined, {
+      beside: 'compact',
+      side: 'left',
+    });
+    const leftViaAddVariant = capturedTransform!(asymmetricCode);
+    expect(leftViaAddVariant).toContain("{ name: 'left-of-compact', label: 'Left', x: -700, y: 0 }");
+
+    const leftViaPure = addVariantToCode(asymmetricCode, {
+      name: 'left-of-compact',
+      beside: 'compact',
+      side: 'left',
+    });
+    const leftCfg = leftViaPure.configs.find((v) => v.name === 'left-of-compact')!;
+    expect(leftCfg).toMatchObject({ x: -700, y: 0 });
+    // Verify [leftCfg.x, leftCfg.x + 500] has zero overlap with default [0..500], compact [700..900], wide [1300..1700]
+    expect(leftCfg.x + 500).toBeLessThanOrEqual(0);
+
+    // Placing 'right' of 'compact' (x=700, w=200): start 700 + 200 + 200 = 1100.
+    // Candidate width is 500 -> [1100..1600] collides with 'wide' [1300..1700], so advances to 1300 + 400 + 200 = 1900.
+    addVariant('test.tsx', 'right-of-compact', undefined, 'Right', undefined, undefined, {
+      beside: 'compact',
+      side: 'right',
+    });
+    const rightViaAddVariant = capturedTransform!(asymmetricCode);
+    expect(rightViaAddVariant).toContain("{ name: 'right-of-compact', label: 'Right', x: 1900, y: 0 }");
+
+    const rightViaPure = addVariantToCode(asymmetricCode, {
+      name: 'right-of-compact',
+      beside: 'compact',
+      side: 'right',
+    });
+    const rightCfg = rightViaPure.configs.find((v) => v.name === 'right-of-compact')!;
+    expect(rightCfg).toMatchObject({ x: 1900, y: 0 });
+    expect(rightCfg.x).toBeGreaterThanOrEqual(1700);
+  });
 });

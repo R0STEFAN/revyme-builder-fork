@@ -475,4 +475,81 @@ describe('Design Component & Variant MCP operations', () => {
     );
     expect(fallbackRes.configs.find((v) => v.name === 'default-fallback')).toMatchObject({ x: 0, y: 1200 });
   });
+
+  it('variants.create uses default size (not anchor size) when sourceVariant is omitted on asymmetric variants', async () => {
+    // Card has default width=360 at x=0, compact width=260 at x=400, hover width=360 at x=800.
+    // Add a blocker at x=1260 (width=200) so compact-right candidate [860..1120] fits, whereas
+    // default-cloned candidate [860..1220] fits before 1260; place blocker at x=1000 so default-cloned
+    // [860..1220] collides while compact-width [860..1120] would ALSO collide — put blocker at x=1150!
+    // At x=1150: compact-width (260) at 860 spans [860..1120] (NO collision with 1150!),
+    // whereas default-width (360) at 860 spans [860..1220] (COLLIDES with 1150 -> jumps to 1550).
+    const asymmetricCard = `"use client";
+import { withResponsiveProps } from "@revyme/runtime";
+import { motion } from "framer-motion";
+
+/** @name "Card" */
+export const variantConfig = [
+  { name: 'default', label: 'Default', isPrimary: true, x: 0, y: 0 },
+  { name: 'compact', label: 'Compact', x: 600, y: 0 },
+  { name: 'blocker', label: 'Blocker', x: 1150, y: 0 },
+];
+
+const cardRootVariants = {
+  default: { backgroundColor: '#ffffff' },
+  compact: { backgroundColor: '#f8fafc' },
+  blocker: { backgroundColor: '#eff6ff' },
+};
+
+function Card({ style, initialVariant = 'default' }: { style?: React.CSSProperties; initialVariant?: string }) {
+  return (
+    <motion.div
+      data-id="card-root"
+      variants={cardRootVariants}
+      style={{
+        width: initialVariant === 'compact' ? '260px' : '360px',
+        height: '200px',
+        ...style,
+      }}
+    />
+  );
+}
+
+export default withResponsiveProps(Card);
+`;
+
+    const snapshot = createMockSnapshot({ 'components/Card.tsx': asymmetricCard });
+
+    // 1. side: 'left' of compact (x=600, w=260) with sourceVariant omitted -> clones default (w=360)
+    // Candidate x = 600 - 360 - 200 = 40 -> overlaps default [0..360] -> skips to 0 - 360 - 200 = -560
+    const leftRes = await variantsCreateOperation.execute(
+      snapshot,
+      {
+        componentFile: 'components/Card.tsx',
+        name: 'left-clone',
+        beside: 'compact',
+        side: 'left',
+      },
+      mockContext,
+    );
+    const leftCfg = leftRes.configs.find((v) => v.name === 'left-clone')!;
+    expect(leftCfg).toMatchObject({ x: -560, y: 0 });
+    expect(leftCfg.x + 360).toBeLessThanOrEqual(0);
+
+    // 2. side: 'right' of compact (x=600, w=260) with sourceVariant omitted -> clones default (w=360)
+    // Candidate starts at 600 + 260 + 200 = 1060; [1060..1420] overlaps blocker [1150..1510],
+    // so it advances past blocker to 1150 + 360 + 200 = 1710 (whereas wrong 260w would stop at 1060 and overlap!)
+    const rightRes = await variantsCreateOperation.execute(
+      snapshot,
+      {
+        componentFile: 'components/Card.tsx',
+        name: 'right-clone',
+        beside: 'compact',
+        side: 'right',
+      },
+      mockContext,
+    );
+    const rightCfg = rightRes.configs.find((v) => v.name === 'right-clone')!;
+    expect(rightCfg).toMatchObject({ x: 1710, y: 0 });
+    expect(rightCfg.x).toBeGreaterThanOrEqual(1150 + 360);
+  });
 });
