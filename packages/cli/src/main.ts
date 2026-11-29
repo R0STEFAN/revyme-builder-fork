@@ -8,7 +8,15 @@ import { defaultRegistry } from '@revyme/automation-core';
 import type { Scope } from '@revyme/automation-core';
 import { loadConfig, initProjectConfig, findProjectRoot } from './config';
 import { AutomationClient } from './client';
-import { startStdioServer, createMcpServer, createBridgeScreenshotService } from './mcp';
+import {
+  startStdioServer,
+  createMcpServer,
+  resolveBridgeUrl,
+  resolveCallScope,
+  createBridgeScreenshotService,
+  createBridgeAuditSnapshotService,
+  createBridgeViewportSummaryService,
+} from './mcp';
 
 export * from './config';
 export * from './client';
@@ -405,45 +413,44 @@ EXAMPLES:
 
   inputData = coerceInputToSchema(inputData, op.inputSchema);
 
-  if (op.category !== 'meta' && !config.projectId) {
-    printErr(
-      JSON.stringify(
-        {
-          ok: false,
-          error: {
-            code: 'MISSING_PROJECT_ID',
-            message: `projectId is required to execute "${toolName}". Provide it via --project-id, in .revymelocal/automation.json, or via REVYME_PROJECT_ID.`,
-            issues: [{ code: 'MISSING_PROJECT_ID', path: ['project-id'], message: 'Missing project ID' }],
+  let scope: Scope;
+  try {
+    scope = resolveCallScope(inputData, op, process.cwd(), config);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (message.startsWith('MISSING_PROJECT_ID')) {
+      printErr(
+        JSON.stringify(
+          {
+            ok: false,
+            error: {
+              code: 'MISSING_PROJECT_ID',
+              message: `projectId is required to execute "${toolName}". Provide it via --project-id, in .revymelocal/automation.json, or via REVYME_PROJECT_ID.`,
+              issues: [{ code: 'MISSING_PROJECT_ID', path: ['project-id'], message: 'Missing project ID' }],
+            },
+            meta: { commitStatus: 'not_committed', revision: 0 },
           },
-          meta: { commitStatus: 'not_committed', revision: 0 },
-        },
-        null,
-        2
-      )
-    );
-    return 1;
+          null,
+          2
+        )
+      );
+      return 1;
+    }
+    throw err;
   }
 
-  const scopeFilePath =
-    (typeof inputData.filePath === 'string' && inputData.filePath) ||
-    (typeof inputData.targetFile === 'string' && inputData.targetFile) ||
-    (typeof inputData.componentFile === 'string' && inputData.componentFile) ||
-    (typeof inputData.sourceFile === 'string' && inputData.sourceFile) ||
-    undefined;
-
-  const scope: Scope = {
-    projectId: config.projectId || 'meta-project',
-    branchId: config.branchId,
-    ...(scopeFilePath ? { filePath: scopeFilePath } : {}),
-  };
-
-  const screenshotService = createBridgeScreenshotService(config.apiUrl);
+  const bridgeUrl = resolveBridgeUrl();
+  const screenshotService = createBridgeScreenshotService(bridgeUrl);
+  const auditSnapshotService = createBridgeAuditSnapshotService(bridgeUrl);
+  const viewportSummaryService = createBridgeViewportSummaryService(bridgeUrl);
   const client = new AutomationClient({ apiUrl: config.apiUrl });
   const result = await client.execute(scope, toolName, inputData, {
     dryRun: Boolean(flags['dry-run']),
     context: {
       adapters: {
         screenshotService,
+        auditSnapshotService,
+        viewportSummaryService,
       },
     },
   });

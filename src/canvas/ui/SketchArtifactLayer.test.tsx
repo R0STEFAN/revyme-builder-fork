@@ -1,14 +1,21 @@
-import { act, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { getDefaultStore } from 'jotai';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { transformManager } from '@/canvas/transform';
-import { sketchArtifactsAtom } from '@/code/stores/sketch-artifacts-store';
+import { projectFS, projectVersionAtom } from '@/code/project/project-fs';
+import { SKETCH_ARTIFACTS_FILE_PATH, sketchArtifactsAtom } from '@/code/stores/sketch-artifacts-store';
 import { SketchArtifactLayer } from './SketchArtifactLayer';
 
 describe('<SketchArtifactLayer />', () => {
   beforeEach(() => {
+    projectFS.deleteFile(SKETCH_ARTIFACTS_FILE_PATH);
     getDefaultStore().set(sketchArtifactsAtom, []);
     transformManager.setTransform({ x: 200, y: 100, scale: 0.5 });
+  });
+
+  afterEach(() => {
+    projectFS.deleteFile(SKETCH_ARTIFACTS_FILE_PATH);
+    getDefaultStore().set(sketchArtifactsAtom, []);
   });
 
   it('mounts sandbox="allow-scripts" strictly WITHOUT allow-same-origin', () => {
@@ -66,5 +73,60 @@ describe('<SketchArtifactLayer />', () => {
     expect(card?.style.width).toBe('360px');
     expect(card?.style.height).toBe('220px');
     expect(card?.style.pointerEvents).toBe('auto');
+  });
+
+  it('syncs from _meta/artifacts.json on projectVersionAtom bump and persists dismiss back to ProjectFS', () => {
+    const store = getDefaultStore();
+    const { container } = render(<SketchArtifactLayer />);
+    expect(container.firstChild).toBeNull();
+
+    const artifact = {
+      id: 'art-sync-1',
+      title: 'Synced Hero',
+      html: '<main>Hero Sketch</main>',
+      x: 24,
+      y: 48,
+      width: 480,
+      height: 320,
+      updatedAt: 500,
+    };
+
+    act(() => {
+      projectFS.writeFile(SKETCH_ARTIFACTS_FILE_PATH, JSON.stringify([artifact]));
+      store.set(projectVersionAtom, (v) => v + 1);
+    });
+
+    expect(screen.getByText('Synced Hero')).toBeTruthy();
+    const iframe = container.querySelector('iframe');
+    expect(iframe?.getAttribute('sandbox')).toBe('allow-scripts');
+    expect(iframe?.getAttribute('sandbox')).not.toContain('allow-same-origin');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove sketch' }));
+    expect(store.get(sketchArtifactsAtom)).toEqual([]);
+    expect(JSON.parse(projectFS.readFile(SKETCH_ARTIFACTS_FILE_PATH)!)).toEqual([]);
+    expect(container.firstChild).toBeNull();
+  });
+
+  it('preserves direct sketchArtifactsAtom writes when _meta/artifacts.json is absent even if projectVersionAtom bumps', () => {
+    const store = getDefaultStore();
+    const direct = {
+      id: 'art-direct',
+      title: 'Direct In-Memory',
+      html: '<div>Direct</div>',
+      x: 0,
+      y: 0,
+      width: 300,
+      height: 200,
+      updatedAt: 10,
+    };
+    store.set(sketchArtifactsAtom, [direct]);
+
+    render(<SketchArtifactLayer />);
+    act(() => {
+      store.set(projectVersionAtom, (v) => v + 1);
+    });
+
+    expect(screen.getByText('Direct In-Memory')).toBeTruthy();
+    expect(store.get(sketchArtifactsAtom)).toEqual([direct]);
   });
 });

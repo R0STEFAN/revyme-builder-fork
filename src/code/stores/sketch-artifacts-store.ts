@@ -2,7 +2,10 @@
 // rendered on the infinite canvas prior to canonical TSX promotion.
 
 import { atom, getDefaultStore } from 'jotai';
+import { projectFS } from '@/code/project/project-fs';
 import { trace } from '@/shared/debug-trace';
+
+export const SKETCH_ARTIFACTS_FILE_PATH = '_meta/artifacts.json';
 
 export interface SketchArtifact {
   id: string;
@@ -16,6 +19,52 @@ export interface SketchArtifact {
 }
 
 export const sketchArtifactsAtom = atom<SketchArtifact[]>([]);
+
+function isValidSketchArtifact(value: unknown): value is SketchArtifact {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const item = value as Record<string, unknown>;
+  return (
+    typeof item.id === 'string' &&
+    typeof item.title === 'string' &&
+    typeof item.html === 'string' &&
+    typeof item.x === 'number' &&
+    typeof item.y === 'number' &&
+    typeof item.width === 'number' &&
+    typeof item.height === 'number' &&
+    typeof item.updatedAt === 'number' &&
+    Number.isFinite(item.x) &&
+    Number.isFinite(item.y) &&
+    Number.isFinite(item.width) &&
+    Number.isFinite(item.height) &&
+    Number.isFinite(item.updatedAt)
+  );
+}
+
+/** Parse `_meta/artifacts.json` content into valid `SketchArtifact[]` entries. */
+export function parseSketchArtifactsJson(raw: string | null | undefined): SketchArtifact[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(isValidSketchArtifact);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Sync `sketchArtifactsAtom` from `projectFS._meta/artifacts.json` when present.
+ * When `_meta/artifacts.json` does not exist in `projectFS`, preserves direct
+ * in-memory `sketchArtifactsAtom` state untouched.
+ */
+export function syncSketchArtifactsFromProjectFS(): boolean {
+  const raw = projectFS.readFile(SKETCH_ARTIFACTS_FILE_PATH);
+  if (raw === null) return false;
+  const parsed = parseSketchArtifactsJson(raw);
+  getDefaultStore().set(sketchArtifactsAtom, parsed);
+  trace.state('sketch-artifacts:sync-from-project-fs', { count: parsed.length });
+  return true;
+}
 
 function nextForkArtifactId(sourceId: string, existingIds: Set<string>): string {
   const randomSuffix = () =>

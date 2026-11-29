@@ -11,7 +11,7 @@ import { activeFilePathAtom } from '@/code/project/active-file-store';
 import { projectVersionAtom } from '@/code/project/project-fs';
 import { codeAtom, selectedIdsAtom } from '@/code/stores/store';
 import { interactingViewportIdAtom } from '@/code/stores/viewport-store';
-import { agentWaitingOnAtom, canvasEditPillAtom, clearCanvasPresence, workingFramesAtom } from '@/code/stores/agent-canvas-presence-store';
+import { agentWaitingOnAtom, canvasEditPillAtom, clearCanvasPresence, frameQuotesAtom, workingFramesAtom } from '@/code/stores/agent-canvas-presence-store';
 import { isExternalRunActive } from '@/ai/agent/bridge-tools';
 import { resetReadTracker } from './read-tracker';
 import * as renderWait from '@/ai/agent/tools/wait-for-render';
@@ -1743,5 +1743,35 @@ describe('bridgeHandlers agent canvas presence', () => {
       loadProject.mockRestore();
       window.history.pushState({}, '', previousPath);
     }
+  });
+
+  it('places and lifts frame quotes when agent.tool receives frame_quote, place_quote, or lift_quote', async () => {
+    const store = getDefaultStore();
+    await bridgeHandlers['agent.run_start']({ request: 'Quote frames' });
+
+    const placed = await bridgeHandlers['agent.tool']({
+      name: 'place_quote',
+      input: { viewport: 'tablet', message: 'Check tablet nav spacing' },
+    }) as any;
+    expect(placed.isError).toBe(false);
+    expect(store.get(frameQuotesAtom)).toHaveLength(1);
+    expect(store.get(frameQuotesAtom)[0]).toMatchObject({
+      frameKey: 'tablet',
+      text: 'Check tablet nav spacing',
+    });
+
+    const updated = await bridgeHandlers['agent.tool']({
+      name: 'frame_quote',
+      input: { frameKey: 'tablet', quote: 'Updated tablet note' },
+    }) as any;
+    expect(updated.isError).toBe(false);
+    expect(store.get(frameQuotesAtom)[0]?.text).toBe('Updated tablet note');
+
+    const lifted = await bridgeHandlers['agent.tool']({
+      name: 'lift_quote',
+      input: { frameKey: 'tablet' },
+    }) as any;
+    expect(lifted.isError).toBe(false);
+    expect(store.get(frameQuotesAtom)).toHaveLength(0);
   });
 });

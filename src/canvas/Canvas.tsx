@@ -41,6 +41,8 @@ import CanvasRulers from './ui/CanvasRulers';
 import RulerGuides from './ui/RulerGuides';
 import Comments from './ui/Comments';
 import SketchArtifactLayer from './ui/SketchArtifactLayer';
+import WorkingFramesOverlay from './ui/WorkingFramesOverlay';
+export { WorkingFramesOverlay };
 import { getContentRoot, getViewportPrefix, setStyleContext, setUpdatingFromCanvasFlagger, setForceCanvasRender, setReplicaOverridesGetter, getNodeHitsAtPoint, injectCanvasCSS, removeCanvasCSS, forceCanvasRender, vpIdFromPrefix, redirectToComponentInstance, redirectToFitTextWrapper } from './node-ops';
 import { getScreenCornersById } from '@/canvas/resize/geometry-utils';
 import { reclaimKeyboardFocus } from './reclaim-keyboard-focus';
@@ -1453,6 +1455,9 @@ export default function Canvas() {
 
       {/* Null-origin HTML/CSS/JS sketch artifact cards (sandbox="allow-scripts" only) */}
       <SketchArtifactLayer />
+
+      {/* Live agent working-frame highlights and per-frame quote pills */}
+      <WorkingFramesOverlay />
 
       {/* Selection + hover overlays */}
       <CanvasOverlay>

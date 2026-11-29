@@ -19,7 +19,7 @@ import { activeFilePathAtom } from '@/code/project/active-file-store';
 import { setActiveFilePath, syncQueueCode, initMutationQueue } from '@/code/mutation/mutation-queue';
 import { agentStatusAtom, agentConversationAtom, agentToolsAtom } from '@/code/stores/agent-chat-store';
 import { activeAgentChatIdAtom, loadedAgentChatIdAtom, getAgentChat } from '@/code/stores/agent-chats-store';
-import { agentWaitingOnAtom, canvasEditPillAtom, clearCanvasPresence, workingFramesAtom } from '@/code/stores/agent-canvas-presence-store';
+import { agentWaitingOnAtom, canvasEditPillAtom, clearCanvasPresence, frameQuotesAtom, workingFramesAtom } from '@/code/stores/agent-canvas-presence-store';
 
 const PAGE = `export default function Page() {
   return (<div data-id="root" style={{ display: 'flex' }}>
@@ -241,5 +241,31 @@ export default withResponsiveProps(TestCard);
     expect(turns).toHaveLength(2);
     expect(turns[0]).toEqual({ role: 'user', text: 'Quick check', via: 'Claude Code' });
     expect(turns[1]).toEqual({ role: 'assistant', text: '', blocks: [], tools: [], changes: [] });
+  });
+
+  it('places and lifts frame quotes via externalRunMirror.toolStart', () => {
+    externalRunMirror.begin({ runId: 'ext-quote-1', source: 'mcp', request: 'Review layout', client: 'claude-code' });
+    externalRunMirror.toolStart({
+      id: 'q1',
+      name: 'frame_quote',
+      input: { frameKey: 'mobile', quote: 'Tighten hero padding' },
+    });
+    expect(store.get(frameQuotesAtom)).toHaveLength(1);
+    expect(store.get(frameQuotesAtom)[0]).toMatchObject({ frameKey: 'mobile', text: 'Tighten hero padding' });
+
+    externalRunMirror.toolStart({
+      id: 'q2',
+      name: 'place_quote',
+      input: { viewport: 'desktop', text: 'Above-fold CTA verified' },
+    });
+    expect(store.get(frameQuotesAtom)).toHaveLength(2);
+    expect(store.get(frameQuotesAtom).find((q) => q.frameKey === 'desktop')?.text).toBe('Above-fold CTA verified');
+
+    externalRunMirror.toolStart({
+      id: 'q3',
+      name: 'lift_quote',
+      input: { frameKey: 'mobile' },
+    });
+    expect(store.get(frameQuotesAtom).map((q) => q.frameKey)).toEqual(['desktop']);
   });
 });

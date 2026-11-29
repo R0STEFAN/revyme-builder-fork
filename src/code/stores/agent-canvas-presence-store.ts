@@ -280,6 +280,38 @@ export function extractWaitingOnReason(input?: Record<string, unknown>): string 
   return raw || 'Waiting for input';
 }
 
+export function extractFrameQuoteText(input?: Record<string, unknown>): string {
+  const raw = typeof input?.quote === 'string'
+    ? input.quote.trim()
+    : typeof input?.text === 'string'
+      ? input.text.trim()
+      : typeof input?.message === 'string'
+        ? input.message.trim()
+        : '';
+  return raw;
+}
+
+export function handleFrameQuotePresenceTool(
+  toolName: string,
+  input: Record<string, unknown> | undefined,
+  fallbackFrameKey: string,
+): { handled: true; action: 'placed' | 'lifted'; frameKey: string; text?: string } | { handled: false } {
+  if (toolName === 'frame_quote' || toolName === 'place_quote') {
+    const frameKey = extractToolFrameKey(input, fallbackFrameKey);
+    const text = extractFrameQuoteText(input);
+    if (text) {
+      placeFrameQuote(frameKey, text);
+    }
+    return { handled: true, action: 'placed', frameKey, text };
+  }
+  if (toolName === 'lift_quote') {
+    const frameKey = extractToolFrameKey(input, fallbackFrameKey);
+    liftFrameQuote(frameKey);
+    return { handled: true, action: 'lifted', frameKey };
+  }
+  return { handled: false };
+}
+
 export function stepCanvasRunTool(
   runId: string,
   toolName: string,

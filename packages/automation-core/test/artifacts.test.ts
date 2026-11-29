@@ -296,6 +296,42 @@ describe('artifacts operations (create, update, fork, promote)', () => {
     expect(code).toContain('Press');
   });
 
+  it('strips JSX-brace event handlers and safely handles out-of-range / surrogate numeric HTML entities', async () => {
+    const context = createOperationContext();
+    const snap = createSnapshot({ projectId: 'p1', branchId: 'main' }, 1, {
+      'app/page.client.tsx': BASE_PAGE,
+    });
+
+    const malformedHtml = `
+      <div>
+        <button onClick={"alert(1)"} onMouseEnter={() => evil()}>Hi</button>
+        <a href="&#9999999;javascript:alert(1)">Overflow Dec</a>
+        <a href="&#x110000;javascript:alert(2)">Overflow Hex</a>
+        <a href="&#xD800;javascript:alert(3)">Surrogate</a>
+      </div>
+    `;
+
+    const normalized = normalizeHtmlToJsx(malformedHtml);
+    expect(normalized).not.toMatch(/onClick|onMouseEnter/);
+    expect(normalized).not.toContain('javascript:');
+    expect(normalized).not.toContain('alert(');
+    expect(normalized).toContain('href="#"');
+    expect(normalized).toContain('Hi');
+
+    const prep = await prepareOperation(
+      snap,
+      'artifacts.promote',
+      { html: malformedHtml, targetFile: 'app/page.client.tsx', parentId: 'root' },
+      context,
+    );
+    expect(prep.ok).toBe(true);
+    const data = prep.data as { changes: FileChange[] };
+    const code = data.changes.find((c) => c.path === 'app/page.client.tsx')!.content!;
+    expect(code).not.toMatch(/onClick|onMouseEnter/);
+    expect(code).not.toContain('javascript:');
+    expect(code).toContain('href="#"');
+  });
+
   it('escapes HTML text curly braces ({a: 1}, {{price}}, unmatched {) cleanly without breaking JSX ingestion', async () => {
     const context = createOperationContext();
     const snap = createSnapshot({ projectId: 'p1', branchId: 'main' }, 1, {

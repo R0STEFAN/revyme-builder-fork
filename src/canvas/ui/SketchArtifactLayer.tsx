@@ -2,9 +2,15 @@
 // artifacts inside null-origin sandboxed iframes (strictly without allow-same-origin).
 
 import React, { useEffect, useState } from 'react';
-import { useAtomValue } from 'jotai';
+import { getDefaultStore, useAtomValue } from 'jotai';
 import { transformManager } from '@/canvas/transform';
-import { sketchArtifactsAtom } from '@/code/stores/sketch-artifacts-store';
+import { projectFS, projectVersionAtom } from '@/code/project/project-fs';
+import {
+  SKETCH_ARTIFACTS_FILE_PATH,
+  deleteSketchArtifact,
+  sketchArtifactsAtom,
+  syncSketchArtifactsFromProjectFS,
+} from '@/code/stores/sketch-artifacts-store';
 
 function useTransform() {
   const [transform, setTransform] = useState(() => transformManager.getTransform());
@@ -17,7 +23,20 @@ function useTransform() {
 
 export const SketchArtifactLayer: React.FC = () => {
   const artifacts = useAtomValue(sketchArtifactsAtom);
+  const projectVersion = useAtomValue(projectVersionAtom);
   const transform = useTransform();
+
+  useEffect(() => {
+    syncSketchArtifactsFromProjectFS();
+  }, [projectVersion]);
+
+  const handleRemove = (id: string) => {
+    deleteSketchArtifact(id);
+    if (projectFS.exists(SKETCH_ARTIFACTS_FILE_PATH)) {
+      const remaining = getDefaultStore().get(sketchArtifactsAtom);
+      projectFS.writeFile(SKETCH_ARTIFACTS_FILE_PATH, JSON.stringify(remaining, null, 2));
+    }
+  };
 
   if (artifacts.length === 0) return null;
 
@@ -71,6 +90,24 @@ export const SketchArtifactLayer: React.FC = () => {
             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {artifact.title}
             </span>
+            <button
+              type="button"
+              aria-label="Remove sketch"
+              onClick={() => handleRemove(artifact.id)}
+              style={{
+                border: 'none',
+                background: 'transparent',
+                color: 'inherit',
+                cursor: 'pointer',
+                padding: '0 2px',
+                marginLeft: 8,
+                fontSize: 12,
+                lineHeight: 1,
+                flexShrink: 0,
+              }}
+            >
+              ×
+            </button>
           </div>
           <iframe
             sandbox="allow-scripts"

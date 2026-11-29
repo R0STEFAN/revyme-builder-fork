@@ -54,6 +54,7 @@ import {
   collectChangedNodeIds,
   endCanvasRunPresence,
   extractWaitingOnReason,
+  handleFrameQuotePresenceTool,
   resumeWorkingFrames,
   stepCanvasRunTool,
 } from '@/code/stores/agent-canvas-presence-store';
@@ -1900,6 +1901,14 @@ export const bridgeHandlers: Record<string, BridgeHandler> = {
       return {
         isError: false,
         content: [{ type: 'text', text: JSON.stringify({ status: 'waiting', waitingOn }) }],
+      };
+    }
+
+    const quoteRes = handleFrameQuotePresenceTool(toolName, toolInput, activeBridgeFrameKey());
+    if (quoteRes.handled) {
+      return {
+        isError: false,
+        content: [{ type: 'text', text: JSON.stringify({ status: quoteRes.action, frameKey: quoteRes.frameKey, ...(quoteRes.text ? { text: quoteRes.text } : {}) }) }],
       };
     }
 

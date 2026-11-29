@@ -3,7 +3,6 @@
 #   node scripts/check-imports.cjs --prune-baseline
 # Format: <kind>|<file>[|<layer-edge>|<target>]=<count>
 
-build-artifact|src/ai/instructions/shared-writer.ts=1
 console-call|src/ai/mcp/bridge-client.ts=3
 console-call|src/backend/local-projects.ts=2
 console-call|src/canvas/sketch/sketch-live-sync.ts=1
@@ -261,4 +260,3 @@ import|src/shared/image-utils.ts|shared->code|src/code/project/cms-api-config=1
 import|src/shared/sections-library/index.ts|shared->code|src/code/project/canvas-config=1
 import|src/shared/types.ts|shared->code|src/code/parsing/parser=1
 import|src/shared/types.ts|shared->code|src/code/project/cms-api-config=1
-import|src/shared/viewport-summary.ts|shared->canvas-sandbox|src/canvas-sandbox/sandbox-api=1

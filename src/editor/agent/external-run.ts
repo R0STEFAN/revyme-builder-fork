@@ -34,6 +34,7 @@ import {
   clearWorkingFrames,
   collectChangedNodeIds,
   endCanvasRunPresence,
+  handleFrameQuotePresenceTool,
   resumeWorkingFrames,
   stepCanvasRunTool,
 } from '@/code/stores/agent-canvas-presence-store';
@@ -147,6 +148,7 @@ export const externalRunMirror: ExternalRunObserver = {
       count: countFor(input),
     });
     syncFoldedState(mirror);
+    handleFrameQuotePresenceTool(name, input, activeFrameKey());
     stepCanvasRunTool(mirror.runId, name, input, activeFrameKey());
   },
 

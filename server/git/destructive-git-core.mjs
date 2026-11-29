@@ -264,12 +264,20 @@ export function isPathInsideWorktree(targetPath, rootPath, baseDir) {
   return inside;
 }
 
+const BLOCKED_EXEC_CONFIG_KEYS = new Set([
+  'core.hookspath',
+  'core.fsmonitor',
+  'uploadpack.packobjectshook',
+  'core.sshcommand',
+  'core.pager',
+  'diff.external',
+  'core.gitproxy',
+]);
+
 function isSensitiveConfigKey(key) {
   return (
     key === 'clean.requireforce' ||
-    key === 'core.hookspath' ||
-    key === 'core.fsmonitor' ||
-    key === 'uploadpack.packobjectshook' ||
+    BLOCKED_EXEC_CONFIG_KEYS.has(key) ||
     key.startsWith('alias.')
   );
 }
@@ -285,7 +293,7 @@ function validateConfigOverride(kv) {
   if (key === 'clean.requireforce' && eqIdx !== -1 && !TRUE_GIT_BOOLS.has(val.toLowerCase())) {
     return { ok: false, reason: `git -c clean.requireForce=${val} is blocked` };
   }
-  if (key === 'core.hookspath' || key === 'core.fsmonitor' || key === 'uploadpack.packobjectshook') {
+  if (BLOCKED_EXEC_CONFIG_KEYS.has(key)) {
     return { ok: false, reason: `git -c ${key} override is blocked` };
   }
   if (key.startsWith('alias.') && val.startsWith('!')) {
@@ -811,7 +819,20 @@ export function assertSafeGitArgs(args, cwd, allowedRoot) {
       if (action === 'remove' && (hasLongFlag(flagSection, '--force') || hasShortFlag(flagSection, 'f'))) {
         return { ok: false, reason: 'git worktree remove --force is blocked' };
       }
-      for (const target of positionals.slice(1)) {
+      if (action === 'list') {
+        return { ok: true };
+      }
+
+      let pathTargets;
+      if (action === 'add') {
+        pathTargets = positionals[1] !== undefined ? [positionals[1]] : [];
+      } else if (action === 'move') {
+        pathTargets = positionals.slice(1, 3);
+      } else {
+        pathTargets = positionals.slice(1);
+      }
+
+      for (const target of pathTargets) {
         const check = isPathInsideWorktree(target, allowedRoot, effectiveCwd);
         if (!check.ok) {
           return { ok: false, reason: `git worktree target "${target}" escapes allowedRoot` };

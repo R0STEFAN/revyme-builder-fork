@@ -137,16 +137,17 @@ const DANGEROUS_URI_ATTRS = new Set([
   'xlinkhref',
 ]);
 
+function safeFromCodePoint(code: number): string {
+  if (!Number.isFinite(code) || code < 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+    return '';
+  }
+  return String.fromCodePoint(code);
+}
+
 function decodeHtmlEntitiesForUriCheck(raw: string): string {
   return raw
-    .replace(/&#x([0-9a-fA-F]+);?/g, (_, hex) => {
-      const code = Number.parseInt(hex, 16);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
-    })
-    .replace(/&#(\d+);?/g, (_, dec) => {
-      const code = Number.parseInt(dec, 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
-    })
+    .replace(/&#x([0-9a-fA-F]+);?/g, (_, hex) => safeFromCodePoint(Number.parseInt(hex, 16)))
+    .replace(/&#(\d+);?/g, (_, dec) => safeFromCodePoint(Number.parseInt(dec, 10)))
     .replace(/&colon;/gi, ':')
     .replace(/&tab;/gi, '\t')
     .replace(/&newline;/gi, '\n')
@@ -353,8 +354,8 @@ function transformTagAttributes(rawAttrs: string): string {
     }
 
     const lowerName = rawName.toLowerCase();
-    // Strip inline HTML event handlers (case-insensitive, e.g. onclick, onClick, ONCLICK, onError)
-    if (/^on[a-z]+$/.test(lowerName) && (rawValue === null || !rawValue.startsWith('{'))) {
+    // Strip ALL inline HTML/JSX event handlers (case-insensitive, whether quoted, bare, or JSX-brace wrapped)
+    if (/^on[a-z]+$/.test(lowerName)) {
       continue;
     }
 

@@ -31,7 +31,7 @@ const BRIDGE_BACKED_TOOLS = new Set([
   'observe.screenshot',
 ]);
 
-function resolveBridgeUrl(customUrl?: string): string {
+export function resolveBridgeUrl(customUrl?: string): string {
   return (
     customUrl ||
     process.env.REVYME_MCP_BRIDGE_URL ||
@@ -444,7 +444,7 @@ async function postBridgeRpc(
   }
 }
 
-function createBridgeAuditSnapshotService(customUrl?: string) {
+export function createBridgeAuditSnapshotService(customUrl?: string) {
   const bridgeUrl = resolveBridgeUrl(customUrl);
 
   return {
@@ -475,7 +475,7 @@ function createBridgeAuditSnapshotService(customUrl?: string) {
   };
 }
 
-function createBridgeViewportSummaryService(customUrl?: string) {
+export function createBridgeViewportSummaryService(customUrl?: string) {
   const bridgeUrl = resolveBridgeUrl(customUrl);
 
   return {

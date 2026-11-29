@@ -1,14 +1,26 @@
 import { getDefaultStore } from 'jotai';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { projectFS } from '@/code/project/project-fs';
 import {
+  SKETCH_ARTIFACTS_FILE_PATH,
   deleteSketchArtifact,
   forkSketchArtifact,
+  parseSketchArtifactsJson,
   sketchArtifactsAtom,
+  syncSketchArtifactsFromProjectFS,
   upsertSketchArtifact,
 } from './sketch-artifacts-store';
 
 describe('sketch-artifacts-store', () => {
-  beforeEach(() => getDefaultStore().set(sketchArtifactsAtom, []));
+  beforeEach(() => {
+    projectFS.deleteFile(SKETCH_ARTIFACTS_FILE_PATH);
+    getDefaultStore().set(sketchArtifactsAtom, []);
+  });
+
+  afterEach(() => {
+    projectFS.deleteFile(SKETCH_ARTIFACTS_FILE_PATH);
+    getDefaultStore().set(sketchArtifactsAtom, []);
+  });
 
   it('enforces optimistic expectedUpdatedAt CAS and explicit fork/delete', () => {
     const a = {
@@ -46,5 +58,40 @@ describe('sketch-artifacts-store', () => {
       ),
     ).toBe(false);
     expect(forkSketchArtifact('missing', { x: 10, y: 20 })).toBeNull();
+  });
+
+  it('syncs sketchArtifactsAtom from _meta/artifacts.json when present and preserves in-memory state when missing', () => {
+    const inMemory = {
+      id: 'mem-1',
+      title: 'In Memory',
+      html: '<div>Mem</div>',
+      x: 10,
+      y: 20,
+      width: 300,
+      height: 200,
+      updatedAt: 50,
+    };
+    upsertSketchArtifact(inMemory);
+    expect(syncSketchArtifactsFromProjectFS()).toBe(false);
+    expect(getDefaultStore().get(sketchArtifactsAtom)).toEqual([inMemory]);
+
+    const fsArtifact = {
+      id: 'fs-1',
+      title: 'FS Sketch',
+      html: '<section>From ProjectFS</section>',
+      x: 40,
+      y: 80,
+      width: 420,
+      height: 310,
+      updatedAt: 123,
+    };
+    projectFS.writeFile(
+      SKETCH_ARTIFACTS_FILE_PATH,
+      JSON.stringify([fsArtifact, { id: 'bad-entry', title: 42 }]),
+    );
+
+    expect(parseSketchArtifactsJson('not-json')).toEqual([]);
+    expect(syncSketchArtifactsFromProjectFS()).toBe(true);
+    expect(getDefaultStore().get(sketchArtifactsAtom)).toEqual([fsArtifact]);
   });
 });

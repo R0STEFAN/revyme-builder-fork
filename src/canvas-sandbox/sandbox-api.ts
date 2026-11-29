@@ -5,12 +5,13 @@
 // Iframe → parent events: still raw postMessage (high-frequency emit; see SandboxEvent).
 
 import type { ViewportConfig, NodeOverride } from '@/shared/types';
+import type { ViewportFoldPlace, ViewportSummaryItem } from '@/shared/viewport-summary';
 import type { CanvasNode } from '@/code/parsing/parser';
 import type { TextEditFitResult, SerializedNodeMap } from './protocol';
 import type { CaptureSetupState } from './sandbox/visual-settle';
 import type { CodeComponentSourceLoc } from '@/canvas/code-component-runtime';
 
-export type { CaptureSetupState, CodeComponentSourceLoc };
+export type { CaptureSetupState, CodeComponentSourceLoc, ViewportFoldPlace, ViewportSummaryItem };
 
 /** Convenience alias used in RenderInput. NodeOverride lives in shared/types. */
 type NodeLocaleOverride = NodeOverride;
@@ -36,16 +37,6 @@ export interface CornersLike {
 export interface ChildRect {
   id: string;
   rect: RectLike;
-}
-
-export type ViewportFoldPlace = 'in' | 'partly' | 'below' | 'above' | 'aside';
-
-export interface ViewportSummaryItem {
-  nodeId: string | null;
-  role: string;
-  name: string;
-  place: ViewportFoldPlace;
-  box: RectLike;
 }
 
 export interface RenderInput {

@@ -1,10 +1,25 @@
-import type { ViewportFoldPlace } from '@/canvas-sandbox/sandbox-api';
-
 export interface BoxBounds {
   left: number;
   top: number;
   width: number;
   height: number;
+}
+
+export type ViewportFoldPlace = 'in' | 'partly' | 'below' | 'above' | 'aside';
+
+export interface ViewportSummaryBox extends BoxBounds {
+  x?: number;
+  y?: number;
+  right?: number;
+  bottom?: number;
+}
+
+export interface ViewportSummaryItem {
+  nodeId: string | null;
+  role: string;
+  name: string;
+  place: ViewportFoldPlace;
+  box: ViewportSummaryBox;
 }
 
 export interface SemanticElementDescriptor {

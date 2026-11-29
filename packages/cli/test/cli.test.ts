@@ -6,6 +6,8 @@ import os from 'node:os';
 import { runCli } from '../src/main';
 import { AutomationClient } from '../src/client';
 import { loadConfig, saveConfig, sanitizeConfig } from '../src/config';
+import { defaultRegistry } from '@revyme/automation-core';
+import { z } from 'zod';
 
 describe('T05: Revyme CLI Command Line Interface', () => {
   let tmpDir: string;
@@ -382,6 +384,161 @@ describe('T05: Revyme CLI Command Line Interface', () => {
       );
     } finally {
       execute.mockRestore();
+    }
+  });
+
+  it('wires bridge URL (not apiUrl) to screenshot, auditSnapshot, and viewportSummary adapters', async () => {
+    const fetchUrls: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      fetchUrls.push(String(input));
+      return new Response(JSON.stringify({ ok: true, result: { status: 'ready', available: true } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    let capturedAdapters: any;
+    const execute = vi.spyOn(AutomationClient.prototype, 'execute').mockImplementation(async (_scope, _name, _input, opts) => {
+      capturedAdapters = opts?.context?.adapters;
+      return {
+        ok: true,
+        data: {},
+        meta: { commitStatus: 'not_committed', revision: 1 },
+      } as any;
+    });
+
+    const prevBridge = process.env.REVYME_MCP_BRIDGE_URL;
+    process.env.REVYME_MCP_BRIDGE_URL = 'http://127.0.0.1:9099';
+
+    try {
+      const code = await runCli({
+        argv: [
+          'observe.audit',
+          '--project-id', 'test-project',
+          '--branch-id', 'main',
+          '--api', 'http://localhost:3333',
+        ],
+        stdout: () => {},
+      });
+
+      expect(code).toBe(0);
+      expect(capturedAdapters?.screenshotService).toBeDefined();
+      expect(capturedAdapters?.auditSnapshotService).toBeDefined();
+      expect(capturedAdapters?.viewportSummaryService).toBeDefined();
+
+      await capturedAdapters.screenshotService.captureScreenshot({
+        snapshot: {
+          scope: { projectId: 'test-project', branchId: 'main', filePath: 'app/page.client.tsx' },
+          revision: 1,
+          files: new Map([['app/page.client.tsx', 'export default function Page() { return null; }']]),
+        },
+        revision: 1,
+        viewport: 'desktop',
+      });
+      await capturedAdapters.auditSnapshotService.getSnapshot({
+        projectId: 'test-project',
+        branchId: 'main',
+        filePath: 'app/page.client.tsx',
+        revision: 1,
+        viewport: 'desktop',
+      });
+      await capturedAdapters.viewportSummaryService.getViewportSummary({
+        projectId: 'test-project',
+        branchId: 'main',
+        filePath: 'app/page.client.tsx',
+        revision: 1,
+        viewport: 'desktop',
+      });
+
+      expect(fetchUrls).toEqual([
+        'http://127.0.0.1:9099/rpc',
+        'http://127.0.0.1:9099/rpc',
+        'http://127.0.0.1:9099/rpc',
+      ]);
+      expect(fetchUrls.every((u) => !u.includes('3333'))).toBe(true);
+    } finally {
+      if (prevBridge === undefined) delete process.env.REVYME_MCP_BRIDGE_URL;
+      else process.env.REVYME_MCP_BRIDGE_URL = prevBridge;
+      execute.mockRestore();
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('enforces operation scopePolicy (global vs project-bound vs branch-bound) in runCli', async () => {
+    const projectBoundName = 'test.scopePolicyProjectBound';
+    const globalNonMetaName = 'test.scopePolicyGlobalNonMeta';
+    const branchBoundMetaName = 'meta.testScopePolicyBranchBound';
+
+    const makeDummyOp = (name: string, category: string, scopePolicy?: 'global' | 'project-bound' | 'branch-bound') => ({
+      name,
+      description: 'Test op for scopePolicy',
+      category,
+      kind: 'observation' as const,
+      permit: 'read' as const,
+      environment: 'headless' as const,
+      ownerTask: 'T05',
+      ...(scopePolicy ? { scopePolicy } : {}),
+      inputSchema: z.object({}),
+      execute: async () => ({ ok: true }),
+    });
+
+    const getSpy = vi.spyOn(defaultRegistry, 'get').mockImplementation((name: string) => {
+      if (name === projectBoundName) return makeDummyOp(projectBoundName, 'branches', 'project-bound') as any;
+      if (name === globalNonMetaName) return makeDummyOp(globalNonMetaName, 'pages', 'global') as any;
+      if (name === branchBoundMetaName) return makeDummyOp(branchBoundMetaName, 'meta', 'branch-bound') as any;
+      return undefined;
+    });
+    const executeSpy = vi.spyOn(AutomationClient.prototype, 'execute').mockResolvedValue({
+      ok: true,
+      data: {},
+      meta: { commitStatus: 'not_committed', revision: 1 },
+    } as any);
+
+    const origCwd = process.cwd();
+    try {
+      process.chdir(tmpDir);
+
+      // 1. project-bound forces branchId to 'main' even when --branch-id is passed
+      expect(
+        await runCli({
+          argv: [projectBoundName, '--project-id', 'proj-1', '--branch-id', 'feat-branch'],
+          stdout: () => {},
+        }),
+      ).toBe(0);
+      expect(executeSpy).toHaveBeenLastCalledWith(
+        { projectId: 'proj-1', branchId: 'main' },
+        projectBoundName,
+        {},
+        expect.any(Object),
+      );
+
+      // 2. global non-meta op succeeds without projectId
+      expect(
+        await runCli({
+          argv: [globalNonMetaName],
+          stdout: () => {},
+        }),
+      ).toBe(0);
+      expect(executeSpy).toHaveBeenLastCalledWith(
+        { projectId: 'meta-project', branchId: 'main' },
+        globalNonMetaName,
+        {},
+        expect.any(Object),
+      );
+
+      // 3. branch-bound meta op requires projectId even though category === 'meta'
+      const errors: string[] = [];
+      expect(
+        await runCli({
+          argv: [branchBoundMetaName],
+          stderr: (msg) => errors.push(msg),
+        }),
+      ).toBe(1);
+      expect(JSON.parse(errors.join('')).error.code).toBe('MISSING_PROJECT_ID');
+    } finally {
+      process.chdir(origCwd);
+      executeSpy.mockRestore();
+      getSpy.mockRestore();
     }
   });
 });

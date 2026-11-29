@@ -49,6 +49,9 @@ describe('assertSafeGitArgs', () => {
       ['-C', '.', 'status'],
       ['-c', 'user.name=Revyme', 'commit', '-m', 'ok'],
       ['--no-pager', 'log', '--oneline'],
+      ['worktree', 'list'],
+      ['worktree', 'add', `${root}/proj-1/feat-wt`, 'main'],
+      ['worktree', 'add', '-b', 'feat-branch', `${root}/proj-1/feat-wt-2`, 'main'],
     ]) {
       expect(assertSafeGitArgs(safeArgs, worktree, root)).toEqual({ ok: true });
     }
@@ -101,9 +104,19 @@ describe('assertSafeGitArgs', () => {
       ['--config-env=alias.x=FOO', 'x'],
       ['--config-env', 'clean.requireForce=MY_VAR', 'clean'],
       ['--config-env=core.hooksPath=HOOKS', 'status'],
+      ['-c', 'core.sshCommand=id', 'fetch'],
+      ['-c', 'core.pager=sh -c id', 'log'],
+      ['-c', 'diff.external=sh', 'diff'],
+      ['-c', 'core.gitProxy=sh', 'fetch'],
+      ['--config-env=core.sshCommand=SSH_CMD', 'fetch'],
+      ['--config-env=core.pager=PAGER_CMD', 'log'],
+      ['--config-env=diff.external=DIFF_CMD', 'diff'],
+      ['--config-env=core.gitProxy=PROXY_CMD', 'fetch'],
       ['worktree', 'add', '//outside/wt'],
+      ['worktree', 'add', '/outside/wt', 'main'],
       ['worktree', 'add', '--orphan', '/outside/wt'],
       ['worktree', 'add', '--', '/outside/wt'],
+      ['worktree', 'move', `${root}/proj-1/feat-wt`, '/outside/wt'],
       ['worktree', 'remove', '--', '/outside/wt'],
     ]) {
       const res = assertSafeGitArgs(blockedArgs, worktree, root);
