@@ -11,6 +11,7 @@ import { activeFilePathAtom } from '@/code/project/active-file-store';
 import { projectVersionAtom } from '@/code/project/project-fs';
 import { codeAtom, selectedIdsAtom } from '@/code/stores/store';
 import { interactingViewportIdAtom } from '@/code/stores/viewport-store';
+import { canvasEditPillAtom, clearCanvasPresence, workingFramesAtom } from '@/code/stores/agent-canvas-presence-store';
 import { resetReadTracker } from './read-tracker';
 import * as renderWait from '@/ai/agent/tools/wait-for-render';
 import * as canvasBridge from '@/canvas/canvas-bridge';
@@ -1621,6 +1622,84 @@ describe('observeViewportSummary', () => {
       expect(unmeasuredRes.epoch.withRect).toBe(0);
       expect(unmeasuredRes.items).toEqual([]);
     } finally {
+      window.history.pushState({}, '', previousPath);
+    }
+  });
+});
+
+describe('bridgeHandlers agent canvas presence', () => {
+  beforeEach(() => {
+    resetProjectFS(new Map([[PAGE_PATH, PAGE]]));
+    getDefaultStore().set(activeFilePathAtom, PAGE_PATH);
+    clearCanvasPresence();
+  });
+
+  afterEach(() => {
+    agentRunEnd({});
+    clearCanvasPresence();
+    vi.restoreAllMocks();
+  });
+
+  it('tracks working frames and CanvasEditPill across agent.run_start, agent.tool, agent.run_end, and agent.abort', async () => {
+    const store = getDefaultStore();
+    const { runId } = await bridgeHandlers['agent.run_start']({ request: 'Update root padding' }) as any;
+    expect(store.get(workingFramesAtom)).toHaveLength(1);
+    expect(store.get(canvasEditPillAtom)).toMatchObject({
+      runId,
+      phase: 'working',
+      instruction: 'Update root padding',
+    });
+
+    await bridgeHandlers['agent.tool']({ name: 'get_node_tree', input: { node_id: 'root' } });
+    expect(store.get(canvasEditPillAtom)?.targetNodeIds).toEqual(['root']);
+
+    await bridgeHandlers['agent.run_end']({ runId, summary: 'Padding updated.' });
+    expect(store.get(workingFramesAtom)).toHaveLength(0);
+    expect(store.get(canvasEditPillAtom)).toMatchObject({
+      runId,
+      phase: 'done',
+      instruction: 'Padding updated.',
+    });
+
+    const aborted = await bridgeHandlers['agent.run_start']({ request: 'Abort test' }) as any;
+    expect(store.get(workingFramesAtom)).toHaveLength(1);
+    await bridgeHandlers['agent.abort']({});
+    expect(store.get(workingFramesAtom)).toHaveLength(0);
+    expect(store.get(canvasEditPillAtom)).toMatchObject({
+      runId: aborted.runId,
+      phase: 'failed',
+      waitingOn: 'Run aborted',
+    });
+  });
+
+  it('clears working frames and transitions pill to done on projectSnapshotChanged commit', async () => {
+    const previousPath = window.location.pathname;
+    window.history.pushState({}, '', '/builder/snapshot-presence-test');
+    setLoadedRevision(5);
+    const store = getDefaultStore();
+    store.set(saveStatusAtom, 'saved');
+    const loadProject = vi.spyOn(backend, 'loadProject').mockImplementation(async () => {
+      setLoadedRevision(6);
+      return { format: 'revyme-v1', files: { [PAGE_PATH]: PAGE } };
+    });
+
+    try {
+      const { runId } = await bridgeHandlers['agent.run_start']({ request: 'External commit' }) as any;
+      expect(store.get(workingFramesAtom)).toHaveLength(1);
+
+      const res = await bridgeHandlers.projectSnapshotChanged({
+        projectId: 'snapshot-presence-test',
+        branchId: 'main',
+        baseRevision: 5,
+        revision: 6,
+        changedFiles: [PAGE_PATH],
+      }) as any;
+
+      expect(res).toMatchObject({ applied: true, revision: 6 });
+      expect(store.get(workingFramesAtom)).toHaveLength(0);
+      expect(store.get(canvasEditPillAtom)).toMatchObject({ runId, phase: 'done' });
+    } finally {
+      loadProject.mockRestore();
       window.history.pushState({}, '', previousPath);
     }
   });

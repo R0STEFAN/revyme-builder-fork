@@ -28,6 +28,15 @@ import {
 import {
   activeAgentChatIdAtom, loadedAgentChatIdAtom, resolveAgentChatId, newAgentChatId, getAgentChat, saveAgentChat,
 } from '@/code/stores/agent-chats-store';
+import {
+  beginCanvasRunPresence,
+  clearWorkingFrames,
+  collectChangedNodeIds,
+  endCanvasRunPresence,
+  resumeWorkingFrames,
+  stepCanvasRunTool,
+} from '@/code/stores/agent-canvas-presence-store';
+import { interactingViewportIdAtom } from '@/code/stores/viewport-store';
 import { projectVersionAtom } from '@/code/project/project-fs';
 import { turnsFromStored, storedFromTurns } from './transcript-io';
 import { countFor } from './activity';
@@ -36,8 +45,22 @@ import { trace } from '@/shared/debug-trace';
 
 const store = getDefaultStore();
 
+function activeFrameKey(): string {
+  try {
+    return store.get(interactingViewportIdAtom) || 'desktop';
+  } catch {
+    return 'desktop';
+  }
+}
+
 /** The run being mirrored — module state, like the chat's own run handle. */
-let mirror: { runId: string; tools: AgentToolEntry[]; blocks: AgentBlock[]; byId: Map<string, AgentToolEntry> } | null = null;
+let mirror: {
+  runId: string;
+  instruction: string;
+  tools: AgentToolEntry[];
+  blocks: AgentBlock[];
+  byId: Map<string, AgentToolEntry>;
+} | null = null;
 
 /** The chat the work lands in: the open one, loaded if the panel never
  *  loaded it this session, or a fresh one when there is none. */
@@ -75,7 +98,8 @@ export const externalRunMirror: ExternalRunObserver = {
   begin({ runId, request, client }) {
     const via = clientLabel(client);
     openChatForWork();
-    const ask: AgentTurn = { role: 'user', text: request?.trim() || `Work asked for in ${via}`, via };
+    const instruction = request?.trim() || `Work asked for in ${via}`;
+    const ask: AgentTurn = { role: 'user', text: instruction, via };
     store.set(agentConversationAtom, (c) => [...c, ask]);
     store.set(agentStreamAtom, '');
     store.set(agentToolsAtom, []);
@@ -84,7 +108,8 @@ export const externalRunMirror: ExternalRunObserver = {
     store.set(agentChangedFilesAtom, []);
     store.set(agentErrorAtom, null);
     store.set(agentStatusAtom, 'running');
-    mirror = { runId, tools: [], blocks: [], byId: new Map() };
+    mirror = { runId, instruction, tools: [], blocks: [], byId: new Map() };
+    beginCanvasRunPresence(runId, instruction, activeFrameKey());
     trace.action('agent-external-run:begin', { runId, via });
   },
 
@@ -97,6 +122,7 @@ export const externalRunMirror: ExternalRunObserver = {
     if (last?.kind === 'tools') last.tools.push(entry);
     else mirror.blocks.push({ kind: 'tools', tools: [entry] });
     publish();
+    stepCanvasRunTool(mirror.runId, name, input, activeFrameKey());
   },
 
   toolEnd({ id, ok, content, image, ms }) {
@@ -107,6 +133,9 @@ export const externalRunMirror: ExternalRunObserver = {
     if (!ok) entry.detail = humanizeFailure(content);
     if (image) entry.image = image;
     publish();
+    if (entry.name === 'waiting_on' && ok) {
+      resumeWorkingFrames();
+    }
     // A tool landed — refresh every panel that reads the project (as the chat does).
     store.set(projectVersionAtom, (v) => v + 1);
   },
@@ -132,6 +161,18 @@ export const externalRunMirror: ExternalRunObserver = {
     store.set(agentBlocksAtom, []);
     store.set(agentStatusAtom, 'idle');
     store.set(projectVersionAtom, (v) => v + 1);
+
+    if (run) {
+      endCanvasRunPresence(runId, {
+        stopped,
+        summary,
+        targetNodeIds: collectChangedNodeIds(changes as AgentChangedFile[]),
+      });
+    } else {
+      clearWorkingFrames();
+      resumeWorkingFrames();
+    }
+
     // Saved HERE, not only by the panel's effect: the panel may be closed.
     const chatId = store.get(activeAgentChatIdAtom);
     if (chatId && store.get(loadedAgentChatIdAtom) === chatId) saveAgentChat(chatId, storedFromTurns(conversation));

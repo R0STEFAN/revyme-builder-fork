@@ -1,6 +1,7 @@
 // mcp-reference.ts — Helpers to build and format element reference metadata for MCP AI agents.
 import type { CanvasNode } from '@/code/parsing/parser';
 import { isComponentFilePath } from '@/code/project/active-file-store';
+import type { AgentAttachedNode } from '@/code/stores/agent-chat-store';
 import { sanitizeTracePayload, sanitizeUrlAttribute } from '@/shared/evidence-sanitize';
 
 /** Subset of computed CSS properties useful to an AI agent when inline styles
@@ -379,6 +380,31 @@ export function buildMcpReference(opts: BuildMcpReferenceOptions): McpReference 
   }
 
   return res;
+}
+
+/** Converts an McpReference into an AgentAttachedNode payload for the chat composer. */
+export function toAgentAttachedNode(ref: McpReference, fallbackNodeId = 'root'): AgentAttachedNode {
+  return {
+    filePath: ref.filePath,
+    nodeId: ref.nodeId || fallbackNodeId,
+    ...(ref.name !== undefined ? { name: ref.name } : {}),
+    ...(ref.type !== undefined ? { type: ref.type } : {}),
+    ...(ref.textContent !== undefined ? { textContent: ref.textContent } : {}),
+    ...(ref.variant !== undefined ? { variant: ref.variant } : {}),
+    ...(ref.viewport !== undefined ? { viewport: ref.viewport } : {}),
+    ...(ref.branch !== undefined ? { branch: ref.branch } : {}),
+    ...(ref.parentId !== undefined ? { parentId: ref.parentId } : {}),
+    ...(ref.componentFile !== undefined ? { componentFile: ref.componentFile } : {}),
+    ...(ref.insideComponentInstance ? { insideComponentInstance: true } : {}),
+    ...(ref.isComponentRoot ? { isComponentRoot: true } : {}),
+    ...(ref.isMotionElement ? { isMotionElement: true } : {}),
+    ...(ref.rect ? { rect: ref.rect } : {}),
+    ...(ref.styles ? { styles: ref.styles } : {}),
+    ...(ref.computed ? { computed: ref.computed } : {}),
+    ...(ref.bindings ? { bindings: ref.bindings } : {}),
+    ...(ref.children ? { children: ref.children } : {}),
+    ...(ref.childrenTotal !== undefined ? { childrenTotal: ref.childrenTotal } : {}),
+  };
 }
 
 /** Formats MCP reference metadata as pretty-printed JSON */

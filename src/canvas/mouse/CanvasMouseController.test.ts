@@ -32,6 +32,8 @@ vi.mock('@/canvas/node-ops', () => ({
   getViewportPrefix: vi.fn((vpId: string) => (vpId ? vpId + '-' : '')),
   getActiveFilePath: vi.fn(() => 'app/page.tsx'),
   createNode: vi.fn(() => document.createElement('div')),
+  findNodeRect: vi.fn(() => null),
+  findNodeComputedStyles: vi.fn(() => ({})),
 }));
 
 vi.mock('@/canvas/commands', () => ({
@@ -145,6 +147,7 @@ import {
 import { codeAtom } from '@/code/stores/store';
 import { activeFilePathAtom } from '@/code/project/active-file-store';
 import { leftPanelAtom } from '@/code/stores/left-panel-store';
+import { agentAttachedNodeAtom } from '@/code/stores/agent-chat-store';
 import { projectFS } from '@/code/project/project-fs';
 import { CanvasMouseController } from './CanvasMouseController';
 
@@ -581,5 +584,83 @@ describe('CanvasMouseController — CMS-bound text double-click', () => {
       expect(opts.setLeftPanel).not.toHaveBeenCalled();
       expect(store.get(leftPanelAtom)).toBe('layers');
     });
+  });
+});
+
+describe('CanvasMouseController — Alt+Click vs Alt+Drag', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(redirectLayoutNodeToViewport).mockReturnValue(null);
+    vi.mocked(redirectToComponentInstance).mockImplementation((id: string) => id);
+    vi.mocked(redirectToFitTextWrapper).mockReturnValue(null);
+  });
+
+  test('Alt+Click without drag attaches clicked node to agentAttachedNodeAtom and preserves vibe panel', () => {
+    const { controller, store, opts } = makeController();
+    store.set(activeFilePathAtom, 'app/page.client.tsx');
+    store.set(leftPanelAtom, 'vibe');
+    store.set(nodesAtom, new Map([
+      ['root', { id: 'root', parentId: null, type: 'div', children: ['cta-btn'], styles: {}, name: 'Root' }],
+      ['cta-btn', { id: 'cta-btn', parentId: 'root', type: 'button', children: [], styles: { color: '#fff' }, name: 'CTA Button', textContent: 'Get Started' }],
+    ]) as any);
+
+    const downEvent = makeMouseEvent({ button: 0, altKey: true, clientX: 120, clientY: 180 });
+    controller.handleNodeMouseDown('cta-btn', downEvent, 'desktop');
+
+    // Alt+Drag pending must still arm on mousedown so Alt+Drag duplication works if user drags.
+    expect(opts.dragCoordinatorRef.current.startPending).toHaveBeenCalledWith('cta-btn', downEvent, 'desktop-');
+    expect(store.get(agentAttachedNodeAtom)).toBeNull();
+    expect(store.get(leftPanelAtom)).toBe('vibe');
+
+    opts.dragCoordinatorRef.current.isDragging = false;
+    opts.dragCoordinatorRef.current.isPending = true;
+    controller.handleMouseUp(makeMouseEvent({ type: 'mouseup', button: 0, altKey: true, clientX: 121, clientY: 181 }));
+
+    expect(store.get(agentAttachedNodeAtom)).toMatchObject({
+      filePath: 'app/page.client.tsx',
+      nodeId: 'cta-btn',
+      name: 'CTA Button',
+      type: 'button',
+      textContent: 'Get Started',
+      viewport: 'desktop',
+    });
+  });
+
+  test('Alt+Drag does NOT attach to agentAttachedNodeAtom when drag occurred or pointer moved past threshold', () => {
+    const { controller, store, opts } = makeController();
+    store.set(activeFilePathAtom, 'app/page.client.tsx');
+    store.set(nodesAtom, new Map([
+      ['root', { id: 'root', parentId: null, type: 'div', children: ['card-1'], styles: {}, name: 'Root' }],
+      ['card-1', { id: 'card-1', parentId: 'root', type: 'div', children: [], styles: {}, name: 'Card' }],
+    ]) as any);
+
+    // Case 1: DragCoordinator reports isDragging === true
+    controller.handleNodeMouseDown('card-1', makeMouseEvent({ button: 0, altKey: true, clientX: 100, clientY: 100 }), 'desktop');
+    opts.dragCoordinatorRef.current.isDragging = true;
+    controller.handleMouseUp(makeMouseEvent({ type: 'mouseup', button: 0, altKey: true, clientX: 100, clientY: 100 }));
+    expect(store.get(agentAttachedNodeAtom)).toBeNull();
+
+    // Case 2: Mouse moved past drag threshold even if dragged back or coordinator already reset
+    opts.dragCoordinatorRef.current.isDragging = false;
+    controller.handleNodeMouseDown('card-1', makeMouseEvent({ button: 0, altKey: true, clientX: 100, clientY: 100 }), 'desktop');
+    controller.handleMouseMove(makeMouseEvent({ clientX: 140, clientY: 100 }));
+    controller.handleMouseUp(makeMouseEvent({ type: 'mouseup', button: 0, altKey: true, clientX: 100, clientY: 100 }));
+    expect(store.get(agentAttachedNodeAtom)).toBeNull();
+  });
+
+  test('Shift+Alt+Click or Cmd+Alt+Click does not trigger Alt+Click attachment', () => {
+    const { controller, store } = makeController();
+    store.set(nodesAtom, new Map([
+      ['root', { id: 'root', parentId: null, type: 'div', children: ['card-1'], styles: {}, name: 'Root' }],
+      ['card-1', { id: 'card-1', parentId: 'root', type: 'div', children: [], styles: {}, name: 'Card' }],
+    ]) as any);
+
+    controller.handleNodeMouseDown('card-1', makeMouseEvent({ button: 0, altKey: true, shiftKey: true, clientX: 100, clientY: 100 }), 'desktop');
+    controller.handleMouseUp(makeMouseEvent({ type: 'mouseup', button: 0, altKey: true, shiftKey: true, clientX: 100, clientY: 100 }));
+    expect(store.get(agentAttachedNodeAtom)).toBeNull();
+
+    controller.handleNodeMouseDown('card-1', makeMouseEvent({ button: 0, altKey: true, metaKey: true, clientX: 100, clientY: 100 }), 'desktop');
+    controller.handleMouseUp(makeMouseEvent({ type: 'mouseup', button: 0, altKey: true, metaKey: true, clientX: 100, clientY: 100 }));
+    expect(store.get(agentAttachedNodeAtom)).toBeNull();
   });
 });

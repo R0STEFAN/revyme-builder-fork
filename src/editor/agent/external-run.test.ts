@@ -19,6 +19,7 @@ import { activeFilePathAtom } from '@/code/project/active-file-store';
 import { setActiveFilePath, syncQueueCode, initMutationQueue } from '@/code/mutation/mutation-queue';
 import { agentStatusAtom, agentConversationAtom, agentToolsAtom } from '@/code/stores/agent-chat-store';
 import { activeAgentChatIdAtom, loadedAgentChatIdAtom, getAgentChat } from '@/code/stores/agent-chats-store';
+import { canvasEditPillAtom, clearCanvasPresence, workingFramesAtom } from '@/code/stores/agent-canvas-presence-store';
 
 const PAGE = `export default function Page() {
   return (<div data-id="root" style={{ display: 'flex' }}>
@@ -39,8 +40,9 @@ beforeEach(() => {
   store.set(loadedAgentChatIdAtom, undefined);
   store.set(agentConversationAtom, []);
   store.set(agentStatusAtom, 'idle');
+  clearCanvasPresence();
 });
-afterEach(() => { agentRunEnd({}); vi.useRealTimers(); });
+afterEach(() => { agentRunEnd({}); clearCanvasPresence(); vi.useRealTimers(); });
 
 describe('an MCP run in the editor', () => {
   it('locks the branch (editor read-only) for the whole run, and releases it at finish', async () => {
@@ -164,5 +166,39 @@ export default withResponsiveProps(TestCard);
     expect(isBranchLocked(MAIN_BRANCH_ID)).toBe(true);
     vi.advanceTimersByTime(30_000);
     expect(isBranchLocked(MAIN_BRANCH_ID)).toBe(false);
+  });
+
+  it('updates WorkingFrames and CanvasEditPill across begin, tool calls, end, and stop', async () => {
+    const { runId } = agentRunStart({ source: 'mcp', request: 'Style the hero title', client: 'claude-code' });
+    expect(store.get(workingFramesAtom)).toHaveLength(1);
+    expect(store.get(workingFramesAtom)[0]).toMatchObject({ frameKey: 'desktop', label: 'Style the hero title' });
+    expect(store.get(canvasEditPillAtom)).toMatchObject({
+      runId,
+      phase: 'working',
+      instruction: 'Style the hero title',
+      targetNodeIds: [],
+    });
+
+    await agentToolCall({ name: 'set_styles', input: { node_id: 'title', styles: { color: 'blue' } } });
+    expect(store.get(canvasEditPillAtom)?.targetNodeIds).toEqual(['title']);
+
+    agentRunEnd({ summary: 'Styled the hero title.' });
+    expect(store.get(workingFramesAtom)).toHaveLength(0);
+    expect(store.get(canvasEditPillAtom)).toMatchObject({
+      runId,
+      phase: 'done',
+      instruction: 'Styled the hero title.',
+      targetNodeIds: ['title'],
+    });
+
+    const stoppedRun = agentRunStart({ source: 'mcp', request: 'Redesign footer', client: 'claude-code' });
+    expect(store.get(workingFramesAtom)).toHaveLength(1);
+    expect(stopExternalRun()).toBe(true);
+    expect(store.get(workingFramesAtom)).toHaveLength(0);
+    expect(store.get(canvasEditPillAtom)).toMatchObject({
+      runId: stoppedRun.runId,
+      phase: 'failed',
+      waitingOn: 'Stopped from the editor.',
+    });
   });
 });

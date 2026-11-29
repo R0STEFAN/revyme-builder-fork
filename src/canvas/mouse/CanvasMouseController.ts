@@ -27,9 +27,11 @@ import {
   componentToolRevealAtom,
 } from '@/code/stores/store';
 import {
+  activeFilePathAtom,
   isComponentFilePath,
   isMasterFilePath,
 } from '@/code/project/active-file-store';
+import { agentAttachedNodeAtom, type AgentAttachedNode } from '@/code/stores/agent-chat-store';
 import { projectFS } from '@/code/project/project-fs';
 import { parseVariantConfig } from '@/code/variants/variant-config';
 import {
@@ -136,12 +138,13 @@ import { suppressSelectionBox } from '../selection/SelectionBox';
 import { enterComponentFile } from '../component-navigation';
 import { getPageTemplate, listTemplates } from '@/code/project/template-ops';
 import { generateNodeId } from '@/shared/id-utils';
-import { createNode, getContentRoot, findNodeRect, clearBridgeReadCaches, findFitInnerTextId } from '../node-ops';
+import { createNode, getContentRoot, findNodeRect, findNodeComputedStyles, clearBridgeReadCaches, findFitInnerTextId } from '../node-ops';
+import { buildMcpReference, toAgentAttachedNode } from '../ui/mcp-reference';
 import { zoomToFit, zoomToFitSelection, zoomToFitCanvasBounds, transformManager, cameraStash } from '@/canvas/transform';
 import { parseCanvasConfig } from '@/code/project/canvas-config';
 import { queueMutation, flushNow } from '@/code/mutation/mutation-queue';
 import { isFrameTag } from '@/shared/constants';
-import { DOUBLE_CLICK_THRESHOLD, ZERO_WIDTH_SPACE } from '@/shared/constants';
+import { DOUBLE_CLICK_THRESHOLD, MIN_DRAG_DISTANCE, ZERO_WIDTH_SPACE } from '@/shared/constants';
 
 // Max mouse movement (screen px) between two clicks for them to count as
 // a double-click. OS-level dbl-click typically allows ~4 px of jitter; we
@@ -199,6 +202,9 @@ export class CanvasMouseController {
    *  to the ancestor (group drag); if the pointer never moves, mouseup selects
    *  this child instead. Null when the press wasn't that case. */
   private pendingMultiSelectChild: string | null = null;
+  /** Alt+Click candidate captured on mousedown so Alt+Drag duplication still runs
+   *  when the pointer moves, while a stationary Alt+Click attaches the node to chat. */
+  private pendingAltClick: { nodeId: string; vpId: string | null | undefined; x: number; y: number } | null = null;
   ghostClickHandled = false;
 
   // Cleanup functions for event listeners
@@ -436,6 +442,24 @@ export class CanvasMouseController {
     this.opts.setHoveredNodeId(ghostSuffixed);
   }
 
+  private buildAttachedNode(nodeId: string, vpId: string | null | undefined): AgentAttachedNode {
+    const nodes = this.store.get(nodesAtom);
+    const activeFilePath = this.store.get(activeFilePathAtom) || getActiveFilePath();
+    const effectiveVpId = vpId || this.store.get(interactingViewportIdAtom) || 'desktop';
+    const ref = buildMcpReference({
+      activeFilePath,
+      targetNodeId: nodeId,
+      selectedIds: [nodeId],
+      nodes,
+      activeVariant: isComponentFilePath(activeFilePath) ? effectiveVpId : undefined,
+      interactingViewportId: effectiveVpId,
+      branchId: projectFS.getActiveBranchId(),
+      getRect: (id) => (typeof findNodeRect === 'function' ? findNodeRect(id, effectiveVpId) : null),
+      getComputedStyles: (id, props) => (typeof findNodeComputedStyles === 'function' ? findNodeComputedStyles(id, effectiveVpId, [...props]) : {}),
+    });
+    return toAgentAttachedNode(ref, nodeId);
+  }
+
   /** Called from the canvas container's onMouseMove React handler */
   handleMouseMove(e: MouseEvent): void {
     // A modal is open → freeze canvas hover/drag tracking too (no hover highlight behind the modal).
@@ -451,6 +475,15 @@ export class CanvasMouseController {
       this.opts.dragCoordinatorRef.current?.handleMouseMove(e);
     }
 
+    if (
+      this.pendingAltClick &&
+      (this.opts.dragCoordinatorRef.current?.isDragging ||
+        Math.abs(e.clientX - this.pendingAltClick.x) >= MIN_DRAG_DISTANCE ||
+        Math.abs(e.clientY - this.pendingAltClick.y) >= MIN_DRAG_DISTANCE)
+    ) {
+      this.pendingAltClick = null;
+    }
+
     // Hover tracking — hit test from cached rects (viewport-aware). Stash the
     // position so a Ctrl/Cmd key change can re-run the hover at the same spot
     // (direct-select UP preview when the user presses Cmd without moving).
@@ -462,7 +495,11 @@ export class CanvasMouseController {
   /** Called from the canvas container's onMouseUp and onMouseLeave React handlers */
   handleMouseUp(e: MouseEvent): void {
     // Don't run the empty-canvas deselect on a mouseup that belongs to a modal/popup interaction.
-    if (document.querySelector('[data-modal-root]')) { this.emptyCanvasClick = false; return; }
+    if (document.querySelector('[data-modal-root]')) {
+      this.emptyCanvasClick = false;
+      this.pendingAltClick = null;
+      return;
+    }
     trace.action('canvas:mouseup', { button: e.button, wasPanning: isPanning() });
     handleHandToolUp();
     handleSpacePanUp();
@@ -497,6 +534,27 @@ export class CanvasMouseController {
     }
     this.pendingMultiSelectChild = null;
 
+    const pendingAlt = this.pendingAltClick;
+    this.pendingAltClick = null;
+    const movedEnoughToDrag = pendingAlt
+      ? (Math.abs(e.clientX - pendingAlt.x) >= MIN_DRAG_DISTANCE || Math.abs(e.clientY - pendingAlt.y) >= MIN_DRAG_DISTANCE)
+      : false;
+    if (
+      pendingAlt &&
+      e.type !== 'mouseleave' &&
+      !didActuallyDrag &&
+      !movedEnoughToDrag &&
+      !this.opts.canvasInteractingValRef.current
+    ) {
+      const attached = this.buildAttachedNode(pendingAlt.nodeId, pendingAlt.vpId);
+      this.store.set(agentAttachedNodeAtom, attached);
+      trace.action('canvas:alt-click-attach-node', {
+        nodeId: attached.nodeId,
+        filePath: attached.filePath,
+        viewport: attached.viewport,
+      });
+    }
+
     this.emptyCanvasClick = false;
   }
 
@@ -511,6 +569,7 @@ export class CanvasMouseController {
 
   /** Shared node mousedown handler — used by ALL elements (Renderer-created and imperative-created). */
   handleNodeMouseDown(nodeId: string, e: MouseEvent, vpIdOverride?: string): void {
+    this.pendingAltClick = null;
     // Commit a half-typed panel input before this changes the selection — the
     // in-iframe node mousedown arrives through the bridge, so it does NOT pass
     // through `handleMouseDown`'s call. Same reason; see
@@ -518,9 +577,10 @@ export class CanvasMouseController {
     commitFocusedPanelInput();
 
     // If the left panel is anywhere other than Layers, switch to 'layers' so
-    // the clicked element is immediately visible in the tree.
+    // the clicked element is immediately visible in the tree. Keep 'vibe' open
+    // when Alt+Clicking to attach an element directly to the agent chat.
     const currentPanel = this.store.get(leftPanelAtom);
-    if (currentPanel !== 'layers') {
+    if (currentPanel !== 'layers' && !(e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && currentPanel === 'vibe')) {
       this.opts.setLeftPanel('layers');
       this.store.set(leftPanelAtom, 'layers');
       trace.action('canvas:auto-switch-to-layers', { from: currentPanel, nodeId });
@@ -1574,6 +1634,17 @@ export class CanvasMouseController {
         }
       }
 
+      // Record Alt+Click candidate (non-drag) before starting drag pending so
+      // Alt+Drag duplication still initiates normally if pointer moves.
+      if (e.button === 0 && e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+        this.pendingAltClick = {
+          nodeId: this.pendingMultiSelectChild ?? redirected,
+          vpId,
+          x: e.clientX,
+          y: e.clientY,
+        };
+      }
+
       // Start drag pending BEFORE triggering selection re-renders.
       this.opts.dragCoordinatorRef.current?.startPending(redirected, e, getViewportPrefix(vpId));
 
@@ -1758,6 +1829,7 @@ export class CanvasMouseController {
       }
 
       // Clicked empty canvas — deselect, exit any edit mode (shape / group)
+      this.pendingAltClick = null;
       this.emptyCanvasClick = true;
       const editId = this.store.get(shapeEditingIdAtom);
       this.opts.setShapeEditingId(null);
@@ -1768,6 +1840,7 @@ export class CanvasMouseController {
   }
 
   dispose(): void {
+    this.pendingAltClick = null;
     this._removeReplicaListener?.();
     this._removeSetInteractingVpListener?.();
     this._removeGhostDomListener?.();

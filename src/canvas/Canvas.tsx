@@ -79,6 +79,7 @@ import SelectionBox, { marqueeSelectionSig } from './selection/SelectionBox';
 import CodeComponentHost from './CodeComponentHost';
 import ContextMenu from './ui/ContextMenu';
 import { AgentCommentPopover } from './ui/AgentCommentPopover';
+import { CanvasEditPill } from './ui/CanvasEditPill';
 import ComponentBreadcrumb from './ui/ComponentBreadcrumb';
 import SlugPageBreadcrumb from './ui/SlugPageBreadcrumb';
 import DynamicRouteToolbar from './ui/DynamicRouteToolbar';
@@ -1583,6 +1584,9 @@ export default function Canvas() {
 
       {/* Agent comment popover */}
       <AgentCommentPopover />
+
+      {/* Live agent canvas edit status pill */}
+      <CanvasEditPill />
 
       {/* Live Code component renderer */}
       <CodeComponentHost />

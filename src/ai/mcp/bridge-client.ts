@@ -45,7 +45,16 @@ import { isCodeComponentSource } from '@/code/oracle/checks/shared';
 import { settleObservation, waitForRender } from '@/ai/agent/tools/wait-for-render';
 import { collectEpochSnapshot, observationStatusWithEpoch } from '@/ai/agent/tools/observation-epoch';
 import { RENDERED_STYLE_PROPS } from '@/ai/agent/tools/design-audit';
-import { getViewportWidths } from '@/code/stores/viewport-store';
+import { getViewportWidths, interactingViewportIdAtom } from '@/code/stores/viewport-store';
+import {
+  beginCanvasRunPresence,
+  canvasEditPillAtom,
+  clearWorkingFrames,
+  collectChangedNodeIds,
+  endCanvasRunPresence,
+  resumeWorkingFrames,
+  stepCanvasRunTool,
+} from '@/code/stores/agent-canvas-presence-store';
 import { getCanvasBridge } from '@/canvas/canvas-bridge';
 import { findNodeRect, getRectInViewportSpace, getViewportPrefix } from '@/canvas/node-ops';
 import { getI18nConfig, addLocale } from '@/code/project/locale-ops';
@@ -93,7 +102,7 @@ import { executeCmsTool } from '@/ai/cms-agent/cms-tool-executors';
 import type { PresetToken } from '@/shared/types';
 import { validateDimensionPresetTokenWrite } from '@/shared/dimension-presets';
 import { gateTurnFiles, commitTurnFiles, formatBounce, type TurnFile } from '@/code/oracle/gate';
-import { agentToolManifest, agentToolCall, agentRunStart, agentRunEnd, agentRunAbort, agentContext, attributeBridgeCall } from '@/ai/agent/bridge-tools';
+import { agentToolManifest, agentToolCall, agentRunStart, agentRunEnd, agentRunAbort, agentContext, attributeBridgeCall, isExternalRunActive } from '@/ai/agent/bridge-tools';
 import { projectNodeTree, resolveViewportArgs } from '@/ai/agent/tools/read';
 import { creditRead, checkStaleWrites } from './read-tracker';
 import { shareComponent } from '@/cloud/components/component-share';
@@ -212,6 +221,19 @@ export const bridgeHandlers: Record<string, BridgeHandler> = {
     store.set(projectVersionAtom, (version) => version + 1);
     const appliedRevision = loadedRevision ?? params.revision;
     setLoadedRevision(appliedRevision);
+    clearWorkingFrames();
+    resumeWorkingFrames();
+    const existingPill = store.get(canvasEditPillAtom);
+    if (existingPill && (existingPill.phase === 'working' || existingPill.phase === 'waiting')) {
+      store.set(canvasEditPillAtom, { ...existingPill, phase: 'done', waitingOn: undefined });
+    } else if ((params.changedFiles?.length ?? 0) > 0) {
+      store.set(canvasEditPillAtom, {
+        runId: `snapshot-${appliedRevision}`,
+        phase: 'done',
+        instruction: `Updated ${params.changedFiles!.length} file${params.changedFiles!.length === 1 ? '' : 's'}`,
+        targetNodeIds: [],
+      });
+    }
     trace.action('mcp-bridge:project-snapshot-applied', {
       projectId,
       branchId,
@@ -1851,11 +1873,76 @@ export const bridgeHandlers: Record<string, BridgeHandler> = {
   // What the chat sends at the start of a turn (context block + surface), for
   // an external agent's begin_work — see bridge-tools agentContext.
   'agent.context': async () => agentContext(),
-  'agent.run_start': async (params: any) => agentRunStart(params ?? {}),
-  'agent.tool': async (params: any) => agentToolCall(params ?? {}),
-  'agent.run_end': async (params: any) => agentRunEnd(params ?? {}),
-  'agent.abort': async () => agentRunAbort(),
+  'agent.run_start': async (params: any) => {
+    const res = agentRunStart(params ?? {});
+    const store = getDefaultStore();
+    if (store.get(canvasEditPillAtom)?.runId !== res.runId) {
+      const instruction = typeof params?.request === 'string' && params.request.trim()
+        ? params.request.trim()
+        : 'Agent editing canvas';
+      beginCanvasRunPresence(res.runId, instruction, activeBridgeFrameKey());
+    }
+    return res;
+  },
+  'agent.tool': async (params: any) => {
+    const store = getDefaultStore();
+    const pillBefore = store.get(canvasEditPillAtom);
+    const shouldMirrorHere = !isExternalRunActive() && pillBefore?.phase === 'working';
+    if (shouldMirrorHere) {
+      stepCanvasRunTool(
+        pillBefore.runId,
+        String(params?.name ?? 'tool'),
+        (params?.input ?? {}) as Record<string, unknown>,
+        activeBridgeFrameKey(),
+      );
+    }
+    const res = await agentToolCall(params ?? {});
+    if (shouldMirrorHere && params?.name === 'waiting_on' && !res.isError) {
+      resumeWorkingFrames();
+    }
+    return res;
+  },
+  'agent.run_end': async (params: any) => {
+    const res = agentRunEnd(params ?? {});
+    if (res.runId) {
+      const pill = getDefaultStore().get(canvasEditPillAtom);
+      if (pill && pill.runId === res.runId && (pill.phase === 'working' || pill.phase === 'waiting')) {
+        endCanvasRunPresence(res.runId, {
+          summary: params?.summary,
+          targetNodeIds: collectChangedNodeIds(res.changes),
+        });
+      } else {
+        clearWorkingFrames();
+        resumeWorkingFrames();
+      }
+    }
+    return res;
+  },
+  'agent.abort': async () => {
+    const res = agentRunAbort();
+    if (res.aborted) {
+      clearWorkingFrames();
+      resumeWorkingFrames();
+      const pill = getDefaultStore().get(canvasEditPillAtom);
+      if (pill && (pill.phase === 'working' || pill.phase === 'waiting')) {
+        endCanvasRunPresence(pill.runId, {
+          failed: true,
+          summary: pill.instruction,
+          waitingOn: 'Run aborted',
+        });
+      }
+    }
+    return res;
+  },
 };
+
+function activeBridgeFrameKey(): string {
+  try {
+    return getDefaultStore().get(interactingViewportIdAtom) || 'desktop';
+  } catch {
+    return 'desktop';
+  }
+}
 
 /**
  * EventSource reconnects after the Builder or MCP server restarts, but commits
