@@ -38,8 +38,8 @@ export function composeSystemInstructions(opts: {
   if (opts.harness === 'mcp-cli') {
     parts.push([
       '## Harness: mcp-cli',
-      'Execute visual and data changes through `call_mcp_tool` on the `revyme-builder` MCP server (`fragments.insert`, `fragments.replace`, `styles.set`, `text.set`, `observe.selection`, `pages.list`, `meta.guide`, `meta.tools`, `codeFiles.read`).',
-      'Use the 2-3 call Fast-Path for single sections/cards/buttons/screenshots (`observe.selection` / `pages.list` -> `fragments.insert` or `fragments.replace`), and resolve any `PLAN_VALIDATION_FAILED` bounce directly with `styles.set`.',
+      'Execute visual and data changes through `call_mcp_tool` on the `revyme-builder` MCP server (`fragments_insert`, `fragments_replace`, `styles_set`, `text_set`, `observe_selection`, `pages_list`, `meta_guide`, `meta_tools`, `codeFiles_read`). Note: MCP tool names use underscores (`_`) instead of dots (`.`).',
+      'Use the 2-3 call Fast-Path for single sections/cards/buttons/screenshots (`observe_selection` / `pages_list` -> `fragments_insert` or `fragments_replace`), and resolve any `PLAN_VALIDATION_FAILED` bounce directly with `styles_set`.',
     ].join('\n'));
   } else {
     parts.push([

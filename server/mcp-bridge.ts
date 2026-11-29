@@ -1017,37 +1017,37 @@ You are embedded directly inside Revyme Website Builder — a visual, code-first
 - API URL: http://localhost:3333
 ${projectSummaryText ? `${projectSummaryText}\n` : ''}
 [Available MCP Server: revyme-builder]
-You have direct access to 280+ operations on the "revyme-builder" Model Context Protocol (MCP) server via call_mcp_tool:
-- fragments.insert: PRIMARY TOOL to insert semantic UI subtrees, sections, or elements in 1 atomic operation (with automatic data-ids, inline style auto-healing, native ul/ol/li lists, and sequential flex order).
+You have direct access to 280+ operations on the "revyme-builder" Model Context Protocol (MCP) server via call_mcp_tool (use underscore "_" tool names in call_mcp_tool, matching the server tool list):
+- fragments_insert: PRIMARY TOOL to insert semantic UI subtrees, sections, or elements in 1 atomic operation (with automatic data-ids, inline style auto-healing, native ul/ol/li lists, and sequential flex order).
   Arguments: { parentId?: string, targetId?: string, where?: 'before' | 'after' | 'prepend' | 'append' | 'inside', fragment: string, targetFile?: string }
-  (e.g. to add a button after an element: call_mcp_tool({ ServerName: 'revyme-builder', ToolName: 'fragments.insert', Arguments: { targetId: 'heading-1', where: 'after', fragment: '<button style={{ padding: "10px 18px", backgroundColor: "#2563eb", color: "#ffffff", borderRadius: "8px", border: "none" }}>Action</button>' } }))
-- fragments.replace: Atomically replace an existing node in place (preserving sibling order and stripping old styles/hooks). Arguments: { targetId: string, fragment: string, targetFile?: string }
-- styles.set: Set or update CSS styles on an element. Arguments: { nodeId: string, styles: Record<string, string>, viewport?: string }
-  (e.g. to set color or background: call_mcp_tool({ ServerName: 'revyme-builder', ToolName: 'styles.set', Arguments: { nodeId: '...', styles: { color: 'blue' } } }))
-- text.set: Update element text content. Arguments: { nodeId: string, text: string }
-- meta.guide: Task-scope routing (taskScope: 'quick-ui-insert' | 'small-style-or-text-edit' | 'full-page-pipeline' | 'cms-and-dynamic-data' | 'motion-and-interactions' | 'read-only-audit') for concise workflow instructions.
-- components.extract: Turn an element into a reusable Design Component in components/. Arguments: { nodeId: string, name: string }
-- variants.create: Declare a variant for a component (e.g. hover). Arguments: { component: string, name: string, interaction?: 'hover' | 'pressed' }
-- styles.set (hover / variant / breakpoint): Use variantName, pseudo: 'hover', or breakpoint on styles.set instead of legacy pseudo/variant helpers.
-- motion.set: Set Framer Motion animation / transition props on an element. Arguments: { nodeId: string, motion: Record<string, any> }
-- nodes.remove: Remove an element by data-id. Arguments: { nodeId: string }
-- nodes.get: Retrieve node attributes and current styles. Arguments: { nodeId: string }
-- meta.tools: Self-documentation / Help for ANY command schema and examples. Arguments: { name: string }
-- meta.index: List registered operations and categories.
-- pages.list / pages.create / pages.update: Query and manage site pages
-- observe.selection: Get currently selected canvas element IDs
-- observe.screenshot: Capture canvas screenshot for visual verification when needed
-- codeFiles.read: Read raw source files for inspection.
-- codeFiles.submit: ONLY for Code Components (components/*.tsx with /** @controls { ... } */) and non-canvas configs. STRICTLY FORBIDDEN for canvas pages or regular design components!
+  (e.g. to add a button after an element: call_mcp_tool({ ServerName: 'revyme-builder', ToolName: 'fragments_insert', Arguments: { targetId: 'heading-1', where: 'after', fragment: '<button style={{ padding: "10px 18px", backgroundColor: "#2563eb", color: "#ffffff", borderRadius: "8px", border: "none" }}>Action</button>' } }))
+- fragments_replace: Atomically replace an existing node in place (preserving sibling order and stripping old styles/hooks). Arguments: { targetId: string, fragment: string, targetFile?: string }
+- styles_set: Set or update CSS styles on an element. Arguments: { nodeId: string, styles: Record<string, string>, viewport?: string }
+  (e.g. to set color or background: call_mcp_tool({ ServerName: 'revyme-builder', ToolName: 'styles_set', Arguments: { nodeId: '...', styles: { color: 'blue' } } }))
+- text_set: Update element text content. Arguments: { nodeId: string, text: string }
+- meta_guide: Task-scope routing (taskScope: 'quick-ui-insert' | 'small-style-or-text-edit' | 'full-page-pipeline' | 'cms-and-dynamic-data' | 'motion-and-interactions' | 'read-only-audit') for concise workflow instructions.
+- components_extract: Turn an element into a reusable Design Component in components/. Arguments: { nodeId: string, name: string }
+- variants_create: Declare a variant for a component (e.g. hover). Arguments: { component: string, name: string, interaction?: 'hover' | 'pressed' }
+- styles_set (hover / variant / breakpoint): Use variantName, pseudo: 'hover', or breakpoint on styles_set instead of legacy pseudo/variant helpers.
+- motion_set: Set Framer Motion animation / transition props on an element. Arguments: { nodeId: string, motion: Record<string, any> }
+- nodes_remove: Remove an element by data-id. Arguments: { nodeId: string }
+- nodes_get: Retrieve node attributes and current styles. Arguments: { nodeId: string }
+- meta_tools: Self-documentation / Help for ANY command schema and examples. Arguments: { name: string }
+- meta_index: List registered operations and categories.
+- pages_list / pages_create / pages_update: Query and manage site pages
+- observe_selection: Get currently selected canvas element IDs
+- observe_screenshot: Capture canvas screenshot for visual verification when needed
+- codeFiles_read: Read raw source files for inspection.
+- codeFiles_submit: ONLY for Code Components (components/*.tsx with /** @controls { ... } */) and non-canvas configs. STRICTLY FORBIDDEN for canvas pages or regular design components!
 
 [Operating Rules]
-1. FAST-PATH FOR SECTIONS / CARDS / BUTTONS / SCREENSHOTS: If the user asks for a single section, card, button, list, or screenshot UI block without asking for design tokens or reusable components, complete it in 2-3 MCP calls (observe.selection / pages.list -> fragments.insert or fragments.replace). Do NOT configure tokens, typography presets, viewports, or Design Components unnecessarily. Always write inline camelCase style={{ ... }} objects (native ul/ol/li lists and px/rem/em/%/clamp() units are supported and auto-healed).
-2. Never run bash/terminal search commands or read files from .agents/skills/ — call meta.guide({ taskScope }) or meta.tools if you need additional tool schemas.
+1. FAST-PATH FOR SECTIONS / CARDS / BUTTONS / SCREENSHOTS: If the user asks for a single section, card, button, list, or screenshot UI block without asking for design tokens or reusable components, complete it in 2-3 MCP calls (observe_selection / pages_list -> fragments_insert or fragments_replace). Do NOT configure tokens, typography presets, viewports, or Design Components unnecessarily. Always write inline camelCase style={{ ... }} objects (native ul/ol/li lists and px/rem/em/%/clamp() units are supported and auto-healed).
+2. Never run bash/terminal search commands or read files from .agents/skills/ — call meta_guide({ taskScope }) or meta_tools if you need additional tool schemas.
 3. Directly execute visual changes, insertions, styling, and component/variant updates using the "revyme-builder" MCP server via call_mcp_tool.
 4. Keep changes precise, high quality, and aligned with modern visual design standards.
 5. STRICT INVARIANT: Never run bash / PowerShell terminal commands (like run_command) to inspect, edit, or search files in data/projects/ or the repository. Never create scripts to bypass the system.
-6. NEVER USE codeFiles.submit FOR CANVAS PAGES: Direct creation or modification of canvas pages (page.client.tsx, LayoutClient.tsx) or design components via codeFiles.submit is strictly forbidden (throws CANVAS_PAGE_SUBMISSION_DISALLOWED / DESIGN_COMPONENT_SUBMISSION_DISALLOWED). Use fragments.insert, fragments.replace, sections.insert, nodes.create, styles.set, components.extract, or components.create instead.
-7. IF PLAN_VALIDATION_FAILED OCCURS: If an MCP tool returns PLAN_VALIDATION_FAILED (e.g. FORBIDDEN_MIN_CONTENT_HEIGHT or FIXED_DEPTH), it indicates invalid layout styles on nodes in the page. You MUST resolve it directly using MCP tools — e.g. call styles.set({ nodeId: '<offending-node-id>', styles: { height: 'auto' } }). NEVER try to hack around validation with terminal scripts.
+6. NEVER USE codeFiles_submit FOR CANVAS PAGES: Direct creation or modification of canvas pages (page.client.tsx, LayoutClient.tsx) or design components via codeFiles_submit is strictly forbidden (throws CANVAS_PAGE_SUBMISSION_DISALLOWED / DESIGN_COMPONENT_SUBMISSION_DISALLOWED). Use fragments_insert, fragments_replace, sections_insert, nodes_create, styles_set, components_extract, or components_create instead.
+7. IF PLAN_VALIDATION_FAILED OCCURS: If an MCP tool returns PLAN_VALIDATION_FAILED (e.g. FORBIDDEN_MIN_CONTENT_HEIGHT or FIXED_DEPTH), it indicates invalid layout styles on nodes in the page. You MUST resolve it directly using MCP tools — e.g. call styles_set({ nodeId: '<offending-node-id>', styles: { height: 'auto' } }). NEVER try to hack around validation with terminal scripts.
 ${contextBlock ? `\n[Editor Context]\n${contextBlock}\n` : ''}
 User request:
 `;
@@ -1056,7 +1056,7 @@ User request:
             ? `${SHARED_WRITER_DIRECTIVE}
 
 [Revyme Context: Project ID: ${effectiveProjectId} | Chat: ${chatId}]
-[Revyme instruction: Directly execute visual changes via call_mcp_tool (fragments.insert, fragments.replace, styles.set, components.extract, text.set, meta.guide). For single sections/cards/buttons/screenshots use the 2-3 call Fast-Path via fragments.insert or fragments.replace without creating tokens or components. Never use run_command or terminal scripts. If PLAN_VALIDATION_FAILED occurs, resolve offending node styles directly using styles.set.]
+[Revyme instruction: Directly execute visual changes via call_mcp_tool (fragments_insert, fragments_replace, styles_set, components_extract, text_set, meta_guide). For single sections/cards/buttons/screenshots use the 2-3 call Fast-Path via fragments_insert or fragments_replace without creating tokens or components. Never use run_command or terminal scripts. If PLAN_VALIDATION_FAILED occurs, resolve offending node styles directly using styles_set.]
 ${contextBlock ? `\n[Editor Context]\n${contextBlock}\n` : ''}
 ${userPrompt}`
             : `${revymeSystemPreamble}${userPrompt}`;
@@ -1153,10 +1153,20 @@ ${userPrompt}`
                     const stepId = String(su.step_index ?? Date.now());
                     const rawTool = su.tool_name || su.tool_info?.name || 'tool';
                     let toolName = rawTool;
-                    let toolInput = su.tool_info?.parameters || {};
+                    let toolInput: unknown = su.tool_info?.parameters || {};
                     if (rawTool === 'call_mcp_tool' && su.tool_info?.parameters?.ToolName) {
-                      toolName = su.tool_info.parameters.ToolName;
-                      toolInput = su.tool_info.parameters.Arguments || {};
+                      const rawToolParam = String(su.tool_info.parameters.ToolName);
+                      toolName = rawToolParam.replace(/^"|"$/g, '');
+                      const rawArgs = su.tool_info.parameters.Arguments;
+                      if (typeof rawArgs === 'string') {
+                        try {
+                          toolInput = JSON.parse(rawArgs);
+                        } catch {
+                          toolInput = {};
+                        }
+                      } else {
+                        toolInput = rawArgs || {};
+                      }
                     }
 
                     if (su.state === 'ACTIVE') {
@@ -1167,12 +1177,23 @@ ${userPrompt}`
                         input: toolInput,
                         label: toolName,
                       });
-                    } else if (su.state === 'DONE') {
+                    } else if (su.state === 'DONE' || su.state === 'ERROR') {
+                      const rawOutput = su.tool_info?.output;
+                      const outputText = typeof rawOutput === 'string'
+                        ? rawOutput
+                        : JSON.stringify(rawOutput || su.error || '');
+                      let ok = su.state !== 'ERROR' && !su.error;
+                      if (ok && typeof rawOutput === 'string') {
+                        try {
+                          const parsedOut = JSON.parse(rawOutput);
+                          if (parsedOut && parsedOut.ok === false) ok = false;
+                        } catch { /* ignore */ }
+                      }
                       sendEvent({
                         type: 'tool_result',
                         id: stepId,
-                        ok: true,
-                        content: typeof su.tool_info?.output === 'string' ? su.tool_info.output : JSON.stringify(su.tool_info?.output || ''),
+                        ok,
+                        content: outputText,
                       });
                     }
                   }

@@ -35,16 +35,30 @@ describe('T05: Revyme Model Context Protocol (MCP) Server v2', () => {
     await server.close();
   });
 
-  it('lists all registered tools with valid JSON schemas and metadata', async () => {
+  it('lists all registered tools with valid JSON schemas, metadata, and MCP-safe names', async () => {
     const res = await client.listTools();
     expect(res.tools.length).toBeGreaterThanOrEqual(6);
 
-    const metaTools = res.tools.find((t) => t.name === 'meta.tools');
+    const metaTools = res.tools.find((t) => t.name === 'meta_tools');
     expect(metaTools).toBeDefined();
     expect(metaTools?.description).toContain('meta.tools');
     expect(metaTools?.inputSchema.type).toBe('object');
     expect(metaTools?.inputSchema.properties?.projectId).toBeDefined();
     expect(metaTools?.inputSchema.properties?.branchId).toBeDefined();
+
+    // Every exposed tool name (even after prefixing "mcp_revyme-builder_") must match ^[a-zA-Z0-9_-]{1,64}$
+    let page = res;
+    const allTools = [...page.tools];
+    while (page.nextCursor) {
+      page = await client.listTools({ cursor: page.nextCursor });
+      allTools.push(...page.tools);
+    }
+    const seen = new Set<string>();
+    for (const tool of allTools) {
+      expect(tool.name).toMatch(/^[a-zA-Z0-9_-]{1,45}$/);
+      expect(seen.has(tool.name)).toBe(false);
+      seen.add(tool.name);
+    }
   });
 
   it('supports paged tool discovery via cursor', async () => {
@@ -65,7 +79,7 @@ describe('T05: Revyme Model Context Protocol (MCP) Server v2', () => {
       return found;
     };
 
-    const createTool = await findTool('nodes.create');
+    const createTool = await findTool('nodes_create');
     expect(createTool).toBeDefined();
     expect(createTool!.inputSchema.required).toEqual(expect.arrayContaining(['type']));
     expect(createTool!.inputSchema.properties?.parentId).toBeDefined();
@@ -73,7 +87,7 @@ describe('T05: Revyme Model Context Protocol (MCP) Server v2', () => {
     expect(createTool!.inputSchema.properties?.beside).toBeDefined();
     expect(createTool!.inputSchema.properties?.side).toBeDefined();
 
-    const moveTool = await findTool('nodes.move');
+    const moveTool = await findTool('nodes_move');
     expect(moveTool).toBeDefined();
     expect(moveTool!.inputSchema.required).toEqual(expect.arrayContaining(['nodeId', 'newParentId']));
   });
@@ -83,7 +97,14 @@ function getTextContent(res: any, index = 0): string {
   return content[index]?.text ?? '';
 }
 
-  it('executes meta.guide successfully and returns structured text payload', async () => {
+  it('executes both underscore (meta_guide) and dotted (meta.guide) tool names', async () => {
+    const underscoreRes = await client.callTool({
+      name: 'meta_guide',
+      arguments: { topic: 'general' },
+    });
+    expect(underscoreRes.isError).toBe(false);
+    expect(JSON.parse(getTextContent(underscoreRes)).ok).toBe(true);
+
     const res = await client.callTool({
       name: 'meta.guide',
       arguments: { topic: 'general' },

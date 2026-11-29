@@ -96,7 +96,7 @@ describe('T05: Parity between CLI and stdio MCP', () => {
     const cliSchema = cliResult.data.tools[0].inputSchema;
 
     const toolsRes = await mcpClient.listTools();
-    const mcpTool = toolsRes.tools.find((t) => t.name === 'meta.index');
+    const mcpTool = toolsRes.tools.find((t) => t.name === 'meta_index');
     expect(mcpTool).toBeDefined();
 
     // Verify key properties in both schemas

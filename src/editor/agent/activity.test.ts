@@ -279,11 +279,14 @@ describe('the capability-audit tool families read as what they changed', () => {
     const pageSteps = foldActivity([t('pages.create'), t('presets.apply')]);
     expect(pageSteps[0].label).toBe('Added 1 page, edited 1 preset');
 
-    // 4. Fully-qualified MCP v2 wrapper names
+    // 4. Fully-qualified MCP v2 wrapper names & fragments
     const mcpSteps = foldActivity([
       t('mcp__revyme-builder__nodes_create'),
       t('mcp__revyme_v2__styles_set'),
     ]);
     expect(mcpSteps[0].label).toBe('Added 1 layer, edited 1 layer style');
+
+    const fragSteps = foldActivity([t('fragments_insert'), t('fragments.replace')]);
+    expect(fragSteps[0].label).toBe('Added 1 layer, edited 1');
   });
 });

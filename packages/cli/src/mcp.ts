@@ -538,6 +538,23 @@ function formatMcpError(
   };
 }
 
+export function toMcpToolName(opName: string): string {
+  return opName.replace(/\./g, '_');
+}
+
+export function resolveMcpOperation(toolName: string): Operation | undefined {
+  const direct = defaultRegistry.get(toolName);
+  if (direct) return direct;
+  const normalized = toolName.toLowerCase();
+  for (const op of defaultRegistry.list()) {
+    const mcpName = toMcpToolName(op.name);
+    if (mcpName === toolName || mcpName.toLowerCase() === normalized) {
+      return op;
+    }
+  }
+  return undefined;
+}
+
 export function stripJsonSchemaMeta<T = unknown>(value: T): T {
   if (Array.isArray(value)) {
     return value.map((item) => stripJsonSchemaMeta(item)) as unknown as T;
@@ -615,8 +632,8 @@ export function createMcpServer(options: McpServerOptions): Server {
       }
 
       return {
-        name: op.name,
-        description: `[${op.name}] ${op.description} [Category: ${op.category}, Kind: ${op.kind}, Task: ${op.ownerTask}]`,
+        name: toMcpToolName(op.name),
+        description: `[${toMcpToolName(op.name)} / ${op.name}] ${op.description} [Category: ${op.category}, Kind: ${op.kind}, Task: ${op.ownerTask}]`,
         inputSchema: stripJsonSchemaMeta({
           ...schemaObj,
           properties,
@@ -638,9 +655,10 @@ export function createMcpServer(options: McpServerOptions): Server {
     const toolName = request.params.name;
     const rawArgs = (request.params.arguments || {}) as Record<string, unknown>;
 
-    const op = defaultRegistry.get(toolName);
+    const op = resolveMcpOperation(toolName);
     if (!op) {
-      const suggestions = defaultRegistry.findNearMatches(toolName);
+      const lookupName = toolName.includes('.') ? toolName : toolName.replace(/_/g, '.');
+      const suggestions = defaultRegistry.findNearMatches(lookupName);
       return formatMcpError(
         'UNKNOWN_OPERATION',
         `Tool "${toolName}" is not registered. Did you mean: ${suggestions.join(', ')}?`,
@@ -738,12 +756,12 @@ export function createMcpServer(options: McpServerOptions): Server {
       },
     };
 
-    const result = await client.execute(scope, toolName, opInput, {
+    const result = await client.execute(scope, op.name, opInput, {
       dryRun,
       context,
     });
 
-    return formatMcpToolResult(toolName, result);
+    return formatMcpToolResult(op.name, result);
   });
 
   return server;

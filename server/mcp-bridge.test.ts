@@ -922,5 +922,82 @@ export default function Page() {
       const slashPrompt = slashCall.args[slashCall.args.indexOf('-p') + 1];
       expect(slashPrompt).toContain('- Active Branch: feat/hero');
     });
+
+    it('unwraps call_mcp_tool JSON-string parameters and propagates ERROR / ok:false tool_result failures', async () => {
+      const projectId = 'proj-tool-err';
+      saveProject(projectId, { files: { 'app/page.client.tsx': `<div data-id="root" />` } }, 'Err Test');
+
+      const mockSpawn = vi.fn((_bin: string, _args: string[]) => {
+        const cp = new EventEmitter() as any;
+        cp.stdout = new EventEmitter();
+        cp.stderr = new EventEmitter();
+        cp.killed = false;
+        cp.kill = vi.fn();
+
+        queueMicrotask(() => {
+          cp.stdout.emit('data', Buffer.from(`${JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              step_index: 1,
+              step_type: 'tool',
+              state: 'ACTIVE',
+              tool_name: 'call_mcp_tool',
+              tool_info: {
+                name: 'call_mcp_tool',
+                parameters: {
+                  ServerName: '"revyme-builder"',
+                  ToolName: '"fragments_insert"',
+                  Arguments: JSON.stringify({ targetId: 'p-1', fragment: '<button />' }),
+                },
+              },
+            },
+          })}\n`));
+          cp.stdout.emit('data', Buffer.from(`${JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              step_index: 1,
+              step_type: 'tool',
+              state: 'ERROR',
+              error: 'tool execution failed',
+              tool_name: 'call_mcp_tool',
+              tool_info: {
+                name: 'call_mcp_tool',
+                parameters: { ToolName: 'fragments_insert', Arguments: {} },
+                output: JSON.stringify({ ok: false, error: { message: 'boom' } }),
+              },
+            },
+          })}\n`));
+          cp.emit('close', 0);
+        });
+        return cp;
+      });
+
+      const turnBridge = new McpBridge({ requestTimeoutMs: 1000, spawn: mockSpawn as any });
+      const middleware = turnBridge.middleware();
+      const { req, res, bodyData } = createMockReqRes({
+        method: 'POST',
+        url: '/api/agent/turn',
+        body: { websiteId: projectId, chatId: 'chat-tool-err', messages: [{ role: 'user', content: 'Add button' }] },
+      });
+
+      const ended = new Promise<void>((resolve) => {
+        const origEnd = res.end;
+        res.end = function (chunk?: string) {
+          origEnd.call(this, chunk);
+          resolve();
+        };
+      });
+      middleware(req, res, vi.fn());
+      req.emit('data', Buffer.from(bodyData));
+      req.emit('end');
+      await ended;
+
+      const events = parseSseFrames(res.writtenData);
+      const toolCall = events.find((e) => e.type === 'tool_call');
+      const toolResult = events.find((e) => e.type === 'tool_result');
+      expect(toolCall?.name).toBe('fragments_insert');
+      expect(toolCall?.input).toEqual({ targetId: 'p-1', fragment: '<button />' });
+      expect(toolResult?.ok).toBe(false);
+    });
   });
 });

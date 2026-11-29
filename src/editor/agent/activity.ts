@@ -301,7 +301,15 @@ const EFFECTS: Record<string, Effect> = {
   'text.set': { kind: 'write', verb: 'edited', noun: 'text' },
   text_set: { kind: 'write', verb: 'edited', noun: 'text' },
 
-  // MCP v2 nodes
+  // MCP v2 nodes & fragments
+  'fragments.insert': { kind: 'write', verb: 'added' },
+  fragments_insert: { kind: 'write', verb: 'added' },
+  'fragments.replace': { kind: 'write', verb: 'edited' },
+  fragments_replace: { kind: 'write', verb: 'edited' },
+  'codeFiles.read': { kind: 'read', noun: 'file' },
+  codefiles_read: { kind: 'read', noun: 'file' },
+  'codeFiles.submit': { kind: 'write', verb: 'edited', noun: 'file' },
+  codefiles_submit: { kind: 'write', verb: 'edited', noun: 'file' },
   'nodes.get': { kind: 'read', noun: 'layer' },
   nodes_get: { kind: 'read', noun: 'layer' },
   'nodes.create': { kind: 'write', verb: 'added' },
