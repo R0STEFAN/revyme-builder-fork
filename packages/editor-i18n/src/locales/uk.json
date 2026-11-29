@@ -1,0 +1,15 @@
+{
+  "agent.status.waiting": "Очікую на {target}...",
+  "agent.status.working": "Працюю...",
+  "agent.status.done": "Готово",
+  "agent.status.failed": "Помилка",
+  "agent.status.assigned": "{agent} призначено {target}",
+  "agent.composer.send": "Надіслати",
+  "agent.composer.stop": "Зупинити",
+  "agent.composer.steer": "Скерувати",
+  "agent.composer.placeholder": "Опишіть, що потрібно створити або змінити...",
+  "common.cancel": "Скасувати",
+  "common.save": "Зберегти",
+  "showroom.title": "Вітрина компонентів",
+  "showroom.unknown": "Невідомий компонент"
+}

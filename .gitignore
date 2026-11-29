@@ -15,6 +15,7 @@ scripts/*
 !scripts/check-scratch.cjs
 !scripts/check-lint.cjs
 !scripts/check-lint.baseline.txt
+!scripts/check-strings.cjs
 
 # generated / local
 debug-code-before.jsx

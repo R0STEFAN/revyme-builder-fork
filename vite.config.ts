@@ -462,6 +462,7 @@ export default defineConfig(({ mode }) => {
     alias: {
       '@': path.resolve(__dirname, 'src'),
       '@revyme/automation-core': path.resolve(__dirname, 'packages/automation-core/src'),
+      '@revyme/editor-i18n': path.resolve(__dirname, 'packages/editor-i18n/src'),
     },
     // `@revyme/runtime` (npm-installed) imports `react`
     // / `framer-motion`. Without `dedupe`, Vite resolves those imports from

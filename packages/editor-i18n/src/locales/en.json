@@ -1,0 +1,15 @@
+{
+  "agent.status.waiting": "Waiting on {target}...",
+  "agent.status.working": "Working...",
+  "agent.status.done": "Done",
+  "agent.status.failed": "Failed",
+  "agent.status.assigned": "Assigned {target} to {agent}",
+  "agent.composer.send": "Send",
+  "agent.composer.stop": "Stop",
+  "agent.composer.steer": "Steer",
+  "agent.composer.placeholder": "Describe what you want to build or change...",
+  "common.cancel": "Cancel",
+  "common.save": "Save",
+  "showroom.title": "Component Showroom",
+  "showroom.unknown": "Unknown component"
+}

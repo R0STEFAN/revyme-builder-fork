@@ -21,6 +21,7 @@ export default defineConfig({
     alias: {
       '@': '/src',
       '@revyme/automation-core': path.resolve(__dirname, 'packages/automation-core/src'),
+      '@revyme/editor-i18n': path.resolve(__dirname, 'packages/editor-i18n/src'),
     },
     // Force a single copy of React / framer-motion / runtime — when a linked
     // package (`@revyme/runtime`) imports `react`, Vite would otherwise
