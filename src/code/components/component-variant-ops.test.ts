@@ -383,13 +383,13 @@ describe('generator: setConditionalOrderInCode', () => {
     expect(result).toContain("order: variant === 'variant-1' ? 1 : 0");
   });
 
-  test('adds layout={true} but not layoutId', () => {
+  test('adds layout="position" but not layoutId', () => {
     const code = `<motion.div data-id="item" style={{ display: 'flex' }}></motion.div>`;
     const result = setConditionalOrderInCode(code, 'item', { 'variant-1': 1, default: 0 });
-    expect(result).toContain('layout={true}');
-    // Product change: layoutId is no longer added — a layoutId-tagged element inside
-    // AnimatePresence popLayout animated to its "new" position before unmounting
-    // (see ensureLayoutProp in generator-styles.ts); layout={true} alone drives FLIP.
+    expect(result).toContain('layout="position"');
+    // Product change: layoutId is no longer added (see ensureLayoutProp in
+    // generator-styles.ts), and pure order changes use layout="position" so
+    // slot reordering does not scale content.
     expect(result).not.toContain('layoutId');
   });
 
