@@ -613,6 +613,42 @@ export default function Page() {
         { path: 'app/page.client.tsx', addedIds: [], removedIds: [], changedIds: [] },
       ]);
     });
+
+    it('excludes wrapper nodes from changedIds when editing JSX inside braced expressions while still detecting {title} and literal text edits', () => {
+      const before = new Map([
+        [
+          'app/page.client.tsx',
+          page(
+            `<section data-id="cond-wrap">{cond && <Modal data-id="m" style={{ color: 'red' }} />}</section>` +
+            `<ul data-id="list-wrap">{items.map((item) => <li data-id="item" style={{ fontSize: '14px' }}>{item.name}</li>)}</ul>` +
+            `<h2 data-id="expr-title">{title}</h2>` +
+            `<p data-id="lit-text">Initial copy</p>`,
+          ),
+        ],
+      ]);
+      const after = new Map([
+        [
+          'app/page.client.tsx',
+          page(
+            `<section data-id="cond-wrap">{cond && <Modal data-id="m" style={{ color: 'blue' }} />}</section>` +
+            `<ul data-id="list-wrap">{items.map((item) => <li data-id="item" style={{ fontSize: '18px' }}>{item.name}</li>)}</ul>` +
+            `<h2 data-id="expr-title">{subtitle}</h2>` +
+            `<p data-id="lit-text">Updated copy</p>`,
+          ),
+        ],
+      ]);
+
+      const [change] = diffTurnChanges(before, after);
+      expect(change).toEqual({
+        path: 'app/page.client.tsx',
+        addedIds: [],
+        removedIds: [],
+        changedIds: ['m', 'item', 'expr-title', 'lit-text'],
+      });
+      expect(change.changedIds).not.toContain('cond-wrap');
+      expect(change.changedIds).not.toContain('list-wrap');
+      expect(change.changedIds).not.toContain('root');
+    });
   });
 
   describe('/api/agent/turn CLI prompt & turn_changes', () => {

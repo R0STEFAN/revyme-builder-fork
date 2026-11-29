@@ -60,6 +60,32 @@ function advancePastBraced(code: string, start: number): number {
   return code.length;
 }
 
+function bracedHasJsxTag(code: string, start: number, end: number): boolean {
+  let i = start + 1;
+  while (i < end - 1) {
+    const ch = code[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i = advancePastQuoted(code, i, ch);
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '/') {
+      const nl = code.indexOf('\n', i + 2);
+      i = nl === -1 ? end : nl + 1;
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '*') {
+      const close = code.indexOf('*/', i + 2);
+      i = close === -1 ? end : close + 2;
+      continue;
+    }
+    if (ch === '<' && /[A-Za-z/>]/.test(code[i + 1] ?? '')) {
+      return true;
+    }
+    i++;
+  }
+  return false;
+}
+
 /**
  * Pure Node-safe extractor mapping JSX `data-id` attributes to a normalized
  * opening-tag + immediate-text signature. Never uses Babel or browser/Jotai code.
@@ -136,17 +162,25 @@ function extractJsxDataIdSignatures(code: string | undefined): Map<string, strin
     if (foundDataId) {
       let immediateText = '';
       if (!selfClosing) {
+        const chunks: string[] = [];
+        let segStart = pos + 1;
         let tPos = pos + 1;
         while (tPos < code.length) {
           const ch = code[tPos];
           if (ch === '{') {
-            tPos = advancePastBraced(code, tPos);
+            const nextPos = advancePastBraced(code, tPos);
+            if (bracedHasJsxTag(code, tPos, nextPos)) {
+              chunks.push(code.slice(segStart, tPos));
+              segStart = nextPos;
+            }
+            tPos = nextPos;
             continue;
           }
           if (ch === '<') break;
           tPos++;
         }
-        immediateText = code.slice(pos + 1, tPos);
+        chunks.push(code.slice(segStart, tPos));
+        immediateText = chunks.join(' ');
       }
       const signature = `${tagSlice.replace(/\s+/g, ' ').trim()}|${immediateText.replace(/\s+/g, ' ').trim()}`;
       const prev = result.get(foundDataId);
