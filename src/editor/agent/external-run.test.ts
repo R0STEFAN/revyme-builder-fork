@@ -10,7 +10,7 @@ import {
   agentRunStart, agentRunEnd, agentToolCall, stopExternalRun, isExternalRunActive,
   EXTERNAL_STOPPED_MESSAGE, MCP_RUN_IDLE_MS, agentContext,
 } from '@/ai/agent/bridge-tools';
-import { clientLabel, registerExternalRunMirror } from './external-run';
+import { clientLabel, externalRunMirror, registerExternalRunMirror } from './external-run';
 import { runBridgeRequest } from '@/ai/mcp/bridge-client';
 import { isBranchLocked, isActiveBranchLocked } from '@/code/stores/agent-run-lock-store';
 import { isViewerMode } from '@/code/stores/viewer-mode-store';
@@ -19,7 +19,7 @@ import { activeFilePathAtom } from '@/code/project/active-file-store';
 import { setActiveFilePath, syncQueueCode, initMutationQueue } from '@/code/mutation/mutation-queue';
 import { agentStatusAtom, agentConversationAtom, agentToolsAtom } from '@/code/stores/agent-chat-store';
 import { activeAgentChatIdAtom, loadedAgentChatIdAtom, getAgentChat } from '@/code/stores/agent-chats-store';
-import { canvasEditPillAtom, clearCanvasPresence, workingFramesAtom } from '@/code/stores/agent-canvas-presence-store';
+import { agentWaitingOnAtom, canvasEditPillAtom, clearCanvasPresence, workingFramesAtom } from '@/code/stores/agent-canvas-presence-store';
 
 const PAGE = `export default function Page() {
   return (<div data-id="root" style={{ display: 'flex' }}>
@@ -199,6 +199,36 @@ export default withResponsiveProps(TestCard);
       runId: stoppedRun.runId,
       phase: 'failed',
       waitingOn: 'Stopped from the editor.',
+    });
+  });
+
+  it('holds working frames on externalRunMirror.toolStart("waiting_on") and resumes on toolEnd', () => {
+    externalRunMirror.begin({ runId: 'ext-wait-1', source: 'mcp', request: 'Clarify copy', client: 'claude-code' });
+    externalRunMirror.toolStart({ id: 'call-1', name: 'waiting_on', input: { waitingOn: 'Confirm headline tone' } });
+
+    expect(store.get(workingFramesAtom)).toHaveLength(1);
+    expect(store.get(agentWaitingOnAtom)).toBe('Confirm headline tone');
+    expect(store.get(canvasEditPillAtom)).toMatchObject({
+      runId: 'ext-wait-1',
+      phase: 'waiting',
+      waitingOn: 'Confirm headline tone',
+    });
+
+    externalRunMirror.toolEnd({ id: 'call-1', ok: true, content: 'Confirmed', ms: 12 });
+    expect(store.get(agentWaitingOnAtom)).toBeNull();
+    expect(store.get(workingFramesAtom)).toHaveLength(1);
+    expect(store.get(canvasEditPillAtom)).toMatchObject({
+      runId: 'ext-wait-1',
+      phase: 'working',
+    });
+    expect(store.get(canvasEditPillAtom)?.waitingOn).toBeUndefined();
+
+    externalRunMirror.end({ runId: 'ext-wait-1', changes: [], summary: 'Copy finalized.', stopped: false });
+    expect(store.get(workingFramesAtom)).toHaveLength(0);
+    expect(store.get(canvasEditPillAtom)).toMatchObject({
+      runId: 'ext-wait-1',
+      phase: 'done',
+      instruction: 'Copy finalized.',
     });
   });
 });

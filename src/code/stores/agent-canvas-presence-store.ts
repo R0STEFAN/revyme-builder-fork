@@ -269,6 +269,17 @@ export function beginCanvasRunPresence(runId: string, instruction: string, frame
   });
 }
 
+export function extractWaitingOnReason(input?: Record<string, unknown>): string {
+  const raw = typeof input?.waitingOn === 'string'
+    ? input.waitingOn.trim()
+    : typeof input?.reason === 'string'
+      ? input.reason.trim()
+      : typeof input?.message === 'string'
+        ? input.message.trim()
+        : '';
+  return raw || 'Waiting for input';
+}
+
 export function stepCanvasRunTool(
   runId: string,
   toolName: string,
@@ -276,32 +287,32 @@ export function stepCanvasRunTool(
   fallbackFrameKey: string,
 ): void {
   const store = getDefaultStore();
-  const nodeId = extractToolTargetNodeId(input);
-  const frameKey = extractToolFrameKey(input, fallbackFrameKey);
-
-  if (toolName === 'waiting_on') {
-    const reason = typeof input?.waitingOn === 'string'
-      ? input.waitingOn.trim()
-      : typeof input?.reason === 'string'
-        ? input.reason.trim()
-        : typeof input?.message === 'string'
-          ? input.message.trim()
-          : '';
-    if (reason) {
-      holdWorkingFrames(reason);
-      return;
-    }
+  const prev = store.get(canvasEditPillAtom);
+  if (!prev || prev.runId !== runId || (prev.phase !== 'working' && prev.phase !== 'waiting')) {
+    return;
   }
 
-  markFrameWorking(frameKey, nodeId ? `${toolName} (${nodeId})` : toolName);
-  const prev = store.get(canvasEditPillAtom);
-  if (!prev || prev.runId !== runId) return;
+  if (toolName === 'waiting_on') {
+    holdWorkingFrames(extractWaitingOnReason(input));
+    return;
+  }
 
-  const targetSet = new Set(prev.targetNodeIds);
+  if (prev.phase === 'waiting' || store.get(agentWaitingOnAtom) !== null) {
+    resumeWorkingFrames();
+  }
+
+  const nodeId = extractToolTargetNodeId(input);
+  const frameKey = extractToolFrameKey(input, fallbackFrameKey);
+  markFrameWorking(frameKey, nodeId ? `${toolName} (${nodeId})` : toolName);
+
+  const currentPill = store.get(canvasEditPillAtom);
+  if (!currentPill || currentPill.runId !== runId) return;
+
+  const targetSet = new Set(currentPill.targetNodeIds);
   if (nodeId) targetSet.add(nodeId);
   const nextTargets = [...targetSet];
-  if (nextTargets.length !== prev.targetNodeIds.length) {
-    store.set(canvasEditPillAtom, { ...prev, targetNodeIds: nextTargets });
+  if (nextTargets.length !== currentPill.targetNodeIds.length) {
+    store.set(canvasEditPillAtom, { ...currentPill, targetNodeIds: nextTargets });
   }
 }
 

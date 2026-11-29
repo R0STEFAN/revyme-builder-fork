@@ -47,11 +47,13 @@ import { collectEpochSnapshot, observationStatusWithEpoch } from '@/ai/agent/too
 import { RENDERED_STYLE_PROPS } from '@/ai/agent/tools/design-audit';
 import { getViewportWidths, interactingViewportIdAtom } from '@/code/stores/viewport-store';
 import {
+  agentWaitingOnAtom,
   beginCanvasRunPresence,
   canvasEditPillAtom,
   clearWorkingFrames,
   collectChangedNodeIds,
   endCanvasRunPresence,
+  extractWaitingOnReason,
   resumeWorkingFrames,
   stepCanvasRunTool,
 } from '@/code/stores/agent-canvas-presence-store';
@@ -1887,20 +1889,32 @@ export const bridgeHandlers: Record<string, BridgeHandler> = {
   'agent.tool': async (params: any) => {
     const store = getDefaultStore();
     const pillBefore = store.get(canvasEditPillAtom);
-    const shouldMirrorHere = !isExternalRunActive() && pillBefore?.phase === 'working';
+    const toolName = String(params?.name ?? 'tool');
+    const toolInput = (params?.input ?? {}) as Record<string, unknown>;
+
+    if (toolName === 'waiting_on') {
+      if (pillBefore && (pillBefore.phase === 'working' || pillBefore.phase === 'waiting')) {
+        stepCanvasRunTool(pillBefore.runId, toolName, toolInput, activeBridgeFrameKey());
+      }
+      const waitingOn = store.get(agentWaitingOnAtom) || extractWaitingOnReason(toolInput);
+      return {
+        isError: false,
+        content: [{ type: 'text', text: JSON.stringify({ status: 'waiting', waitingOn }) }],
+      };
+    }
+
+    const shouldMirrorHere =
+      !isExternalRunActive() &&
+      (pillBefore?.phase === 'working' || pillBefore?.phase === 'waiting');
     if (shouldMirrorHere) {
       stepCanvasRunTool(
         pillBefore.runId,
-        String(params?.name ?? 'tool'),
-        (params?.input ?? {}) as Record<string, unknown>,
+        toolName,
+        toolInput,
         activeBridgeFrameKey(),
       );
     }
-    const res = await agentToolCall(params ?? {});
-    if (shouldMirrorHere && params?.name === 'waiting_on' && !res.isError) {
-      resumeWorkingFrames();
-    }
-    return res;
+    return agentToolCall(params ?? {});
   },
   'agent.run_end': async (params: any) => {
     const res = agentRunEnd(params ?? {});

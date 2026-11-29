@@ -11,7 +11,8 @@ import { activeFilePathAtom } from '@/code/project/active-file-store';
 import { projectVersionAtom } from '@/code/project/project-fs';
 import { codeAtom, selectedIdsAtom } from '@/code/stores/store';
 import { interactingViewportIdAtom } from '@/code/stores/viewport-store';
-import { canvasEditPillAtom, clearCanvasPresence, workingFramesAtom } from '@/code/stores/agent-canvas-presence-store';
+import { agentWaitingOnAtom, canvasEditPillAtom, clearCanvasPresence, workingFramesAtom } from '@/code/stores/agent-canvas-presence-store';
+import { isExternalRunActive } from '@/ai/agent/bridge-tools';
 import { resetReadTracker } from './read-tracker';
 import * as renderWait from '@/ai/agent/tools/wait-for-render';
 import * as canvasBridge from '@/canvas/canvas-bridge';
@@ -1659,6 +1660,46 @@ describe('bridgeHandlers agent canvas presence', () => {
       runId,
       phase: 'done',
       instruction: 'Padding updated.',
+    });
+
+    // Service run with waiting_on -> resumes working on subsequent tool -> run_end
+    const waitRun = await bridgeHandlers['agent.run_start']({ request: 'Update theme' }) as any;
+    expect(isExternalRunActive()).toBe(false);
+    const waitRes = await bridgeHandlers['agent.tool']({
+      name: 'waiting_on',
+      input: { waitingOn: 'Confirm primary accent' },
+    }) as any;
+    expect(waitRes.isError).toBe(false);
+    expect(JSON.parse(waitRes.content[0].text)).toEqual({
+      status: 'waiting',
+      waitingOn: 'Confirm primary accent',
+    });
+    expect(store.get(agentWaitingOnAtom)).toBe('Confirm primary accent');
+    expect(store.get(canvasEditPillAtom)).toMatchObject({
+      runId: waitRun.runId,
+      phase: 'waiting',
+      waitingOn: 'Confirm primary accent',
+    });
+
+    const resumeToolRes = await bridgeHandlers['agent.tool']({
+      name: 'get_node_tree',
+      input: { node_id: 'root' },
+    }) as any;
+    expect(resumeToolRes.isError).toBe(false);
+    expect(store.get(agentWaitingOnAtom)).toBeNull();
+    expect(store.get(canvasEditPillAtom)).toMatchObject({
+      runId: waitRun.runId,
+      phase: 'working',
+      targetNodeIds: ['root'],
+    });
+    expect(store.get(canvasEditPillAtom)?.waitingOn).toBeUndefined();
+
+    await bridgeHandlers['agent.run_end']({ runId: waitRun.runId, summary: 'Theme updated.' });
+    expect(store.get(workingFramesAtom)).toHaveLength(0);
+    expect(store.get(canvasEditPillAtom)).toMatchObject({
+      runId: waitRun.runId,
+      phase: 'done',
+      instruction: 'Theme updated.',
     });
 
     const aborted = await bridgeHandlers['agent.run_start']({ request: 'Abort test' }) as any;

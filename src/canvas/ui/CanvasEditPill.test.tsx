@@ -1,7 +1,11 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { getDefaultStore } from 'jotai';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { canvasEditPillAtom, clearCanvasPresence } from '@/code/stores/agent-canvas-presence-store';
+import {
+  agentWaitingOnAtom,
+  canvasEditPillAtom,
+  clearCanvasPresence,
+} from '@/code/stores/agent-canvas-presence-store';
 import { CanvasEditPill } from './CanvasEditPill';
 
 describe('<CanvasEditPill />', () => {
@@ -64,5 +68,19 @@ describe('<CanvasEditPill />', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /dismiss/i }));
     expect(store.get(canvasEditPillAtom)).toBeNull();
+  });
+
+  it('falls back to agentWaitingOnAtom when pill.waitingOn is omitted during waiting phase', () => {
+    const store = getDefaultStore();
+    store.set(agentWaitingOnAtom, 'Approve palette token');
+    store.set(canvasEditPillAtom, {
+      runId: 'r3',
+      phase: 'waiting',
+      instruction: 'Update palette',
+      targetNodeIds: ['root'],
+    });
+    render(<CanvasEditPill />);
+    expect(screen.getByTestId('canvas-edit-pill').getAttribute('data-phase')).toBe('waiting');
+    expect(screen.getByText('Approve palette token')).toBeTruthy();
   });
 });
