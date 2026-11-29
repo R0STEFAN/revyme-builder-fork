@@ -1,8 +1,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { McpBridge } from './mcp-bridge';
+import { McpBridge, diffTurnChanges } from './mcp-bridge';
+import { saveProject } from './storage';
+import { SHARED_WRITER_DIRECTIVE } from '../src/ai/instructions/index';
 
 function createMockReqRes(opts: {
   method?: string;
@@ -558,6 +563,205 @@ describe('McpBridge', () => {
 
       const result = await sendPromise;
       expect(result).toEqual({ success: true });
+    });
+  });
+
+  describe('diffTurnChanges (pure Node-safe diff)', () => {
+    const page = (inner: string) => `'use client';
+export default function Page() {
+  return (
+    <div data-id="root" style={{ position: 'relative' }}>
+      <style>{\`[data-id="css-only"] { color: red; }\`}</style>
+      ${inner}
+    </div>
+  );
+}`;
+
+    it('detects added, removed, and changed JSX data-ids while ignoring <style> selectors', () => {
+      const before = new Map([
+        ['app/page.client.tsx', page('<h1 data-id="title" style={{ color: "black" }}>Hello</h1><p data-id="old">Bye</p>')],
+        ['app/globals.css', ':root { --bg: #fff; }'],
+      ]);
+      const after = new Map([
+        ['app/page.client.tsx', page('<h1 data-id="title" style={{ color: "blue" }}>Hello</h1><button data-id="cta">Go</button>')],
+        ['app/globals.css', ':root { --bg: #000; }'],
+      ]);
+
+      const changes = diffTurnChanges(before, after);
+      expect(changes).toEqual([
+        { path: 'app/globals.css', addedIds: [], removedIds: [], changedIds: [] },
+        { path: 'app/page.client.tsx', addedIds: ['cta'], removedIds: ['old'], changedIds: ['title'] },
+      ]);
+      expect(JSON.stringify(changes)).not.toContain('css-only');
+    });
+
+    it('detects text content changes on existing nodes and treats whitespace-only reformat as zero node changes', () => {
+      const before = new Map([
+        ['app/page.client.tsx', page('<h1 data-id="title">Old</h1><div data-id="box"></div>')],
+      ]);
+      const textEdited = new Map([
+        ['app/page.client.tsx', page('<h1 data-id="title">New</h1><div data-id="box"></div>')],
+      ]);
+      expect(diffTurnChanges(before, textEdited)).toEqual([
+        { path: 'app/page.client.tsx', addedIds: [], removedIds: [], changedIds: ['title'] },
+      ]);
+
+      const reformatted = new Map([
+        ['app/page.client.tsx', page('<h1 data-id="title">Old</h1>\n<div data-id="box">\n</div>')],
+      ]);
+      expect(diffTurnChanges(before, reformatted)).toEqual([
+        { path: 'app/page.client.tsx', addedIds: [], removedIds: [], changedIds: [] },
+      ]);
+    });
+  });
+
+  describe('/api/agent/turn CLI prompt & turn_changes', () => {
+    let tempDataDir: string;
+    let prevDataDir: string | undefined;
+
+    beforeEach(() => {
+      prevDataDir = process.env.REVYME_DATA_DIR;
+      tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'revyme-mcp-bridge-turn-'));
+      process.env.REVYME_DATA_DIR = tempDataDir;
+    });
+
+    afterEach(() => {
+      if (prevDataDir === undefined) delete process.env.REVYME_DATA_DIR;
+      else process.env.REVYME_DATA_DIR = prevDataDir;
+      fs.rmSync(tempDataDir, { recursive: true, force: true });
+    });
+
+    function parseSseFrames(chunks: string[]): any[] {
+      return chunks
+        .join('')
+        .split('\n\n')
+        .map((frame) => frame.split('\n').find((line) => line.startsWith('data: ')))
+        .filter((line): line is string => Boolean(line))
+        .map((line) => JSON.parse(line.slice('data: '.length)));
+    }
+
+    it('prepends SHARED_WRITER_DIRECTIVE and emits turn_changes before done when project files change', async () => {
+      const projectId = 'proj-turn-changes';
+      const beforePage = `<div data-id="root" style={{ position: 'relative' }}><h1 data-id="hero-title">Before</h1></div>`;
+      const afterPage = `<div data-id="root" style={{ position: 'relative' }}><h1 data-id="hero-title">After</h1><button data-id="hero-cta">Click</button></div>`;
+      saveProject(projectId, { files: { 'app/page.client.tsx': beforePage } }, 'Turn Test');
+
+      let capturedArgs: string[] = [];
+      const mockSpawn = vi.fn((_bin: string, args: string[]) => {
+        capturedArgs = args;
+        const cp = new EventEmitter() as any;
+        cp.stdout = new EventEmitter();
+        cp.stderr = new EventEmitter();
+        cp.killed = false;
+        cp.kill = vi.fn();
+
+        queueMicrotask(() => {
+          cp.stdout.emit('data', Buffer.from(`${JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'Updated hero.' } })}\n`));
+          saveProject(projectId, { files: { 'app/page.client.tsx': afterPage } }, 'Turn Test', undefined, undefined, undefined, 2);
+          cp.emit('close', 0);
+        });
+        return cp;
+      });
+
+      const turnBridge = new McpBridge({ requestTimeoutMs: 1000, spawn: mockSpawn as any });
+      const middleware = turnBridge.middleware();
+      const { req, res, bodyData } = createMockReqRes({
+        method: 'POST',
+        url: '/api/agent/turn',
+        body: {
+          websiteId: projectId,
+          chatId: 'chat-turn-test-1',
+          messages: [{ role: 'user', content: 'Update hero title and add CTA button' }],
+        },
+      });
+
+      const ended = new Promise<void>((resolve) => {
+        const origEnd = res.end;
+        res.end = function (chunk?: string) {
+          origEnd.call(this, chunk);
+          resolve();
+        };
+      });
+
+      middleware(req, res, vi.fn());
+      req.emit('data', Buffer.from(bodyData));
+      req.emit('end');
+      await ended;
+
+      expect(mockSpawn).toHaveBeenCalledTimes(1);
+      const promptArgIndex = capturedArgs.indexOf('-p');
+      expect(promptArgIndex).toBeGreaterThanOrEqual(0);
+      const effectivePrompt = capturedArgs[promptArgIndex + 1];
+      expect(effectivePrompt).toContain(SHARED_WRITER_DIRECTIVE);
+      expect(effectivePrompt).toContain('Update hero title and add CTA button');
+
+      const events = parseSseFrames(res.writtenData);
+      const turnChangesIdx = events.findIndex((ev) => ev.type === 'turn_changes');
+      const doneIdx = events.findIndex((ev) => ev.type === 'done');
+      expect(turnChangesIdx).toBeGreaterThanOrEqual(0);
+      expect(doneIdx).toBeGreaterThan(turnChangesIdx);
+      expect(events[turnChangesIdx].changes).toEqual([
+        { path: 'app/page.client.tsx', addedIds: ['hero-cta'], removedIds: [], changedIds: ['hero-title'] },
+      ]);
+    });
+
+    it('prepends SHARED_WRITER_DIRECTIVE on resumed turns and omits turn_changes when files are unchanged', async () => {
+      const projectId = 'proj-turn-unchanged';
+      const pageCode = `<div data-id="root" style={{ position: 'relative' }}><h1 data-id="hero-title">Same</h1></div>`;
+      saveProject(projectId, { files: { 'app/page.client.tsx': pageCode } }, 'Unchanged Test');
+
+      let capturedArgs: string[] = [];
+      const mockSpawn = vi.fn((_bin: string, args: string[]) => {
+        capturedArgs = args;
+        const cp = new EventEmitter() as any;
+        cp.stdout = new EventEmitter();
+        cp.stderr = new EventEmitter();
+        cp.killed = false;
+        cp.kill = vi.fn();
+
+        queueMicrotask(() => {
+          cp.stdout.emit('data', Buffer.from(`${JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'Checked.' } })}\n`));
+          cp.emit('close', 0);
+        });
+        return cp;
+      });
+
+      const turnBridge = new McpBridge({ requestTimeoutMs: 1000, spawn: mockSpawn as any });
+      const middleware = turnBridge.middleware();
+      const { req, res, bodyData } = createMockReqRes({
+        method: 'POST',
+        url: '/api/agent/turn',
+        body: {
+          websiteId: projectId,
+          chatId: 'chat-turn-test-resumed',
+          conversationId: 'existing-conv-123',
+          messages: [{ role: 'user', content: 'Inspect the hero' }],
+        },
+      });
+
+      const ended = new Promise<void>((resolve) => {
+        const origEnd = res.end;
+        res.end = function (chunk?: string) {
+          origEnd.call(this, chunk);
+          resolve();
+        };
+      });
+
+      middleware(req, res, vi.fn());
+      req.emit('data', Buffer.from(bodyData));
+      req.emit('end');
+      await ended;
+
+      const promptArgIndex = capturedArgs.indexOf('-p');
+      const effectivePrompt = capturedArgs[promptArgIndex + 1];
+      expect(effectivePrompt).toContain(SHARED_WRITER_DIRECTIVE);
+      expect(effectivePrompt).toContain('Inspect the hero');
+      expect(capturedArgs).toContain('--conversation');
+      expect(capturedArgs).toContain('existing-conv-123');
+
+      const events = parseSseFrames(res.writtenData);
+      expect(events.some((ev) => ev.type === 'turn_changes')).toBe(false);
+      expect(events.some((ev) => ev.type === 'done')).toBe(true);
     });
   });
 });

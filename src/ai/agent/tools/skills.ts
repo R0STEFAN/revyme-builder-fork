@@ -2,26 +2,27 @@
 //
 // The KNOWLEDGE tools — `load_manual` (the manual for a kind of work),
 // `component_example` (a reference design-component master) and `get_dialect`
-// (the whole-file dialect card). Their answers are the SERVICE's private
-// knowledge, so the service answers them itself (ai-generator
-// agent/service-tools.ts), for its own agent loop and for the MCP: the text
-// never reaches this tab. They are declared here only so they sit in the
-// manifest — the names, descriptions and schemas the model sees are the
-// builder's, like every other tool.
-//
-// Executed in the tab, they say so and fail honestly: this editor holds no
-// manuals (they used to be fetched from public routes — anyone could read
-// them, 2026-09-23).
+// (the whole-file dialect card). Backed by pure offline manuals from
+// `@/ai/instructions` so both the in-app agent and offline capability tests
+// resolve them deterministically without a remote service roundtrip.
 
 import { z } from 'zod';
-import type { AgentTool } from '@/ai/agent';
+import type { AgentTool, AgentToolResult } from '@/ai/agent';
+import { getOfflineManual } from '@/ai/instructions';
 import { trace } from '@/shared/debug-trace';
 
-/** The honest answer when a knowledge tool runs in the tab instead of the service. */
-function answeredByService(tool: string) {
-  trace.action('agent-knowledge-tool:tab-refused', { tool });
+function resolveOfflineKnowledge(tool: string, topic: string, missingMessage: string): AgentToolResult {
+  const manual = getOfflineManual(topic);
+  if (manual) {
+    trace.action('agent-knowledge-tool:manual-loaded', { tool, topic, chars: manual.length });
+    return {
+      content: [{ type: 'text' as const, text: manual }],
+      isError: false,
+    };
+  }
+  trace.action('agent-knowledge-tool:manual-missing', { tool, topic });
   return {
-    content: [{ type: 'text' as const, text: JSON.stringify({ error: `Could not load it here — ${tool} is answered by the Revyme AI service, and this editor holds no manuals.` }) }],
+    content: [{ type: 'text' as const, text: JSON.stringify({ error: missingMessage }) }],
     isError: true,
   };
 }
@@ -38,17 +39,20 @@ export const loadSkillTool: AgentTool = {
     'One call, a few KB; it saves a rejected write.',
   inputSchema: { name: z.enum(SKILL_NAMES) },
   category: 'meta',
-  async execute() {
-    return answeredByService('load_manual');
+  async execute(args) {
+    const name = typeof args.name === 'string' ? args.name.trim() : '';
+    return resolveOfflineKnowledge(
+      'load_manual',
+      name,
+      `Could not load manual "${name || '(empty)'}" — available manuals: ${SKILL_NAMES.join(', ')}.`,
+    );
   },
 };
 
 /**
  * `component_example` — a REAL design-component master as reference before
- * hand-writing one with `apply_file_edit`. The examples are the service's
- * (they describe the dialect, not the project), like the manuals above. The
- * system prompt named this tool from the day the MCP server had it; the
- * in-app agent did not (audit: phantom tool).
+ * hand-writing one with `apply_file_edit`. Backed by offline manuals in
+ * `@/ai/instructions`.
  */
 export const componentExampleTool: AgentTool = {
   name: 'component_example',
@@ -59,8 +63,14 @@ export const componentExampleTool: AgentTool = {
     'Read the shape, then write your own — never copy the content. Prefer create_component / extract_component when a declaration is enough.',
   inputSchema: { pattern: z.string().optional() },
   category: 'meta',
-  async execute() {
-    return answeredByService('component_example');
+  async execute(args) {
+    const raw = typeof args.pattern === 'string' ? args.pattern.trim() : '';
+    const topic = raw || 'patterns';
+    return resolveOfflineKnowledge(
+      'component_example',
+      topic,
+      `Unknown component example pattern "${topic}". Available patterns: two-state-toggle, hover-state, animate-presence, declared-props, motion-variants, many-variants, minimal.`,
+    );
   },
 };
 
@@ -78,7 +88,12 @@ export const getDialectTool: AgentTool = {
     'Read it BEFORE writing a whole file with apply_file_edit; the semantic tools write the dialect for you and never need it.',
   inputSchema: { kind: z.enum(['page', 'component', 'code-component']) },
   category: 'meta',
-  async execute() {
-    return answeredByService('get_dialect');
+  async execute(args) {
+    const kind = typeof args.kind === 'string' ? args.kind.trim() : '';
+    return resolveOfflineKnowledge(
+      'get_dialect',
+      kind,
+      `Unknown dialect kind "${kind || '(empty)'}". Available kinds: page, component, code-component.`,
+    );
   },
 };

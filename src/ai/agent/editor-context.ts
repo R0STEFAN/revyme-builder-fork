@@ -23,6 +23,7 @@ import { describeSurface, type AgentSurface } from './surface';
 import { readAgentSurface, readCodeComponentFacts, readCmsFacts, readPluginFacts, readIconSetFacts } from './surface-state';
 import { listProjectSkills } from '@/code/stores/project-skills-store';
 import type { ProjectSkill } from '@/code/project/skills-config';
+import { DIALECT_CARD } from '@/ai/instructions';
 
 /** The tree is the biggest part of the block — cap it and say so, rather than
  *  spending the whole context window on a page the model can query per node. */
@@ -30,24 +31,6 @@ const PAGE_TREE_CAP = 6000;
 const TOKENS_CAP = 40;
 const COMPONENTS_CAP = 30;
 const TRUNCATED_TREE_SUFFIX = '\n...(truncated, call get_node for details)';
-
-/**
- * The Revyme dialect card — the rules a written file must satisfy to pass the
- * oracle, stated in the terms the oracle reports them. Derived from the most
- * frequent violation codes rather than written per feature: these are the ones
- * a model actually trips over, and each line is phrased as the fix, not the
- * complaint. Kept short and OUT of the system prompt so the static prompt
- * stays cacheable.
- */
-const DIALECT_CARD =
-  '## Revyme dialect — must-pass\n' +
-  "FLEX_CHILD_MISSING_ORDER: every flex/grid child needs quoted order '0','1'… • " +
-  'NODE_MISSING_POSITION: every node needs position (relative/absolute/fixed) • ' +
-  'MINMAX_SIZE_UNIT: min/max accept px, %, vh/vw, rem/em, clamp(), none/auto/fit-content • ' +
-  'IMAGES: <img> with explicit width/height/objectFit or div+backgroundImage • ' +
-  'LISTS_AND_SPACING: native ul/ol/li, overflow: auto, baseline align, and multi-unit spacing/lineHeight allowed • ' +
-  "FLEX_CHILD_SHRINKS: flex children need flex:'0 0 auto' (no shrink) • " +
-  "PIN_VALUE_NOT_PX: pins must be 'Npx' strings";
 
 /** Build the per-turn context block. Never throws: a missing piece is simply
  *  omitted — an agent with partial context still works, one that crashed the

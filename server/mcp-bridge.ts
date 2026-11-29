@@ -4,6 +4,217 @@ import { exec, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { listProjects, getProject } from './storage';
 import { writeJsonAtomicSync } from './fs-atomic';
+import { SHARED_WRITER_DIRECTIVE, composeSystemInstructions } from '../src/ai/instructions/index';
+
+export interface TurnFileChange {
+  path: string;
+  addedIds: string[];
+  removedIds: string[];
+  changedIds: string[];
+}
+
+function advancePastQuoted(code: string, start: number, quote: string): number {
+  let i = start + 1;
+  while (i < code.length) {
+    const ch = code[i];
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (quote === '`' && ch === '$' && code[i + 1] === '{') {
+      i = advancePastBraced(code, i + 1);
+      continue;
+    }
+    if (ch === quote) return i + 1;
+    i++;
+  }
+  return code.length;
+}
+
+function advancePastBraced(code: string, start: number): number {
+  let depth = 0;
+  let i = start;
+  while (i < code.length) {
+    const ch = code[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i = advancePastQuoted(code, i, ch);
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '/') {
+      const nl = code.indexOf('\n', i + 2);
+      i = nl === -1 ? code.length : nl + 1;
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '*') {
+      const end = code.indexOf('*/', i + 2);
+      i = end === -1 ? code.length : end + 2;
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth <= 0) return i + 1;
+    }
+    i++;
+  }
+  return code.length;
+}
+
+/**
+ * Pure Node-safe extractor mapping JSX `data-id` attributes to a normalized
+ * opening-tag + immediate-text signature. Never uses Babel or browser/Jotai code.
+ */
+function extractJsxDataIdSignatures(code: string | undefined): Map<string, string> {
+  const result = new Map<string, string>();
+  if (!code) return result;
+
+  let i = 0;
+  while (i < code.length) {
+    const lt = code.indexOf('<', i);
+    if (lt === -1) break;
+
+    if (/^<style(?=[\s>])/i.test(code.slice(lt))) {
+      const closeStyle = code.indexOf('</style>', lt + 6);
+      i = closeStyle === -1 ? lt + 6 : closeStyle + 8;
+      continue;
+    }
+
+    const tagMatch = /^<([A-Za-z][A-Za-z0-9_.:-]*)/.exec(code.slice(lt));
+    if (!tagMatch) {
+      i = lt + 1;
+      continue;
+    }
+
+    let pos = lt + tagMatch[0].length;
+    let foundDataId: string | null = null;
+    let closed = false;
+
+    while (pos < code.length) {
+      const ch = code[pos];
+      if (ch === "'" || ch === '"') {
+        pos = advancePastQuoted(code, pos, ch);
+        continue;
+      }
+      if (ch === '{') {
+        pos = advancePastBraced(code, pos);
+        continue;
+      }
+      if (ch === '>') {
+        closed = true;
+        break;
+      }
+      if (
+        code.startsWith('data-id', pos) &&
+        (pos === lt + tagMatch[0].length || /\s/.test(code[pos - 1]))
+      ) {
+        let p = pos + 'data-id'.length;
+        while (p < code.length && /\s/.test(code[p])) p++;
+        if (code[p] === '=') {
+          p++;
+          while (p < code.length && /\s/.test(code[p])) p++;
+          const q = code[p];
+          if (q === '"' || q === "'") {
+            const endQ = advancePastQuoted(code, p, q);
+            foundDataId = code.slice(p + 1, Math.max(p + 1, endQ - 1));
+            pos = endQ;
+            continue;
+          }
+        }
+      }
+      pos++;
+    }
+
+    if (!closed) {
+      i = lt + 1;
+      continue;
+    }
+
+    const tagSlice = code.slice(lt, pos + 1);
+    const beforeGt = code.slice(lt, pos).trimEnd();
+    const selfClosing = beforeGt.endsWith('/');
+
+    if (foundDataId) {
+      let immediateText = '';
+      if (!selfClosing) {
+        let tPos = pos + 1;
+        while (tPos < code.length) {
+          const ch = code[tPos];
+          if (ch === '{') {
+            tPos = advancePastBraced(code, tPos);
+            continue;
+          }
+          if (ch === '<') break;
+          tPos++;
+        }
+        immediateText = code.slice(pos + 1, tPos);
+      }
+      const signature = `${tagSlice.replace(/\s+/g, ' ').trim()}|${immediateText.replace(/\s+/g, ' ').trim()}`;
+      const prev = result.get(foundDataId);
+      result.set(foundDataId, prev === undefined ? signature : `${prev}\n${signature}`);
+    }
+
+    i = pos + 1;
+  }
+
+  return result;
+}
+
+export function snapshotProjectFiles(projectId: string): Map<string, string> {
+  const files = new Map<string, string>();
+  if (!projectId) return files;
+  try {
+    const record = getProject(projectId);
+    const rawFiles = record?.data?.files;
+    if (rawFiles && typeof rawFiles === 'object') {
+      for (const [filePath, content] of Object.entries(rawFiles)) {
+        if (typeof content === 'string') {
+          files.set(filePath, content);
+        }
+      }
+    }
+  } catch {
+    // Snapshot failure must never abort a turn
+  }
+  return files;
+}
+
+export function diffTurnChanges(
+  before: Map<string, string>,
+  after: Map<string, string>,
+): TurnFileChange[] {
+  const paths = new Set<string>([...before.keys(), ...after.keys()]);
+  const changes: TurnFileChange[] = [];
+
+  for (const filePath of [...paths].sort()) {
+    const beforeCode = before.get(filePath);
+    const afterCode = after.get(filePath);
+    if (beforeCode === afterCode) continue;
+
+    if (!/\.(tsx|jsx)$/i.test(filePath)) {
+      changes.push({ path: filePath, addedIds: [], removedIds: [], changedIds: [] });
+      continue;
+    }
+
+    const beforeIds = extractJsxDataIdSignatures(beforeCode);
+    const afterIds = extractJsxDataIdSignatures(afterCode);
+    const addedIds: string[] = [];
+    const removedIds: string[] = [];
+    const changedIds: string[] = [];
+
+    for (const [id, sig] of afterIds) {
+      const prevSig = beforeIds.get(id);
+      if (prevSig === undefined) addedIds.push(id);
+      else if (prevSig !== sig) changedIds.push(id);
+    }
+    for (const id of beforeIds.keys()) {
+      if (!afterIds.has(id)) removedIds.push(id);
+    }
+
+    changes.push({ path: filePath, addedIds, removedIds, changedIds });
+  }
+
+  return changes;
+}
 
 export function assertProjectScopedPath(filePath: unknown): void {
   const p = String(filePath ?? '').trim();
@@ -57,6 +268,7 @@ export interface McpBridgeOptions {
   port?: number;
   host?: string;
   requestTimeoutMs?: number;
+  spawn?: typeof spawn;
 }
 
 export interface ActiveCanvasTab {
@@ -75,6 +287,7 @@ export class McpBridge {
   private port: number;
   private host: string;
   private requestTimeoutMs: number;
+  private spawnFn: typeof spawn;
 
   private static readonly MAX_HTTP_SERVER_RETRIES = 10;
   private static readonly HTTP_SERVER_RETRY_DELAY_MS = 100;
@@ -83,6 +296,7 @@ export class McpBridge {
     this.port = options?.port ?? 8082;
     this.host = options?.host ?? '127.0.0.1';
     this.requestTimeoutMs = options?.requestTimeoutMs ?? 45000;
+    this.spawnFn = options?.spawn ?? spawn;
   }
 
   public getActiveClientCount(): number {
@@ -713,7 +927,11 @@ function refreshModelsInBackground(): void {
             }
           } catch { /* ignore */ }
 
-          const revymeSystemPreamble = `You are the Revyme Website Builder AI Assistant.
+          const cliSystemDirective = composeSystemInstructions({ harness: 'mcp-cli' });
+
+          const revymeSystemPreamble = `${cliSystemDirective}
+
+You are the Revyme Website Builder AI Assistant.
 You are embedded directly inside Revyme Website Builder — a visual, code-first website builder where real Next.js and React code is the document.
 
 [Active Project Details]
@@ -759,7 +977,9 @@ User request:
 `;
 
           const effectivePrompt = existingSessionId
-            ? `[Revyme Context: Project ID: ${effectiveProjectId} | Chat: ${chatId}]
+            ? `${SHARED_WRITER_DIRECTIVE}
+
+[Revyme Context: Project ID: ${effectiveProjectId} | Chat: ${chatId}]
 [Revyme instruction: Directly execute visual changes via call_mcp_tool (fragments.insert, fragments.replace, styles.set, components.extract, text.set, meta.guide). For single sections/cards/buttons/screenshots use the 2-3 call Fast-Path via fragments.insert or fragments.replace without creating tokens or components. Never use run_command or terminal scripts. If PLAN_VALIDATION_FAILED occurs, resolve offending node styles directly using styles.set.]
 ${contextBlock ? `\n[Editor Context]\n${contextBlock}\n` : ''}
 ${userPrompt}`
@@ -785,6 +1005,7 @@ ${userPrompt}`
             args.push('--conversation', existingSessionId);
           }
 
+          const beforeFiles = snapshotProjectFiles(effectiveProjectId);
           let childProcess: any = null;
           try {
             const childEnv = {
@@ -794,7 +1015,7 @@ ${userPrompt}`
               REVYME_MCP_BRIDGE_URL: 'http://127.0.0.1:8082',
               REVYME_BRANCH_ID: 'main',
             };
-            childProcess = spawn(bin, args, {
+            childProcess = this.spawnFn(bin, args, {
               cwd: process.cwd(),
               env: childEnv,
             });
@@ -880,6 +1101,7 @@ ${userPrompt}`
           });
 
           childProcess.on('close', (code: number | null) => {
+            if (res.writableEnded) return;
             if (buffer.trim()) {
               try {
                 const ev = JSON.parse(buffer.trim());
@@ -889,6 +1111,11 @@ ${userPrompt}`
               } catch {
                 sendEvent({ type: 'text', text: buffer.trim() });
               }
+            }
+            const afterFiles = snapshotProjectFiles(effectiveProjectId);
+            const changes = diffTurnChanges(beforeFiles, afterFiles);
+            if (changes.length > 0) {
+              sendEvent({ type: 'turn_changes', changes });
             }
             sendEvent({ type: 'done' });
             res.end();
