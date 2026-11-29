@@ -2,7 +2,7 @@
 // (rects, computed styles, hit-testing, bbox, element capture). Extracted
 // verbatim from bridge-sandbox.ts (Phase 7 split).
 
-import type { RectLike, ChildRect, CornersLike, ViewportSummaryItem } from '../sandbox-api';
+import type { RectLike, ChildRect, CornersLike, ViewportSummaryItem, CodeComponentSourceLoc } from '../sandbox-api';
 import {
   type CaptureSetupState,
   hasVisibleChildren,
@@ -104,6 +104,48 @@ export function getElementIdsAtPoint(x: number, y: number): string[] {
       if (id && !ids.includes(id)) ids.push(id);
     }
     return ids;
+}
+
+const SOURCE_LOC_RE = /^(.*):(\d+):(\d+)$/;
+
+/**
+ * Resolve the compile-time JSX source location (`data-revyme-loc`) for an inner
+ * element inside a mounted Code Component at iframe coordinates `(x, y)`.
+ */
+export async function resolveCodeComponentLocAtPoint(
+  x: number,
+  y: number,
+): Promise<CodeComponentSourceLoc | null> {
+  if (typeof document === 'undefined') return null;
+  let elements: Element[] = [];
+  if (typeof document.elementsFromPoint === 'function') {
+    const raw = document.elementsFromPoint(x, y);
+    elements = Array.isArray(raw) ? raw : Array.from(raw ?? []);
+  } else if (typeof document.elementFromPoint === 'function') {
+    const hit = document.elementFromPoint(x, y);
+    if (hit) elements = [hit];
+  }
+
+  for (const el of elements) {
+    let cursor: Element | null = el;
+    while (cursor && typeof cursor.closest === 'function') {
+      const locEl: Element | null = cursor.closest('[data-revyme-loc]');
+      if (!locEl || typeof locEl.getAttribute !== 'function') break;
+      const rawLoc = locEl.getAttribute('data-revyme-loc');
+      if (rawLoc) {
+        const match = SOURCE_LOC_RE.exec(rawLoc);
+        if (match) {
+          const line = Number(match[2]);
+          const column = Number(match[3]);
+          if (Number.isFinite(line) && Number.isFinite(column)) {
+            return { file: match[1], line, column };
+          }
+        }
+      }
+      cursor = locEl.parentElement;
+    }
+  }
+  return null;
 }
 
 export function getTransformedCorners(nodeId: string, vpPrefix: string): CornersLike | null {

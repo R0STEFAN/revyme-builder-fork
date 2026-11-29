@@ -59,7 +59,7 @@ import {
 } from './sandbox/style-handlers';
 import {
   getRect, getChildRects, getComputedValues, getContainerRect, getElementIdsAtPoint,
-  getTransformedCorners, getBBox, getViewportSummary, captureElement,
+  resolveCodeComponentLocAtPoint, getTransformedCorners, getBBox, getViewportSummary, captureElement,
 } from './sandbox/read-handlers';
 import { bakeGroupResize, clearGroupResizeBake, liveRefitGroup } from './sandbox/group-resize';
 import { installWheelForwarding } from './wheel-forward';
@@ -445,6 +445,7 @@ const api: SandboxApi = {
   getComputedValues,
   getContainerRect,
   getElementIdsAtPoint,
+  resolveCodeComponentLocAtPoint,
   getTransformedCorners,
   getBBox,
   getViewportSummary,

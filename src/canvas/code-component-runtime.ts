@@ -345,6 +345,63 @@ function canvasInteractionPlugin({ types: t }: any) {
   };
 }
 
+export interface CodeComponentSourceLoc {
+  file: string;
+  line: number;
+  column: number;
+}
+
+/**
+ * Babel plugin that stamps `data-revyme-loc="<file>:<line>:<column>"` on every
+ * JSX opening element so React 19 inner elements map back to source lines
+ * without relying on removed `_debugSource` / `_debugOwner` fiber fields.
+ */
+export function createStampSourceLocPlugin(filePath: string, lineOffset: number) {
+  return function stampSourceLocPlugin({ types: t }: any) {
+    return {
+      visitor: {
+        JSXOpeningElement(path: any) {
+          const { node } = path;
+          // React.Fragment / Fragment reject arbitrary DOM props in React 19 dev mode.
+          if (t.isJSXIdentifier(node.name) && node.name.name === 'Fragment') return;
+          if (
+            t.isJSXMemberExpression(node.name) &&
+            t.isJSXIdentifier(node.name.object) &&
+            node.name.object.name === 'React' &&
+            t.isJSXIdentifier(node.name.property) &&
+            node.name.property.name === 'Fragment'
+          ) {
+            return;
+          }
+          const hasLoc = node.attributes.some(
+            (attr: any) =>
+              t.isJSXAttribute(attr) &&
+              t.isJSXIdentifier(attr.name) &&
+              attr.name.name === 'data-revyme-loc',
+          );
+          if (hasLoc) return;
+          const start = node.loc?.start;
+          if (!start) return;
+          const line = start.line + lineOffset;
+          if (line < 1) return;
+          const column = start.column;
+          node.attributes.push(
+            t.jsxAttribute(
+              t.jsxIdentifier('data-revyme-loc'),
+              t.stringLiteral(`${filePath}:${line}:${column}`),
+            ),
+          );
+        },
+      },
+    };
+  };
+}
+
+function preserveNewlines(match: string): string {
+  const nlCount = (match.match(/\n/g) ?? []).length;
+  return nlCount > 0 ? '\n'.repeat(nlCount) : '';
+}
+
 export function compileCodeComponent(
   code: string,
   componentName: string = 'Component',
@@ -354,9 +411,11 @@ export function compileCodeComponent(
   // (older files left the inner <svg> at a fixed px size → the vector didn't grow
   // when you resized the instance). Idempotent no-op for everything else.
   code = upgradeVectorSetInstanceBranch(code);
-  // Check cache — preview mode gets a separate cache key.
+  // Check cache — preview mode and componentName get separate cache keys so
+  // identically-coded components with different names never share stale
+  // `data-revyme-loc` filenames.
   // Hash the WHOLE source so edits past the file header invalidate.
-  const cacheKey = (opts?.previewMode ? 'preview:' : '') + code.length + ':' + fastContentHash(code);
+  const cacheKey = (opts?.previewMode ? 'preview:' : 'canvas:') + componentName + ':' + code.length + ':' + fastContentHash(code);
   if (opts?.skipCache) {
     codeComponentCache.delete(cacheKey);
   }
@@ -378,14 +437,15 @@ export function compileCodeComponent(
     const hasNativeResponsive = code.includes('withResponsiveProps');
 
     // 1. Strip @canvas and @controls comment blocks (not needed at runtime)
+    // Preserve newline count 1:1 so Babel JSX line numbers match the original file.
     let cleanCode = code
-      .replace(/\/\*\*?\s*@canvas\s*\{[\s\S]*?\}\s*\*\/\s*\n?/g, '')
-      .replace(/\/\*\*?\s*@label\s*"[^"]*"\s*\*\//g, '')
-      .replace(/\/\*\*?\s*@comment\s*"[^"]*"\s*\*\//g, '')
-      .replace(/\/\*\*?\s*@controls\s*\{[\s\S]*?\}\s*\*\//g, '');
+      .replace(/\/\*\*?\s*@canvas\s*\{[\s\S]*?\}\s*\*\/\s*\n?/g, preserveNewlines)
+      .replace(/\/\*\*?\s*@label\s*"[^"]*"\s*\*\//g, preserveNewlines)
+      .replace(/\/\*\*?\s*@comment\s*"[^"]*"\s*\*\//g, preserveNewlines)
+      .replace(/\/\*\*?\s*@controls\s*\{[\s\S]*?\}\s*\*\//g, preserveNewlines);
 
-    // 2. Strip 'use client' directive
-    cleanCode = cleanCode.replace(/^['"]use client['"];?\s*\n?/gm, '');
+    // 2. Strip 'use client' directive while preserving newline count
+    cleanCode = cleanCode.replace(/^['"]use client['"];?\s*\n?/gm, preserveNewlines);
 
     // 2d. Auto-inject missing framer-motion import. Master files
     // (icon-set / component) can drift into a state where
@@ -402,16 +462,19 @@ export function compileCodeComponent(
     // `\s*`, not `\s+`: a minified module writes `from"framer-motion"`, and
     // missing it here injected a SECOND motion binding beside the module's own
     // — "Identifier 'motion' has already been declared", component dead.
+    let prependedLines = 1; // Leading IIFE wrapper line `(function(__require, __import, React) {\n`
     if (/\bmotion\./.test(cleanCode) &&
         !/from\s*['"]framer-motion['"]/.test(cleanCode)) {
       trace.action('code-component-runtime:auto-inject-motion-import', { componentName });
       cleanCode = `import { motion } from 'framer-motion';\n` + cleanCode;
+      prependedLines += 1;
     }
 
     // Auto-inject missing Children import if code component references Children.<method>
     if (/\bChildren\./.test(cleanCode) &&
         !/import\s+[^;]*\bChildren\b[^;]*from\s*['"]react['"]/.test(cleanCode)) {
       cleanCode = `import { Children } from 'react';\n` + cleanCode;
+      prependedLines += 1;
     }
 
     // 3. Convert imports to require calls for our module scope
@@ -433,13 +496,15 @@ export function compileCodeComponent(
     cleanCode = cleanCode
       .replace(/import\s*React\s*,\s*\{([^}]+)\}\s*from\s*['"]react['"]/g,
         'const {$1} = __require("react")')
-      .replace(/import\s+React\s*from\s*['"]react['"]/g, '/* React provided by runtime */')
+      .replace(/import\s+React\s*from\s*['"]react['"]/g,
+        (m) => '/* React provided by runtime */' + preserveNewlines(m))
       // …and the NAMESPACE form of the same thing. React is already in scope
       // as the wrapper's own parameter, so binding it again is
       // `Identifier 'React' has already been declared` and the whole module
       // compiles to null — a published component written
       // `import * as React from "react"` rendered as nothing at all.
-      .replace(/import\s*\*\s*as\s+React\s*from\s*['"]react['"]\s*;?/g, '/* React provided by runtime */')
+      .replace(/import\s*\*\s*as\s+React\s*from\s*['"]react['"]\s*;?/g,
+        (m) => '/* React provided by runtime */' + preserveNewlines(m))
       // `import * as X from "…"` — the namespace form for everything else.
       .replace(/import\s*\*\s*as\s+(\w+)\s*from\s*['"]([^'"]+)['"]/g,
         'const $1 = __require("$2")')
@@ -447,8 +512,8 @@ export function compileCodeComponent(
         'const $1 = __require("$3").default || __require("$3"); const {$2} = __require("$3")')
       .replace(/import\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"]/g, 'const {$1} = __require("$2")')
       .replace(/import\s+(\w+)\s*from\s*['"]([^'"]+)['"]/g, 'const $1 = __require("$2").default || __require("$2")')
-      // A bare side-effect import has nothing to bind; drop it.
-      .replace(/import\s*['"][^'"]+['"]\s*;?/g, '');
+      // A bare side-effect import has nothing to bind; drop it while keeping line count.
+      .replace(/import\s*['"][^'"]+['"]\s*;?/g, preserveNewlines);
 
     // A NAMED export is legal in a module and a syntax error inside the IIFE
     // below. A publisher appends a metadata export to everything it
@@ -456,22 +521,25 @@ export function compileCodeComponent(
     // component with a named export failed the same way.
     cleanCode = cleanCode
       .replace(/export\s+(const|let|var|function|class|async|interface|type)\b/g, '$1')
-      .replace(/export\s*\{[^}]*\}\s*;?/g, '');
+      .replace(/export\s*\{[^}]*\}\s*;?/g, preserveNewlines);
 
     // 4. Convert export default → variable assignment
     cleanCode = cleanCode.replace(/export\s+default\s+function\s+(\w+)/, 'var __CODE_COMPONENT__ = function $1');
-    cleanCode = cleanCode.replace(/export\s+default\s+/, 'var __CODE_COMPONENT__ = ');
+    cleanCode = cleanCode.replace(/export\s+default\s+/, (m) => 'var __CODE_COMPONENT__ = ' + preserveNewlines(m));
 
     // 4b. Rewrite dynamic import('...') calls to use our injected __import resolver
     cleanCode = cleanCode.replace(/\bimport\s*\(([^)]+)\)/g, '__import($1)');
 
     // 5. Wrap in IIFE so Babel treats it as a script (not module) and return works
     const wrapped = `(function(__require, __import, React) {\n${cleanCode}\nreturn __CODE_COMPONENT__;\n})`;
+    const lineOffset = -prependedLines;
 
     const result = transform(wrapped, {
       presets: ['react', 'typescript'],
       filename: `${componentName}.tsx`,
-      plugins: opts?.previewMode ? [] : [canvasInteractionPlugin],
+      plugins: opts?.previewMode
+        ? []
+        : [canvasInteractionPlugin, createStampSourceLocPlugin(`${componentName}.tsx`, lineOffset)],
     });
 
     if (!result.code) throw new Error('Babel transform returned empty code');

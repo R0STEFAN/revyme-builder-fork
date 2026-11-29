@@ -8,8 +8,9 @@ import type { ViewportConfig, NodeOverride } from '@/shared/types';
 import type { CanvasNode } from '@/code/parsing/parser';
 import type { TextEditFitResult, SerializedNodeMap } from './protocol';
 import type { CaptureSetupState } from './sandbox/visual-settle';
+import type { CodeComponentSourceLoc } from '@/canvas/code-component-runtime';
 
-export type { CaptureSetupState };
+export type { CaptureSetupState, CodeComponentSourceLoc };
 
 /** Convenience alias used in RenderInput. NodeOverride lives in shared/types. */
 type NodeLocaleOverride = NodeOverride;
@@ -196,6 +197,7 @@ export interface SandboxApi {
   ): Record<string, string> | Promise<Record<string, string>>;
   getContainerRect(): RectLike | null | Promise<RectLike | null>;
   getElementIdsAtPoint(x: number, y: number): string[] | Promise<string[]>;
+  resolveCodeComponentLocAtPoint(x: number, y: number): Promise<CodeComponentSourceLoc | null>;
   getTransformedCorners(
     nodeId: string,
     vpPrefix: string,

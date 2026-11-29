@@ -9,6 +9,7 @@
 import { trace } from '@/shared/debug-trace';
 import type { CaptureSetupState } from '@/canvas-sandbox/sandbox/visual-settle';
 import type { ViewportSummaryItem } from '@/canvas-sandbox/sandbox-api';
+import type { CodeComponentSourceLoc } from './code-component-runtime';
 
 // ─── Bridge Interface ──────────────────────────────────────────────────────
 // Methods that read or write canvas DOM. Sync read methods are served from
@@ -74,6 +75,9 @@ export interface CanvasBridge {
 
   /** Get node IDs of elements at a screen point (hit testing). */
   getElementIdsAtPoint(x: number, y: number): string[];
+
+  /** Resolve compile-time source location (`data-revyme-loc`) inside a code component at a point. */
+  resolveCodeComponentLocAtPointAsync?(x: number, y: number): Promise<CodeComponentSourceLoc | null>;
 
   // ─── Write methods (fire-and-forget) ─────────────────────────────────
 
@@ -189,6 +193,7 @@ class NullBridge implements CanvasBridge {
   async getViewportSummaryAsync(): Promise<ViewportSummaryItem[]> { return []; }
   getContainerRect(): DOMRect | null { return null; }
   getElementIdsAtPoint(): string[] { return []; }
+  async resolveCodeComponentLocAtPointAsync(): Promise<CodeComponentSourceLoc | null> { return null; }
   patchStyles(): void {}
   patchAttrsAndStyles(): void {}
   setInnerHTML(): void {}

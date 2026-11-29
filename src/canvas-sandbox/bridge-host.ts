@@ -15,7 +15,7 @@
 
 import * as Comlink from 'comlink';
 import type { CanvasBridge } from '@/canvas/canvas-bridge';
-import type { SandboxApi, RenderInput, PatchUpdate, TextEditCommand, CaptureSetupState, ViewportSummaryItem } from './sandbox-api';
+import type { SandboxApi, RenderInput, PatchUpdate, TextEditCommand, CaptureSetupState, ViewportSummaryItem, CodeComponentSourceLoc } from './sandbox-api';
 import type { TextEditFitResult, SandboxEvent, TextEditSnapshot } from './protocol';
 import { isSandboxEvent, serializeNodeMap } from './protocol';
 import type { ViewportConfig } from '@/shared/types';
@@ -810,6 +810,11 @@ export class PostMessageBridge implements CanvasBridge {
   async getElementIdsAtPointAsync(x: number, y: number): Promise<string[]> {
     if (!this.remote) return [];
     return await this.remote.getElementIdsAtPoint(x, y);
+  }
+
+  async resolveCodeComponentLocAtPointAsync(x: number, y: number): Promise<CodeComponentSourceLoc | null> {
+    if (!this.remote) return null;
+    return (await this.remote.resolveCodeComponentLocAtPoint(x, y)) ?? null;
   }
 
   getElement(_nodeId: string, _vpPrefix: string): HTMLElement | null {

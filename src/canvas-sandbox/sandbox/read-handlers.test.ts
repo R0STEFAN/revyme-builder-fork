@@ -4,7 +4,7 @@ import path from 'node:path';
 import sandboxConfig from '../../../vite.sandbox.config';
 import previewConfig from '../../../vite.preview.config';
 import { setContentRoot, setCurrentSandboxTransform } from './sandbox-state';
-import { captureElement, getViewportSummary } from './read-handlers';
+import { captureElement, getViewportSummary, resolveCodeComponentLocAtPoint } from './read-handlers';
 
 const toPngMock = vi.fn().mockResolvedValue('data:image/png;base64,ok');
 const toJpegMock = vi.fn().mockResolvedValue('data:image/jpeg;base64,ok');
@@ -402,6 +402,70 @@ describe('getViewportSummary', () => {
       });
     } finally {
       createRangeSpy.mockRestore();
+    }
+  });
+});
+
+describe('resolveCodeComponentLocAtPoint', () => {
+  it('resolves closest [data-revyme-loc] ancestor and parses paths containing colons from the right', async () => {
+    const outer = document.createElement('div');
+    outer.setAttribute('data-revyme-loc', 'C:\\repo:main\\Card.tsx:14:6');
+    const inner = document.createElement('span');
+    outer.appendChild(inner);
+    document.body.appendChild(outer);
+
+    const origElementsFromPoint = document.elementsFromPoint;
+    (document as any).elementsFromPoint = vi.fn().mockReturnValue([inner, outer]);
+    try {
+      const loc = await resolveCodeComponentLocAtPoint(50, 80);
+      expect(loc).toEqual({
+        file: 'C:\\repo:main\\Card.tsx',
+        line: 14,
+        column: 6,
+      });
+    } finally {
+      (document as any).elementsFromPoint = origElementsFromPoint;
+      outer.remove();
+    }
+  });
+
+  it('falls back to document.elementFromPoint when elementsFromPoint is unavailable', async () => {
+    const card = document.createElement('section');
+    card.setAttribute('data-revyme-loc', 'ns:Hero.tsx:7:4');
+    const label = document.createElement('p');
+    card.appendChild(label);
+    document.body.appendChild(card);
+
+    const origElementsFromPoint = document.elementsFromPoint;
+    const origElementFromPoint = document.elementFromPoint;
+    (document as any).elementsFromPoint = undefined;
+    (document as any).elementFromPoint = vi.fn().mockReturnValue(label);
+    try {
+      const loc = await resolveCodeComponentLocAtPoint(12, 34);
+      expect(loc).toEqual({ file: 'ns:Hero.tsx', line: 7, column: 4 });
+    } finally {
+      (document as any).elementsFromPoint = origElementsFromPoint;
+      (document as any).elementFromPoint = origElementFromPoint;
+      card.remove();
+    }
+  });
+
+  it('returns null when no element matches or when data-revyme-loc is malformed', async () => {
+    const plain = document.createElement('div');
+    const malformed = document.createElement('span');
+    malformed.setAttribute('data-revyme-loc', 'Card.tsx:notanumber:2');
+    plain.appendChild(malformed);
+    document.body.appendChild(plain);
+
+    const origElementsFromPoint = document.elementsFromPoint;
+    (document as any).elementsFromPoint = vi.fn().mockReturnValue([malformed, plain]);
+    try {
+      expect(await resolveCodeComponentLocAtPoint(0, 0)).toBeNull();
+      (document as any).elementsFromPoint = vi.fn().mockReturnValue([]);
+      expect(await resolveCodeComponentLocAtPoint(0, 0)).toBeNull();
+    } finally {
+      (document as any).elementsFromPoint = origElementsFromPoint;
+      plain.remove();
     }
   });
 });
