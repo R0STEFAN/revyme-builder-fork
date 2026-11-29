@@ -20,10 +20,11 @@
 
 import { getDefaultStore } from 'jotai';
 import { setExternalRunObserver, type ExternalRunObserver } from '@/ai/agent/bridge-tools';
+import { foldAgentSession, type RevymeAgentEvent } from '@/ai/agent/session-events';
 import {
   agentStatusAtom, agentErrorAtom, agentConversationAtom, agentStreamAtom, agentToolsAtom,
   agentBlocksAtom, agentReasoningAtom, agentChangedFilesAtom,
-  type AgentToolEntry, type AgentBlock, type AgentTurn, type AgentChangedFile,
+  type AgentTurn, type AgentChangedFile,
 } from '@/code/stores/agent-chat-store';
 import {
   activeAgentChatIdAtom, loadedAgentChatIdAtom, resolveAgentChatId, newAgentChatId, getAgentChat, saveAgentChat,
@@ -57,9 +58,10 @@ function activeFrameKey(): string {
 let mirror: {
   runId: string;
   instruction: string;
-  tools: AgentToolEntry[];
-  blocks: AgentBlock[];
-  byId: Map<string, AgentToolEntry>;
+  events: RevymeAgentEvent[];
+  seq: number;
+  baseTurns: AgentTurn[];
+  toolNames: Map<string, string>;
 } | null = null;
 
 /** The chat the work lands in: the open one, loaded if the panel never
@@ -88,10 +90,27 @@ export function clientLabel(client: string | undefined): string {
   return known[client.toLowerCase()] ?? client;
 }
 
-function publish(): void {
-  if (!mirror) return;
-  store.set(agentToolsAtom, [...mirror.tools]);
-  store.set(agentBlocksAtom, [...mirror.blocks]);
+function syncFoldedState(
+  run: NonNullable<typeof mirror>,
+  opts: { trailingAssistant?: AgentTurn; changes?: AgentChangedFile[] } = {},
+): AgentTurn[] {
+  const view = foldAgentSession(run.events);
+  const runTurns = [...view.turns];
+  if (opts.trailingAssistant && runTurns[runTurns.length - 1]?.role !== 'assistant') {
+    runTurns.push(opts.trailingAssistant);
+  }
+  const conversation = [...run.baseTurns, ...runTurns];
+  store.set(agentConversationAtom, conversation);
+  store.set(agentStreamAtom, view.liveTurn?.text ?? '');
+  store.set(agentToolsAtom, [...(view.liveTurn?.tools ?? [])]);
+  store.set(agentBlocksAtom, [...(view.liveTurn?.blocks ?? [])]);
+  store.set(agentReasoningAtom, view.liveTurn?.reasoning ?? '');
+  if (opts.changes !== undefined) {
+    store.set(agentChangedFilesAtom, opts.changes);
+  }
+  store.set(agentErrorAtom, view.error);
+  store.set(agentStatusAtom, view.status);
+  return conversation;
 }
 
 export const externalRunMirror: ExternalRunObserver = {
@@ -99,41 +118,55 @@ export const externalRunMirror: ExternalRunObserver = {
     const via = clientLabel(client);
     openChatForWork();
     const instruction = request?.trim() || `Work asked for in ${via}`;
-    const ask: AgentTurn = { role: 'user', text: instruction, via };
-    store.set(agentConversationAtom, (c) => [...c, ask]);
-    store.set(agentStreamAtom, '');
-    store.set(agentToolsAtom, []);
-    store.set(agentBlocksAtom, []);
-    store.set(agentReasoningAtom, '');
-    store.set(agentChangedFilesAtom, []);
-    store.set(agentErrorAtom, null);
-    store.set(agentStatusAtom, 'running');
-    mirror = { runId, instruction, tools: [], blocks: [], byId: new Map() };
+    const baseTurns = [...store.get(agentConversationAtom)];
+    mirror = {
+      runId,
+      instruction,
+      events: [
+        { seq: 1, ts: Date.now(), origin: 'external-mcp', type: 'turn_started', turnId: runId, text: instruction, via },
+      ],
+      seq: 1,
+      baseTurns,
+      toolNames: new Map(),
+    };
+    syncFoldedState(mirror, { changes: [] });
     beginCanvasRunPresence(runId, instruction, activeFrameKey());
     trace.action('agent-external-run:begin', { runId, via });
   },
 
   toolStart({ id, name, input }) {
     if (!mirror) return;
-    const entry: AgentToolEntry = { id, name, ok: null, count: countFor(input) };
-    mirror.tools.push(entry);
-    mirror.byId.set(id, entry);
-    const last = mirror.blocks[mirror.blocks.length - 1];
-    if (last?.kind === 'tools') last.tools.push(entry);
-    else mirror.blocks.push({ kind: 'tools', tools: [entry] });
-    publish();
+    mirror.toolNames.set(id, name);
+    mirror.events.push({
+      seq: ++mirror.seq,
+      ts: Date.now(),
+      origin: 'external-mcp',
+      type: 'tool_started',
+      id,
+      name,
+      count: countFor(input),
+    });
+    syncFoldedState(mirror);
     stepCanvasRunTool(mirror.runId, name, input, activeFrameKey());
   },
 
   toolEnd({ id, ok, content, image, ms }) {
-    const entry = mirror?.byId.get(id);
-    if (!entry) return;
-    entry.ok = ok;
-    entry.ms = ms;
-    if (!ok) entry.detail = humanizeFailure(content);
-    if (image) entry.image = image;
-    publish();
-    if (entry.name === 'waiting_on' && ok) {
+    if (!mirror) return;
+    const name = mirror.toolNames.get(id);
+    if (!name) return;
+    mirror.events.push({
+      seq: ++mirror.seq,
+      ts: Date.now(),
+      origin: 'external-mcp',
+      type: 'tool_finished',
+      id,
+      ok,
+      ...(!ok ? { detail: humanizeFailure(content) } : {}),
+      ...(ms !== undefined ? { ms } : {}),
+      ...(image ? { image } : {}),
+    });
+    syncFoldedState(mirror);
+    if (name === 'waiting_on' && ok) {
       resumeWorkingFrames();
     }
     // A tool landed — refresh every panel that reads the project (as the chat does).
@@ -143,30 +176,54 @@ export const externalRunMirror: ExternalRunObserver = {
   end({ runId, changes, summary, stopped }) {
     const run = mirror && mirror.runId === runId ? mirror : null;
     mirror = null;
-    const blocks: AgentBlock[] = run ? [...run.blocks] : [];
     const closing = summary?.trim() || (stopped ? 'Stopped from the editor.' : '');
-    if (closing) blocks.push({ kind: 'text', text: closing });
-    const reply: AgentTurn = {
-      role: 'assistant',
-      text: closing,
-      blocks,
-      tools: run ? run.tools : [],
-      changes: changes as AgentChangedFile[],
-    };
-    const conversation = [...store.get(agentConversationAtom), reply];
-    store.set(agentConversationAtom, conversation);
-    store.set(agentChangedFilesAtom, changes as AgentChangedFile[]);
-    store.set(agentStreamAtom, '');
-    store.set(agentToolsAtom, []);
-    store.set(agentBlocksAtom, []);
-    store.set(agentStatusAtom, 'idle');
+    const typedChanges = changes as AgentChangedFile[];
+    let conversation: AgentTurn[];
+
+    if (run) {
+      run.events.push({
+        seq: ++run.seq,
+        ts: Date.now(),
+        origin: 'external-mcp',
+        type: 'turn_completed',
+        changes: typedChanges,
+        ...(closing ? { summary: closing } : {}),
+      });
+      conversation = syncFoldedState(run, {
+        changes: typedChanges,
+        trailingAssistant: {
+          role: 'assistant',
+          text: closing,
+          blocks: closing ? [{ kind: 'text', text: closing }] : [],
+          tools: [],
+          changes: typedChanges,
+        },
+      });
+    } else {
+      const reply: AgentTurn = {
+        role: 'assistant',
+        text: closing,
+        blocks: closing ? [{ kind: 'text', text: closing }] : [],
+        tools: [],
+        changes: typedChanges,
+      };
+      conversation = [...store.get(agentConversationAtom), reply];
+      store.set(agentConversationAtom, conversation);
+      store.set(agentChangedFilesAtom, typedChanges);
+      store.set(agentStreamAtom, '');
+      store.set(agentToolsAtom, []);
+      store.set(agentBlocksAtom, []);
+      store.set(agentReasoningAtom, '');
+      store.set(agentErrorAtom, null);
+      store.set(agentStatusAtom, 'idle');
+    }
     store.set(projectVersionAtom, (v) => v + 1);
 
     if (run) {
       endCanvasRunPresence(runId, {
         stopped,
         summary,
-        targetNodeIds: collectChangedNodeIds(changes as AgentChangedFile[]),
+        targetNodeIds: collectChangedNodeIds(typedChanges),
       });
     } else {
       clearWorkingFrames();

@@ -12,27 +12,25 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type React from 'react';
-import { useAtom, useAtomValue, useSetAtom } from 'jotai';
-import type { AgentAttachedNode, AgentBlock, AgentTurnImage } from '@/code/stores/agent-chat-store';
+import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai';
+import type { AgentAttachedNode, AgentTurn, AgentTurnImage } from '@/code/stores/agent-chat-store';
 import {
   agentStatusAtom, agentErrorAtom, agentConversationAtom, agentStreamAtom,
   agentToolsAtom, agentBlocksAtom, agentReasoningAtom, agentChangedFilesAtom, effectiveAgentConfigAtom, agentEnginesAtom, agentServiceReachableAtom,
-  isAgentConfiguredAtom, agentEffortAtom, effortFor, effortWire, agentQueuedRequestAtom, agentAttachedNodeAtom, agentDraftPromptAtom, agentStagedTasksAtom, type AgentStagedTask, type AgentToolEntry, type AgentChangedFile,
+  isAgentConfiguredAtom, agentEffortAtom, effortFor, effortWire, agentQueuedRequestAtom, agentAttachedNodeAtom, agentDraftPromptAtom, agentStagedTasksAtom, type AgentToolEntry, type AgentChangedFile,
 } from '@/code/stores/agent-chat-store';
 import { useProjectSkills, listProjectSkills } from '@/code/stores/project-skills-store';
 import { invokedSkillNames } from '@/code/project/skills-config';
 import { SkillMenu, SkillText, slashQueryAt, applySkillPick, matchSkills, skillSegments } from './SkillMenu';
 import { settingsOverlayOpenAtom, settingsSectionAtom } from '@/code/stores/website-settings-store';
-import { renderMarkdown } from './markdown';
 import { countFor } from './activity';
-import { ActivityList } from './ActivityCard';
-import { ReasoningCard } from './ReasoningCard';
-import ChangesCard from './ChangesCard';
+import { ChatTranscript, ImageStrip } from './chat-ui/ChatTranscript';
 import {
   buildAgentHistory, fileToAttachment, imageFilesFromClipboard, roomFor,
   MAX_ATTACHMENTS, type AgentAttachment,
 } from './attachments';
 import { streamAgentTurn, fetchAgentEngines } from '@/ai/agent/agent-client';
+import { foldAgentSession, type RevymeAgentEvent } from '@/ai/agent/session-events';
 import { buildAgentContextBlock } from '@/ai/agent/editor-context';
 import { surfaceForRequest, resolveAgentSurface, surfaceCopy } from '@/ai/agent/surface';
 import { readAgentSurface } from '@/ai/agent/surface-state';
@@ -46,7 +44,7 @@ import {
   setAgentChatConversationId, migrateFileKeyedHistory, newAgentChatId, resolveAgentChatId,
 } from '@/code/stores/agent-chats-store';
 import { NEW_CHAT_TITLE, chatTitleFrom, relativeAge, type AgentChat as StoredAgentChat } from '@/code/project/agent-chats-config';
-import { turnsFromStored, storedFromTurns, visibleBlocks } from './transcript-io';
+import { turnsFromStored, storedFromTurns } from './transcript-io';
 import DropdownMenu, { type DropdownMenuEntry } from '@/design-system/DropdownMenu';
 import ConfirmDialog from '@/design-system/ConfirmDialog';
 import { BranchSelector, BranchCreateModal } from './BranchSwitcher';
@@ -66,145 +64,6 @@ export { humanizeFailure };
 let consumedQueuedNonce = -1;
 /** A refused Settings request waits for an explicit Retry, never an incidental rerender. */
 let attemptedQueuedNonce = -1;
-
-/** "." → ".." → "..." on a slow cycle. A static ellipsis reads as a frozen
- *  row; the movement is the only thing that says the run is still alive
- *  between tool calls, when nothing else on screen changes. */
-function Ellipsis() {
-  const [n, setN] = useState(1);
-  useEffect(() => {
-    const id = setInterval(() => setN((v) => (v % 3) + 1), 420);
-    return () => clearInterval(id);
-  }, []);
-  return <span className="inline-block w-3 text-left">{'.'.repeat(n)}</span>;
-}
-
-function BusyDots() {
-  return (
-    <span className="inline-flex gap-[2px] align-middle">
-      {[0, 1, 2].map((i) => (
-        <span
-          key={i}
-          className="h-[3px] w-[3px] animate-pulse rounded-full bg-current opacity-60"
-          style={{ animationDelay: `${i * 0.16}s` }}
-        />
-      ))}
-    </span>
-  );
-}
-
-/** The model's deliberation: collapsed by default, muted, and visually
- *  separate from the answer. Open it when you want to know WHY, not WHAT.
- *
- *  Now only for turns saved before the thinking got its own card in the
- *  blocks (ReasoningCard.tsx) — they carry `reasoning` but no reasoning block.
- *
- *  Only rendered when there IS reasoning. The BYOK providers stream it
- *  (`reasoning_delta`); Claude Code's headless output does NOT expose
- *  thinking content in any form — verified against 2.1.277 via the thinking
- *  block type, MAX_THINKING_TOKENS and --include-partial-messages — so on
- *  that engine this block correctly stays absent rather than showing an
- *  empty shell that never fills. */
-function ThoughtBlock({ text, live }: { text: string; live?: boolean }) {
-  const [open, setOpen] = useState(false);
-  if (!text.trim()) return null;
-  return (
-    <div className="px-0.5">
-      {/* One muted line, like an activity step — deliberately NOT a bordered
-          uppercase box. Reasoning is an aside the reader can open, and giving
-          it a container made the least important thing in the turn look like
-          the most important. */}
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-baseline gap-1.5 text-left text-[12px] leading-relaxed text-[var(--text-tertiary)] transition-colors hover:text-[var(--text-secondary)]"
-      >
-        {live && <BusyDots />}
-        <span>Thought</span>
-        <span className="text-[10px] text-[var(--text-disabled)]">{open ? '▾' : '▸'}</span>
-      </button>
-      {open && (
-        <p className="mt-2 max-h-40 overflow-y-auto whitespace-pre-wrap break-words text-[12px] leading-relaxed text-[var(--text-secondary)]">
-          {text}
-        </p>
-      )}
-    </div>
-  );
-}
-
-// The run's tool calls render through ActivityCard.tsx (a bounded card that
-// scrolls within itself; a capture is its own card).
-
-/**
- * A message.
- *
- * MONOCHROME on purpose. The accent used to fill the user's bubble, which made
- * every prompt the loudest thing in a panel whose actual subject is the
- * website — and the accent is the selection colour, so it read as "this is
- * selected". Both roles now sit on neutral surfaces and the accent goes back to
- * meaning selection.
- *
- * The assistant gets NO container: its reply is the panel's main text, and
- * boxing it made a paragraph look like a notification. Only the user's prompt
- * is enclosed, which is what distinguishes the two without any colour at all.
- */
-function Bubble({ role, children }: { role: 'user' | 'assistant'; children: React.ReactNode }) {
-  if (role === 'assistant') {
-    return (
-      <div className="px-0.5 text-[12px] leading-relaxed text-[var(--text-prose)] break-words">
-        {children}
-      </div>
-    );
-  }
-  return (
-    <div className="cut-corners bg-[var(--bg-hover)]/50 px-2.5 py-1.5 text-[12px] leading-relaxed whitespace-pre-wrap break-words text-[var(--text-secondary)]">
-      {children}
-    </div>
-  );
-}
-
-/** An assistant reply is Markdown; what the USER typed is literal text and is
- *  never parsed — their asterisks are their own. */
-function AssistantText({ text }: { text: string }) {
-  return <Bubble role="assistant">{renderMarkdown(text)}</Bubble>;
-}
-
-/**
- * Pasted images — the composer's pending strip and a sent turn's record share
- * this. `onRemove` is what makes it the composer's: a sent message is history
- * and offers nothing to remove.
- *
- * Fixed square tiles, `object-cover`: a reference can be any aspect (a tall
- * page capture, a wide banner), and letting each set its own box would make
- * the strip jump around as images are added.
- */
-function ImageStrip({ images, onRemove }: { images: readonly (AgentTurnImage & { id?: string })[]; onRemove?: (index: number) => void }) {
-  if (images.length === 0) return null;
-  return (
-    <div className="flex flex-wrap gap-1.5">
-      {images.map((im, i) => (
-        <div key={im.id ?? i} className="group relative h-12 w-12 shrink-0">
-          <img
-            src={im.thumb}
-            alt={onRemove ? 'Image to send with your message' : 'Image sent with this message'}
-            className="h-full w-full cut-corners border border-[var(--border-default)] object-cover"
-          />
-          {onRemove && (
-            <button
-              type="button"
-              title="Remove image"
-              aria-label="Remove image"
-              onClick={() => onRemove(i)}
-              className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full border border-[var(--border-default)] bg-[var(--bg-panel)] text-[11px] leading-none text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
-            >
-              &times;
-            </button>
-          )}
-        </div>
-      ))}
-    </div>
-  );
-}
 
 function CheckIcon() {
   return (
@@ -316,10 +175,25 @@ function ChatSwitcher({ activeId, title, disabled, onPick, onNew, onDelete }: {
 /** How tall the composer may grow before it scrolls instead (~10 lines). */
 const COMPOSER_MAX_HEIGHT = 200;
 
-/** The in-flight run's abort handle. Module-level for the same reason the chat
- *  ids are atoms: Stop has to work from whichever panel the user is looking at,
- *  not only from the one that started the run. */
+interface ActiveChatRun {
+  chatId: string | null;
+  conversationId?: string;
+  abort: AbortController;
+  events: RevymeAgentEvent[];
+  seq: number;
+  baseTurns: AgentTurn[];
+  changes: AgentChangedFile[];
+  pendingNote: string;
+  startedAt: Map<string, number>;
+  finalized: boolean;
+  failed: boolean;
+}
+
+/** The in-flight run handle. Module-level for the same reason the chat ids
+ *  are atoms: Stop and mid-turn steering have to work from whichever panel
+ *  the user is looking at, not only from the one that started the run. */
 let runAbort: AbortController | null = null;
+let activeRun: ActiveChatRun | null = null;
 
 function formatAttachedContextLines(ref: AgentAttachedNode): string[] {
   const lines: string[] = [];
@@ -342,6 +216,7 @@ function formatAttachedContextLines(ref: AgentAttachedNode): string[] {
 }
 
 export default function AgentChat() {
+  const store = useStore();
   const [status, setStatus] = useAtom(agentStatusAtom);
   const [error, setError] = useAtom(agentErrorAtom);
   const [conversation, setConversation] = useAtom(agentConversationAtom);
@@ -349,7 +224,7 @@ export default function AgentChat() {
   const [tools, setTools] = useAtom(agentToolsAtom);
   const [liveBlocks, setLiveBlocks] = useAtom(agentBlocksAtom);
   const [reasoning, setReasoning] = useAtom(agentReasoningAtom);
-  const [changed, setChanged] = useAtom(agentChangedFilesAtom);
+  const setChanged = useSetAtom(agentChangedFilesAtom);
   // What the turn runs with — the stored choice, or credits on cloud when the
   // stored one is not offered there (effectiveAgentConfig).
   const config = useAtomValue(effectiveAgentConfigAtom);
@@ -425,7 +300,7 @@ export default function AgentChat() {
     setChanged([]);
     setError(null);
     trace.action('agent-panel:chat-loaded', { id });
-  }, [activeChatId, loadedChatId, status, setActiveChatId, setLoadedChatId, setConversation, setStream, setTools, setReasoning, setChanged, setError]);
+  }, [activeChatId, loadedChatId, status, setActiveChatId, setLoadedChatId, setConversation, setStream, setTools, setLiveBlocks, setReasoning, setChanged, setError]);
 
   // Persist whenever the transcript settles. Guarded on loaded === active: for
   // one render after a switch the atoms still hold the PREVIOUS chat, and
@@ -578,11 +453,35 @@ export default function AgentChat() {
     setAttachNote(null);
   }, []);
 
+  const syncRun = useCallback((run: ActiveChatRun) => {
+    const view = foldAgentSession(run.events);
+    setConversation([...run.baseTurns, ...view.turns]);
+    setStream(view.liveTurn?.text ?? '');
+    setTools([...(view.liveTurn?.tools ?? [])]);
+    setLiveBlocks([...(view.liveTurn?.blocks ?? [])]);
+    setReasoning(view.liveTurn?.reasoning ?? '');
+    const lastCommitted = view.turns[view.turns.length - 1];
+    setError(view.error && lastCommitted?.error !== view.error ? view.error : null);
+    setStatus(view.status);
+  }, [setConversation, setStream, setTools, setLiveBlocks, setReasoning, setError, setStatus]);
+
   // `override`: a request queued from outside the chat (Settings → Skills) —
   // sent as is, leaving whatever the user is typing (and attaching) alone.
   const send = useCallback(async (override?: string, queuedNonce?: number) => {
     const fromDraft = override === undefined;
     let text = fromDraft ? input.trim() : override!;
+    const hasPayload = !!text.trim() || stagedTasks.length > 0 || !!attachedNode || (fromDraft && attachments.length > 0);
+    if (!hasPayload) return;
+    if (queuedNonce !== undefined && status === 'running') return;
+
+    // Settle buffered editor changes before consuming the draft or creating a
+    // chat turn. A refused save must leave the user's request available.
+    if (!runBeforeAgentTurn()) {
+      setError('Could not save the current editor changes. Fix the save issue and try again.');
+      if (queuedNonce !== undefined) setPendingQueued({ text, nonce: queuedNonce });
+      trace.action('agent-panel:turn-blocked-unsaved-editor', {});
+      return;
+    }
 
     if (stagedTasks.length > 0) {
       const taskBlocks = stagedTasks.map((t, i) => [
@@ -625,16 +524,6 @@ export default function AgentChat() {
       setAttachedNode(null);
     }
 
-    if ((!text.trim() && (!fromDraft || (attachments.length === 0 && stagedTasks.length === 0))) || status === 'running') return;
-
-    // Settle buffered editor changes before consuming the draft or creating a
-    // chat turn. A refused save must leave the user's request available.
-    if (!runBeforeAgentTurn()) {
-      setError('Could not save the current editor changes. Fix the save issue and try again.');
-      if (queuedNonce !== undefined) setPendingQueued({ text, nonce: queuedNonce });
-      trace.action('agent-panel:turn-blocked-unsaved-editor', {});
-      return;
-    }
     if (queuedNonce !== undefined) {
       consumedQueuedNonce = queuedNonce;
       setPendingQueued(null);
@@ -643,7 +532,6 @@ export default function AgentChat() {
     const images: AgentTurnImage[] = fromDraft ? attachments.map(({ full, thumb, width, height }) => ({ full, thumb, width, height })) : [];
     // Skills the message names with /name ride this turn's context.
     const invoked = invokedSkillNames(text, listProjectSkills());
-    const history = buildAgentHistory(conversation, { text, images });
     stick.current = true;   // sending is an explicit "show me"
     // A NEW chat becomes a real one with its first message. Mark it loaded in
     // the same breath, or the load effect would "open" it — empty — over this
@@ -654,71 +542,117 @@ export default function AgentChat() {
       setLoadedChatId(currentChatId);
       setActiveChatId(currentChatId);
     }
-    setConversation((c) => [...c, { role: 'user', text, ...(images.length > 0 ? { images } : {}), ...(invoked.length > 0 ? { skills: invoked } : {}) }]);
     if (fromDraft) {
       setInput('');
       setAttachments([]);
       setAttachNote(null);
     }
     setSlash(null);
-    setStream('');
-    setTools([]);
-    setLiveBlocks([]);
-    setReasoning('');
-    setChanged([]);
-    setError(null);
-    setStatus('running');
 
     const ac = new AbortController();
     runAbort = ac;
-    let assistantText = '';
-    let runReasoning = '';
-    const runTools: AgentToolEntry[] = [];
-    // Wall time per call, closed out when its result lands. The service does
-    // not timestamp events, and the duration is what tells a slow step from a
-    // stuck one.
-    const startedAt = new Map<string, number>();
-    // Reasoning streamed since the last call is the reason for the NEXT one —
-    // that is the text a sub-step reveals when opened. Engines that do not
-    // stream thinking (the Claude CLI) simply leave it empty.
-    let pendingNote = '';
-    let runChanges: AgentChangedFile[] = [];
-    // The error the run ended on — committed WITH the turn (AgentTurn.error).
-    let runError: string | null = null;
-    // Chronological record: a run alternates between talking and acting, and
-    // the transcript has to show that order or the closing summary lands above
-    // the work it summarizes.
-    const blocks: AgentBlock[] = [];
-    // The live view renders the same blocks — a fresh array each time so the
-    // atom sees a change (the blocks themselves are appended in place).
-    const publish = () => setLiveBlocks([...blocks]);
-    const appendText = (text: string) => {
-      const last = blocks[blocks.length - 1];
-      if (last?.kind === 'text') last.text += text;
-      else blocks.push({ kind: 'text', text });
-      publish();
-    };
-    // Thinking gets its own block, in place: before the work it led to.
-    const appendReasoning = (text: string) => {
-      const last = blocks[blocks.length - 1];
-      if (last?.kind === 'reasoning') last.text += text;
-      else blocks.push({ kind: 'reasoning', text });
-      publish();
-    };
-    const appendTool = (tool: AgentToolEntry) => {
-      const last = blocks[blocks.length - 1];
-      if (last?.kind === 'tools') last.tools.push(tool);
-      else blocks.push({ kind: 'tools', tools: [tool] });
-      publish();
-    };
+
+    let run: ActiveChatRun;
+    const steeringActiveInApp = status === 'running' && !!activeRun && !activeRun.finalized;
+    if (steeringActiveInApp) {
+      run = activeRun!;
+      const prevAbort = run.abort;
+      run.abort = ac;
+      run.chatId = currentChatId ?? run.chatId;
+      run.changes = [];
+      run.pendingNote = '';
+      run.startedAt.clear();
+      run.failed = false;
+      run.events.push({
+        seq: ++run.seq,
+        ts: Date.now(),
+        origin: 'user',
+        type: 'turn_steered',
+        text,
+        ...(images.length > 0 ? { images } : {}),
+        ...(invoked.length > 0 ? { skills: invoked } : {}),
+      });
+      setChanged([]);
+      syncRun(run);
+      prevAbort.abort('steered');
+      try {
+        agentRunEnd({});
+      } catch (err) {
+        trace.error('agent-panel:steer-run-end-failed', err);
+      }
+      trace.action('agent-panel:turn-steered', { chars: text.length, images: images.length });
+    } else {
+      if (status === 'running' && isExternalRunActive()) {
+        stopExternalRun();
+      }
+      if (activeRun && !activeRun.finalized) {
+        activeRun.finalized = true;
+        activeRun.abort.abort('superseded');
+      }
+      const turnId = `turn-${Date.now().toString(36)}`;
+      const baseTurns = [...store.get(agentConversationAtom)];
+      const seedEvents: RevymeAgentEvent[] = [];
+      let seq = 0;
+      if (status === 'running') {
+        const liveStream = store.get(agentStreamAtom);
+        const liveReasoning = store.get(agentReasoningAtom);
+        const liveTools = store.get(agentToolsAtom);
+        if (liveReasoning) seedEvents.push({ seq: ++seq, ts: Date.now(), origin: 'user', type: 'reasoning_delta', text: liveReasoning });
+        for (const t of liveTools) {
+          seedEvents.push({ seq: ++seq, ts: Date.now(), origin: 'user', type: 'tool_started', id: t.id, name: t.name, count: t.count, note: t.note });
+          if (t.ok !== null) {
+            seedEvents.push({ seq: ++seq, ts: Date.now(), origin: 'user', type: 'tool_finished', id: t.id, ok: t.ok, detail: t.detail, ms: t.ms, image: t.image });
+          }
+        }
+        if (liveStream) seedEvents.push({ seq: ++seq, ts: Date.now(), origin: 'user', type: 'text_delta', text: liveStream });
+        seedEvents.push({
+          seq: ++seq,
+          ts: Date.now(),
+          origin: 'user',
+          type: 'turn_steered',
+          text,
+          ...(images.length > 0 ? { images } : {}),
+          ...(invoked.length > 0 ? { skills: invoked } : {}),
+        });
+      } else {
+        seedEvents.push({
+          seq: ++seq,
+          ts: Date.now(),
+          origin: 'user',
+          type: 'turn_started',
+          turnId,
+          text,
+          ...(images.length > 0 ? { images } : {}),
+          ...(invoked.length > 0 ? { skills: invoked } : {}),
+        });
+      }
+      run = {
+        chatId: currentChatId ?? null,
+        abort: ac,
+        events: seedEvents,
+        seq,
+        baseTurns,
+        changes: [],
+        pendingNote: '',
+        startedAt: new Map(),
+        finalized: false,
+        failed: false,
+      };
+      activeRun = run;
+      setChanged([]);
+      syncRun(run);
+    }
+
+    const viewBeforeStream = foldAgentSession(run.events);
+    const history = buildAgentHistory([...run.baseTurns, ...viewBeforeStream.turns.slice(0, -1)], { text, images });
 
     try {
       // Read the surface after the pre-turn commit, so the description and
       // manual the service attaches agree about where the user is working.
       const surface = readAgentSurface();
       trace.action('agent-panel:turn-start', { surface: surface.kind, images: images.length });
-      const existingConvId = currentChatId ? getAgentChat(currentChatId)?.conversationId : undefined;
-      for await (const ev of streamAgentTurn({
+      const existingConvId = (currentChatId ? getAgentChat(currentChatId)?.conversationId : undefined) ?? run.conversationId;
+      const iter = streamAgentTurn({
         messages: history,
         config,
         chatId: currentChatId ?? undefined,
@@ -727,87 +661,121 @@ export default function AgentChat() {
         surface: surfaceForRequest(surface),
         reasoning: effortWire(effortFor(efforts, config.provider, config.model)),
         signal: ac.signal,
-      })) {
+      })[Symbol.asyncIterator]();
+
+      const abortPromise = new Promise<{ aborted: true }>((resolve) => {
+        if (ac.signal.aborted) {
+          resolve({ aborted: true });
+        } else {
+          ac.signal.addEventListener('abort', () => resolve({ aborted: true }), { once: true });
+        }
+      });
+
+      while (true) {
+        const next = await Promise.race([
+          iter.next().then((r) => ({ aborted: false as const, r })),
+          abortPromise,
+        ]);
+        if (next.aborted || ac.signal.aborted || activeRun !== run || run.abort !== ac) {
+          void iter.return?.(undefined).catch(() => {});
+          break;
+        }
+        if (next.r.done) break;
+        const ev = next.r.value;
+
         if (ev.type === 'conversation_id') {
+          run.conversationId = ev.conversationId;
           if (currentChatId) {
             setAgentChatConversationId(currentChatId, ev.conversationId);
           }
-        } else if (ev.type === 'text') { assistantText += ev.text; appendText(ev.text); setStream(assistantText); }
-        else if (ev.type === 'reasoning') { runReasoning += ev.text; pendingNote += ev.text; setReasoning(runReasoning); appendReasoning(ev.text); }
-        else if (ev.type === 'tool_call') {
-          const entry: AgentToolEntry = { id: ev.id, name: ev.name, ok: null, count: countFor(ev.input), note: pendingNote.trim() || undefined };
-          pendingNote = '';
-          startedAt.set(ev.id, Date.now());
-          runTools.push(entry);
-          appendTool(entry);
-          setTools([...runTools]);
+        } else if (ev.type === 'text') {
+          run.events.push({ seq: ++run.seq, ts: Date.now(), origin: 'user', type: 'text_delta', text: ev.text });
+          syncRun(run);
+        } else if (ev.type === 'reasoning') {
+          run.pendingNote += ev.text;
+          run.events.push({ seq: ++run.seq, ts: Date.now(), origin: 'user', type: 'reasoning_delta', text: ev.text });
+          syncRun(run);
+        } else if (ev.type === 'tool_call') {
+          const note = run.pendingNote.trim() || undefined;
+          run.pendingNote = '';
+          run.startedAt.set(ev.id, Date.now());
+          run.events.push({
+            seq: ++run.seq,
+            ts: Date.now(),
+            origin: 'user',
+            type: 'tool_started',
+            id: ev.id,
+            name: ev.name,
+            count: countFor(ev.input),
+            ...(note ? { note } : {}),
+          });
+          syncRun(run);
         } else if (ev.type === 'tool_result') {
-          const t = runTools.find((x) => x.id === ev.id);
-          if (t) {
-            t.ok = ev.ok;
-            const began = startedAt.get(ev.id);
-            if (began !== undefined) t.ms = Date.now() - began;
-            // Keep the reason for a FAILURE only. A gate bounce and a real
-            // breakage look identical as a red dot, and the difference is the
-            // whole story: one means the oracle refused bad source and the
-            // model will fix it, the other means something is wrong.
-            if (!ev.ok) t.detail = humanizeFailure(ev.content);
-            if (ev.image) t.image = ev.image;
-            setTools([...runTools]);
-            publish();
-          }
+          const began = run.startedAt.get(ev.id);
+          const ms = began !== undefined ? Date.now() - began : undefined;
+          run.events.push({
+            seq: ++run.seq,
+            ts: Date.now(),
+            origin: 'user',
+            type: 'tool_finished',
+            id: ev.id,
+            ok: ev.ok,
+            ...(!ev.ok ? { detail: humanizeFailure(ev.content) } : {}),
+            ...(ms !== undefined ? { ms } : {}),
+            ...(ev.image ? { image: ev.image } : {}),
+          });
+          syncRun(run);
           // A tool landed — refresh every panel that reads the project.
           bump((v) => v + 1);
         } else if (ev.type === 'turn_changes') {
-          runChanges = ev.changes;
+          run.changes = ev.changes;
           setChanged(ev.changes);
         } else if (ev.type === 'error') {
-          runError = ev.message;
-          setError(ev.message);
-          setStatus('error');
+          run.failed = true;
+          run.events.push({ seq: ++run.seq, ts: Date.now(), origin: 'system', type: 'turn_failed', message: ev.message });
+          syncRun(run);
         }
       }
     } catch (err) {
-      if (!ac.signal.aborted) {
-        runError = err instanceof Error ? err.message : String(err);
-        setError(runError);
-        setStatus('error');
+      if (!ac.signal.aborted && activeRun === run && run.abort === ac) {
+        const message = err instanceof Error ? err.message : String(err);
+        run.failed = true;
+        run.events.push({ seq: ++run.seq, ts: Date.now(), origin: 'system', type: 'turn_failed', message });
+        syncRun(run);
       }
     } finally {
-      if (runAbort === ac) runAbort = null;
-      // The service ends the run over the bridge (run_end releases the branch
-      // lock). When the stream DIES instead — the service crashed or
-      // restarted, the network dropped — that message never comes, and the
-      // tab stayed locked read-only ("Agent is editing main") until a reload
-      // (2026-09-22). The panel is the one place that knows the turn is over,
-      // so it closes any run still open. A normal turn has already been
-      // ended by the service, and this is a no-op; if the service is in fact
-      // still alive and calls another tool, that call opens a fresh run.
-      try {
-        const orphan = agentRunEnd({});
-        if (orphan.runId) trace.action('agent-panel:orphan-run-closed', { runId: orphan.runId, files: orphan.changes.length });
-      } catch (err) { trace.error('agent-panel:orphan-run-close-failed', err); }
-      if (assistantText || runTools.length || runError) {
-        setConversation((c) => [...c, {
-          role: 'assistant', text: assistantText, blocks, tools: runTools, reasoning: runReasoning, changes: runChanges,
-          ...(runError ? { error: runError } : {}),
-        }]);
-        // Now in the transcript (and saved with the chat) — not also as the
-        // loose line under it.
-        if (runError) setError(null);
+      // If a newer steered turn took over `run.abort`, or `stop()` already finalized
+      // the run, leave the active run and atoms alone.
+      if (activeRun === run && run.abort === ac && !run.finalized) {
+        run.finalized = true;
+        activeRun = null;
+        if (runAbort === ac) runAbort = null;
+        // The service ends the run over the bridge (run_end releases the branch
+        // lock). When the stream DIES instead — the service crashed or
+        // restarted, the network dropped — that message never comes, and the
+        // tab stayed locked read-only ("Agent is editing main") until a reload
+        // (2026-09-22). The panel is the one place that knows the turn is over,
+        // so it closes any run still open. A normal turn has already been
+        // ended by the service, and this is a no-op; if the service is in fact
+        // still alive and calls another tool, that call opens a fresh run.
+        try {
+          const orphan = agentRunEnd({});
+          if (orphan.runId) trace.action('agent-panel:orphan-run-closed', { runId: orphan.runId, files: orphan.changes.length });
+        } catch (err) { trace.error('agent-panel:orphan-run-close-failed', err); }
+        if (!run.failed) {
+          run.events.push({ seq: ++run.seq, ts: Date.now(), origin: 'user', type: 'turn_completed', changes: run.changes });
+        }
+        syncRun(run);
+        bump((v) => v + 1);
+        // A credits run was billed when it ended — show the new balance (after
+        // the service's write lands, like the other AI panels do).
+        if (config.provider === 'revyme') window.setTimeout(() => { void refreshCredits(); }, 1200);
+        const lastView = foldAgentSession(run.events);
+        const lastAssistant = [...lastView.turns].reverse().find((t) => t.role === 'assistant');
+        trace.action('agent-panel:turn-end', { tools: lastAssistant?.tools?.length ?? 0, chars: lastAssistant?.text.length ?? 0 });
       }
-      setStream('');
-      setTools([]);
-      setLiveBlocks([]);
-      setReasoning('');
-      setStatus((s) => (s === 'error' ? 'error' : 'idle'));
-      bump((v) => v + 1);
-      // A credits run was billed when it ended — show the new balance (after
-      // the service's write lands, like the other AI panels do).
-      if (config.provider === 'revyme') window.setTimeout(() => { void refreshCredits(); }, 1200);
-      trace.action('agent-panel:turn-end', { tools: runTools.length, chars: assistantText.length });
     }
-  }, [input, attachments, status, conversation, config, efforts, activeChatId, setActiveChatId, setLoadedChatId, setConversation, setStream, setTools, setReasoning, setChanged, setError, setStatus, bump]);
+  }, [input, attachments, stagedTasks, attachedNode, status, config, efforts, activeChatId, store, syncRun, setActiveChatId, setLoadedChatId, setStagedTasks, setAttachedNode, setChanged, setError, bump]);
 
   // Stop whichever run is live: the chat's own (abort its stream — the
   // service ends the turn), or an EXTERNAL agent's (end it here; its client
@@ -832,10 +800,50 @@ export default function AgentChat() {
   }, [queued, status, configured, send]);
 
   const stop = () => {
-    if (runAbort) runAbort.abort();
-    else if (isExternalRunActive()) stopExternalRun();
+    if (activeRun && !activeRun.finalized) {
+      const run = activeRun;
+      const ac = run.abort;
+      run.finalized = true;
+      activeRun = null;
+      if (runAbort === ac) runAbort = null;
+      if (!run.failed) {
+        run.events.push({ seq: ++run.seq, ts: Date.now(), origin: 'user', type: 'turn_completed', changes: run.changes });
+      }
+      syncRun(run);
+      ac.abort('stopped');
+      try {
+        agentRunEnd({});
+      } catch (err) {
+        trace.error('agent-panel:stop-run-end-failed', err);
+      }
+      bump((v) => v + 1);
+      return;
+    }
+    if (runAbort) {
+      runAbort.abort('stopped');
+      runAbort = null;
+    } else if (isExternalRunActive()) {
+      stopExternalRun();
+    }
     setStatus('idle');
   };
+
+  const hasLiveAtoms = !!(stream || reasoning || tools.length > 0 || liveBlocks.length > 0 || status === 'running');
+  const liveTurn: AgentTurn | null = hasLiveAtoms
+    ? {
+        role: 'assistant',
+        text: stream,
+        blocks: liveBlocks,
+        tools,
+        reasoning,
+      }
+    : null;
+  const emptyMessage = configured
+    ? copy.empty
+    : 'The agent runs on Revyme credits, which this AI service does not offer.';
+  const visiblePendingQueued = pendingQueued && queued?.nonce === pendingQueued.nonce && consumedQueuedNonce !== pendingQueued.nonce
+    ? pendingQueued
+    : null;
 
   return (
     <div className="flex h-full flex-col">
@@ -847,125 +855,17 @@ export default function AgentChat() {
         onNew={newChat}
         onDelete={deleteChat}
       />
-      {/* The wrapper is the positioning context for the two edge strips; the
-          scroller inside keeps the ref, so sticky-scroll is unchanged. Soft
-          edges: see `.agent-scroll-fade` in globals.css. */}
-      <div className="relative min-h-0 flex-1">
-        <div ref={scrollRef} onScroll={onScroll} className="agent-scroll-fade h-full overflow-auto scrollbar-hide px-3">
-          {conversation.length === 0 && !stream && (
-            <p className="py-6 text-center text-[11px] leading-relaxed text-[var(--text-tertiary)]">
-              {configured
-                ? copy.empty
-                : 'The agent runs on Revyme credits, which this AI service does not offer.'}
-            </p>
-          )}
-
-          <div className="flex flex-col gap-3">
-            {conversation.map((turn, i) => (
-              <div key={i} className="flex flex-col gap-3">
-                {/* Turns saved before thinking had its own card keep the
-                    folded line; newer ones carry it in their blocks. */}
-                {turn.role === 'assistant' && turn.reasoning && !turn.blocks?.some((b) => b.kind === 'reasoning') && <ThoughtBlock text={turn.reasoning} />}
-                {turn.role === 'user' || !turn.blocks ? (
-                  (turn.text || turn.role === 'user') && (turn.role === 'user'
-                    ? (
-                      <>
-                        {turn.images && <ImageStrip images={turn.images} />}
-                        {/* An image-only message has no words to enclose. */}
-                        {(turn.text || !turn.images?.length) && (
-                          <Bubble role="user">{turn.skills?.length ? <SkillText text={turn.text} names={turn.skills} /> : turn.text}</Bubble>
-                        )}
-                        {/* Asked outside the builder (MCP) — say where, or the
-                            transcript shows a prompt nobody typed here. */}
-                        {turn.via && <span className="-mt-2 px-0.5 text-[10px] text-[var(--text-tertiary)]" data-testid="agent-turn-via">via {turn.via}</span>}
-                        {/* Which project skills this message invoked with /name. */}
-                        {turn.skills && turn.skills.length > 0 && (
-                          <span className="-mt-2 px-0.5 text-[10px] text-[var(--text-tertiary)]" data-testid="agent-turn-skills">
-                            Used {turn.skills.map((n) => `/${n}`).join(', ')}
-                          </span>
-                        )}
-                      </>
-                    )
-                    : <AssistantText text={turn.text} />)
-                ) : (
-                  visibleBlocks(turn.blocks).map((b, bi) => (b.kind === 'text'
-                    ? (b.text.trim() && <AssistantText key={bi} text={b.text} />)
-                    : b.kind === 'reasoning'
-                      ? <ReasoningCard key={bi} text={b.text} live={false} />
-                      : <ActivityList key={bi} tools={b.tools} />))
-                )}
-                {/* Older turns (recorded before blocks existed) still render
-                    their tools the flat way rather than losing them. */}
-                {turn.role === 'assistant' && !turn.blocks && turn.tools && turn.tools.length > 0 && (
-                  <ActivityList tools={turn.tools} />
-                )}
-                {/* The error this run ended on — kept in the transcript (and
-                    saved with the chat) so a failed run can be debugged later. */}
-                {turn.role === 'assistant' && turn.error && (
-                  <div className="whitespace-pre-wrap break-words text-[11px] leading-relaxed text-[var(--accent-danger,#dc2626)]" data-testid="agent-turn-error">
-                    {turn.error}
-                  </div>
-                )}
-                {/* Each turn keeps its own card, in place. Undo/redo are offered
-                    only on the LAST one: history is a stack, so the button on an
-                    older card would revert the most recent turn instead of the
-                    one it sits under — a quiet, destructive lie. Older cards stay
-                    fully navigable. */}
-                {turn.role === 'assistant' && turn.changes && turn.changes.length > 0 && (
-                  <ChangesCard
-                    files={turn.changes}
-                    canRevert={i === conversation.length - 1 && status !== 'running'}
-                  />
-                )}
-              </div>
-            ))}
-
-            {(stream || reasoning || tools.length > 0 || status === 'running') && (
-              <div className="flex flex-col gap-3">
-                {/* The in-flight turn, in the order it happens: a sentence, a
-                    card of work, a sentence… — the same shape it keeps once it
-                    is committed. Only the LAST block is live: a text block
-                    still typing gets the dots, a tool block the shimmer. */}
-                {visibleBlocks(liveBlocks).map((b, bi, shown) => {
-                  const last = bi === shown.length - 1;
-                  if (b.kind === 'reasoning') return <ReasoningCard key={bi} text={b.text} live={last && status === 'running'} />;
-                  if (b.kind === 'text') {
-                    if (!b.text.trim()) return null;
-                    return (
-                      <Bubble key={bi} role="assistant">
-                        {renderMarkdown(b.text)}
-                        {last && status === 'running' && <span className="text-[var(--text-tertiary)]"><BusyDots /></span>}
-                      </Bubble>
-                    );
-                  }
-                  return <ActivityList key={bi} tools={b.tools} live={last && status === 'running'} />;
-                })}
-                {/* Something IS happening even before the first token or tool
-                    lands — say so, rather than leaving a blank panel that reads
-                    as a hang. */}
-                {status === 'running' && visibleBlocks(liveBlocks).length === 0 && (
-                  <div className="flex items-center gap-1.5 px-0.5 text-[11px] text-[var(--text-tertiary)]">
-                    <BusyDots />
-                    <span>Working…</span>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-
-
-          {error && <div className="py-2 text-[11px] text-[var(--accent-danger,#dc2626)]">{error}</div>}
-          {pendingQueued && queued?.nonce === pendingQueued.nonce && consumedQueuedNonce !== pendingQueued.nonce && (
-            <div data-testid="agent-queued-retry" role="status" className="flex items-center gap-2 py-2 text-[11px] text-[var(--text-secondary)]">
-              <span className="min-w-0 flex-1 truncate" title={pendingQueued.text}>Settings request: {pendingQueued.text}</span>
-              <button type="button" aria-label="Retry queued request" disabled={status === 'running'} onClick={() => void send(pendingQueued.text, pendingQueued.nonce)} className="shrink-0 text-[var(--accent-secondary)] underline">Retry</button>
-            </div>
-          )}
-        </div>
-        <div aria-hidden className="agent-edge-blur agent-edge-blur-top" />
-        <div aria-hidden className="agent-edge-blur agent-edge-blur-bottom" />
-      </div>
+      <ChatTranscript
+        turns={conversation}
+        liveTurn={liveTurn}
+        status={status}
+        error={error}
+        emptyMessage={emptyMessage}
+        pendingQueued={visiblePendingQueued}
+        onRetryQueued={(t, n) => void send(t, n)}
+        scrollRef={scrollRef}
+        onScroll={onScroll}
+      />
 
       {/* Breathing room under the field: the footer's buttons sat on the
           panel's bottom edge with the symmetric p-2. */}
@@ -1125,25 +1025,26 @@ export default function AgentChat() {
             {/* The comment box's round send — same glyph, same 24px circle —
                 and while a run is live the same circle in red with a square:
                 stop. One spot, one shape, the meaning in the colour. */}
-            {status === 'running' ? (
-              <button
-                type="button"
-                onClick={stop}
-                title="Stop the run"
-                aria-label="Stop"
-                data-testid="agent-stop"
-                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--accent-danger,#dc2626)] text-white transition-[filter] hover:brightness-110"
-              >
-                <svg width="9" height="9" viewBox="0 0 24 24" fill="currentColor" style={{ pointerEvents: 'none' }}>
-                  <rect x="4" y="4" width="16" height="16" rx="2" />
-                </svg>
-              </button>
-            ) : (
+            <div className="flex items-center gap-1.5">
+              {status === 'running' && (
+                <button
+                  type="button"
+                  onClick={stop}
+                  title="Stop the run"
+                  aria-label="Stop"
+                  data-testid="agent-stop"
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--accent-danger,#dc2626)] text-white transition-[filter] hover:brightness-110"
+                >
+                  <svg width="9" height="9" viewBox="0 0 24 24" fill="currentColor" style={{ pointerEvents: 'none' }}>
+                    <rect x="4" y="4" width="16" height="16" rx="2" />
+                  </svg>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void send()}
                 disabled={!configured || (!input.trim() && attachments.length === 0 && stagedTasks.length === 0)}
-                title="Send"
+                title={status === 'running' ? 'Steer the run' : 'Send'}
                 aria-label="Send"
                 data-testid="agent-send"
                 className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-colors enabled:bg-[var(--accent)] enabled:text-[var(--accent-fg)] enabled:hover:brightness-110 disabled:bg-[var(--bg-hover)] disabled:text-[var(--text-tertiary)] disabled:cursor-not-allowed"
@@ -1152,7 +1053,7 @@ export default function AgentChat() {
                   <path fill="currentColor" d="M19.5 2.001a3.5 3.5 0 0 1 3.03 5.249l-7.5 12.99a3.5 3.5 0 0 1-6.411-.842l-1.5-5.595l8.77-5.064a1 1 0 0 0-1-1.732L6.12 12.07L2.026 7.975A3.5 3.5 0 0 1 4.5 2z" />
                 </svg>
               </button>
-            )}
+            </div>
           </div>
         </div>
       </div>

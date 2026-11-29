@@ -231,4 +231,15 @@ export default withResponsiveProps(TestCard);
       instruction: 'Copy finalized.',
     });
   });
+
+  it('appends the finished assistant turn when externalRunMirror.end is called with zero tools and empty summary', () => {
+    externalRunMirror.begin({ runId: 'ext-empty-1', source: 'mcp', request: 'Quick check', client: 'claude-code' });
+    externalRunMirror.end({ runId: 'ext-empty-1', changes: [], summary: '', stopped: false });
+
+    expect(store.get(agentStatusAtom)).toBe('idle');
+    const turns = store.get(agentConversationAtom);
+    expect(turns).toHaveLength(2);
+    expect(turns[0]).toEqual({ role: 'user', text: 'Quick check', via: 'Claude Code' });
+    expect(turns[1]).toEqual({ role: 'assistant', text: '', blocks: [], tools: [], changes: [] });
+  });
 });

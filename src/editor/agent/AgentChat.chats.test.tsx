@@ -414,3 +414,64 @@ describe('attached canvas target', () => {
     });
   });
 });
+
+describe('mid-turn steering', () => {
+  it('keeps Stop and Send active while running, cancels the superseded stream without error, and dispatches the steered turn', async () => {
+    const { streamAgentTurn } = await import('@/ai/agent/agent-client');
+    const callsBefore = vi.mocked(streamAgentTurn).mock.calls.length;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+
+    vi.mocked(streamAgentTurn)
+      .mockImplementationOnce(async function* () {
+        yield { type: 'text', text: 'Working on the hero...' };
+        await firstGate;
+        yield { type: 'text', text: 'Stale tail that must be ignored.' };
+      })
+      .mockImplementationOnce(async function* () {
+        yield { type: 'text', text: 'Dark hero applied.' };
+        yield { type: 'done' };
+      });
+
+    seed();
+    render(<AgentChat />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Build hero' } });
+    fireEvent.click(screen.getByTestId('agent-send'));
+
+    await waitFor(() => expect(screen.getByText('Working on the hero...')).toBeTruthy());
+    expect(store.get(agentStatusAtom)).toBe('running');
+    expect(screen.getByTestId('agent-stop')).toBeTruthy();
+    const sendBtn = screen.getByTestId('agent-send') as HTMLButtonElement;
+    expect(sendBtn.disabled).toBe(true);
+
+    // Typing while running enables Send/Steer alongside Stop.
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Make it dark' } });
+    expect(sendBtn.disabled).toBe(false);
+    fireEvent.click(sendBtn);
+
+    // Wait for steered turn to finish cleanly without committing an error.
+    await waitFor(() => expect(screen.getByText('Dark hero applied.')).toBeTruthy());
+    await waitFor(() => expect(store.get(agentStatusAtom)).toBe('idle'));
+    expect(screen.queryByTestId('agent-turn-error')).toBeNull();
+    expect(screen.queryByText('Stale tail that must be ignored.')).toBeNull();
+
+    // Release first gate after steering to confirm late chunks are ignored.
+    releaseFirst();
+
+    const turns = store.get(agentConversationAtom);
+    expect(turns.slice(-4).map((t) => [t.role, t.text])).toEqual([
+      ['user', 'Build hero'],
+      ['assistant', 'Working on the hero...'],
+      ['user', 'Make it dark'],
+      ['assistant', 'Dark hero applied.'],
+    ]);
+
+    const secondCallMessages = vi.mocked(streamAgentTurn).mock.calls[callsBefore + 1]?.[0].messages ?? [];
+    expect(secondCallMessages.slice(-3).map((m) => [m.role, m.content[0]])).toEqual([
+      ['user', { type: 'text', text: 'Build hero' }],
+      ['assistant', { type: 'text', text: 'Working on the hero...' }],
+      ['user', { type: 'text', text: 'Make it dark' }],
+    ]);
+  });
+});
