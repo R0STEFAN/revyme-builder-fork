@@ -17,7 +17,7 @@ import type { AgentAttachedNode, AgentTurn, AgentTurnImage } from '@/code/stores
 import {
   agentStatusAtom, agentErrorAtom, agentConversationAtom, agentStreamAtom,
   agentToolsAtom, agentBlocksAtom, agentReasoningAtom, agentChangedFilesAtom, effectiveAgentConfigAtom, agentEnginesAtom, agentServiceReachableAtom,
-  isAgentConfiguredAtom, agentEffortAtom, effortFor, effortWire, agentQueuedRequestAtom, agentAttachedNodeAtom, agentDraftPromptAtom, agentStagedTasksAtom, type AgentToolEntry, type AgentChangedFile,
+  isAgentConfiguredAtom, agentEffortAtom, effortFor, effortWire, agentQueuedRequestAtom, agentAttachedNodeAtom, agentDraftPromptAtom, agentStagedTasksAtom, type AgentChangedFile,
 } from '@/code/stores/agent-chat-store';
 import { useProjectSkills, listProjectSkills } from '@/code/stores/project-skills-store';
 import { invokedSkillNames } from '@/code/project/skills-config';

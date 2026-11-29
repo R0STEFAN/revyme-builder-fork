@@ -33,6 +33,7 @@ export default defineConfig({
   },
   test: {
     environment: 'jsdom',
+    execArgv: Number(process.versions.node.split('.')[0]) >= 25 ? ['--no-experimental-webstorage'] : [],
     include: [
       'src/**/*.test.{ts,tsx}',
       'server/**/*.test.{ts,tsx}',

@@ -183,7 +183,7 @@ const CMS_MANUAL = [
   '- Localize fields per item with `cms_set_item_translation` (`collection`, `item_id`, `locale`, `field`, `value`) or `translations.cmsItem.set`. Untranslated fields fall back to the base row.',
   '',
   '## Collection lists & slug links in JSX',
-  '- Row links inside `.map()` must carry `data-cms-nav="row"` and safe template `href={\`/<collection>/\${item?._slug ?? \'\'}\`}`.',
+  '- Row links inside `.map()` must carry `data-cms-nav="row"` and safe template `href={`/<collection>/${item?._slug ?? \'\'}`}`.',
   '- Pagination uses `data-pagination="loadMore:<n>"` or `"infinite:<n>"` paired with `vis<Id>` state and `<LoadMore data-id="loadmore-<id>" ... />`.',
   '- Hide per-row/per-variant items inside `.map()` using an inline `style={{ display: ... }}` ternary — never wrap repeated rows in `<AnimatePresence>`.',
 ].join('\n');

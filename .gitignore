@@ -5,10 +5,16 @@ dist
 debug-trace.json
 debug-code.jsx
 debug_output/
+.scratch/
 data/
 scripts/*
 !scripts/automation-inventory.cjs
 !scripts/build-framer-native-extension.mjs
+!scripts/check-imports.cjs
+!scripts/check-imports.baseline.txt
+!scripts/check-scratch.cjs
+!scripts/check-lint.cjs
+!scripts/check-lint.baseline.txt
 
 # generated / local
 debug-code-before.jsx

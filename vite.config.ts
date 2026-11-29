@@ -239,12 +239,14 @@ function parseMutationError(detail: any, outDir: string, timestamp: string): voi
 }
 
 /**
- * Vite plugin: saves debug trace + code to debug_output/ folder with parsed views.
+ * Vite plugin: saves debug trace + code to .scratch/debug/ folder with parsed views.
  */
 function debugTracePlugin(): Plugin {
   return {
     name: 'debug-trace-save',
     configureServer(server) {
+      const debugBaseDir = path.resolve(process.cwd(), '.scratch', 'debug');
+
       // Helper: mount middleware that works with any base path.
       // Vite's connect doesn't strip base from the mount path, so we match the URL ourselves.
       const mount = (route: string, handler: (req: any, res: any) => void) => {
@@ -257,17 +259,16 @@ function debugTracePlugin(): Plugin {
         });
       };
 
-      // Save debug trace — writes to debug_output/ with multiple parsed files
+      // Save debug trace — writes to .scratch/debug/ with multiple parsed files
       mount('/__debug_save', (req, res) => {
         if (req.method !== 'POST') { res.statusCode = 405; res.end(); return; }
         let body = '';
         req.on('data', (chunk) => { body += chunk; });
         req.on('end', () => {
-          const outDir = path.resolve(process.cwd(), 'debug_output');
+          const outDir = debugBaseDir;
           if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
 
-          // Also save to root for backward compat
-          fs.writeFileSync(path.resolve(process.cwd(), 'debug-trace.json'), body, 'utf-8');
+          fs.writeFileSync(path.join(outDir, 'debug-trace.json'), body, 'utf-8');
 
           try {
             parseDebugTrace(body, outDir);
@@ -277,7 +278,7 @@ function debugTracePlugin(): Plugin {
             fs.writeFileSync(path.join(outDir, 'debug-trace-full.json'), body, 'utf-8');
           }
 
-          console.log(`\x1b[32m📁 Debug trace saved\x1b[0m`);
+          console.log(`\x1b[32m📁 Debug trace saved to .scratch/debug/\x1b[0m`);
           res.statusCode = 200;
           res.end('OK');
         });
@@ -289,33 +290,36 @@ function debugTracePlugin(): Plugin {
         let body = '';
         req.on('data', (chunk) => { body += chunk; });
         req.on('end', () => {
-          const outDir = path.resolve(process.cwd(), 'debug_output');
+          const outDir = debugBaseDir;
           if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
 
-          // Use custom filename from header, or default
-          const filename = (req.headers['x-debug-filename'] as string) || 'debug-code.jsx';
-
-          // Save to both locations (ensure parent dirs exist)
-          const rootPath = path.resolve(process.cwd(), filename);
-          const outPath = path.join(outDir, filename);
-          fs.mkdirSync(path.dirname(rootPath), { recursive: true });
-          fs.mkdirSync(path.dirname(outPath), { recursive: true });
-          fs.writeFileSync(rootPath, body, 'utf-8');
+          // Use sanitized filename from header, or default, always contained in .scratch/debug/
+          const rawHeader = Array.isArray(req.headers['x-debug-filename'])
+            ? req.headers['x-debug-filename'][0]
+            : req.headers['x-debug-filename'];
+          const baseName = path.basename((rawHeader || 'debug-code.jsx').trim()) || 'debug-code.jsx';
+          const safeName = baseName.replace(/[^a-zA-Z0-9._-]/g, '_') || 'debug-code.jsx';
+          const outPath = path.resolve(outDir, safeName);
+          if (!outPath.startsWith(outDir + path.sep)) {
+            res.statusCode = 400;
+            res.end('Invalid debug filename');
+            return;
+          }
           fs.writeFileSync(outPath, body, 'utf-8');
 
-          console.log(`\x1b[36m📋 Code snapshot saved to debug_output/${filename}\x1b[0m`);
+          console.log(`\x1b[36m📋 Code snapshot saved to .scratch/debug/${safeName}\x1b[0m`);
           res.statusCode = 200;
           res.end('OK');
         });
       });
 
-      // Log canvas-side mutation validation errors to debug_output/mutation-errors/
+      // Log canvas-side mutation validation errors to .scratch/debug/mutation-errors/
       mount('/__mutation_error', (req, res) => {
         if (req.method !== 'POST') { res.statusCode = 405; res.end(); return; }
         let body = '';
         req.on('data', (chunk: string) => { body += chunk; });
         req.on('end', () => {
-          const baseDir = path.resolve(process.cwd(), 'debug_output', 'mutation-errors');
+          const baseDir = path.join(debugBaseDir, 'mutation-errors');
           const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
           const outDir = path.join(baseDir, timestamp);
           fs.mkdirSync(outDir, { recursive: true });
@@ -329,7 +333,7 @@ function debugTracePlugin(): Plugin {
           // Folder of parsed views + error_full.json
           parseMutationError(detail, outDir, timestamp);
 
-          console.error(`\x1b[31m❌ Mutation error → debug_output/mutation-errors/${timestamp}/\x1b[0m`);
+          console.error(`\x1b[31m❌ Mutation error → .scratch/debug/mutation-errors/${timestamp}/\x1b[0m`);
           console.error(`   ${detail.message}`);
           if (detail.mutationTypes?.length) console.error(`   mutations: ${detail.mutationTypes.join(', ')}`);
           res.statusCode = 200;
@@ -343,7 +347,7 @@ function debugTracePlugin(): Plugin {
         let body = '';
         req.on('data', (chunk: string) => { body += chunk; });
         req.on('end', () => {
-          const outDir = path.resolve(process.cwd(), 'debug_output', 'project');
+          const outDir = path.join(debugBaseDir, 'project');
 
           // Clean previous project snapshot
           if (fs.existsSync(outDir)) {
@@ -353,14 +357,15 @@ function debugTracePlugin(): Plugin {
           const files: Record<string, string> = JSON.parse(body);
           let count = 0;
           for (const [filePath, content] of Object.entries(files)) {
-            const fullPath = path.join(outDir, filePath);
+            const fullPath = path.resolve(outDir, filePath.replace(/^\/+/, ''));
+            if (!fullPath.startsWith(outDir + path.sep)) continue;
             const dir = path.dirname(fullPath);
             if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
             fs.writeFileSync(fullPath, content, 'utf-8');
             count++;
           }
 
-          console.log(`\x1b[36m📁 ${count} project files saved to debug_output/project/\x1b[0m`);
+          console.log(`\x1b[36m📁 ${count} project files saved to .scratch/debug/project/\x1b[0m`);
           res.statusCode = 200;
           res.end('OK');
         });
@@ -425,7 +430,7 @@ export default defineConfig(({ mode }) => {
     // infinite recursive rejection loops when WebSocket reconnects.
     forwardConsole: false,
     watch: {
-      ignored: ['**/debug_output/**', '**/debug-code*.jsx', '**/data/**'],
+      ignored: ['**/.scratch/**', '**/debug_output/**', '**/debug-code*.jsx', '**/data/**'],
     },
     // No cross-origin isolation headers on the parent. We previously set
     // `Cross-Origin-Embedder-Policy: credentialless` here for process
