@@ -669,4 +669,88 @@ export default ProjectCard;
     expect(card3.styles.top).toBe('0px');
     expect(checkFile(files.get('app/page.client.tsx')!, { kind: 'page', path: 'app/page.client.tsx' })).toEqual([]);
   });
+
+  it('resolves named and designWidth breakpoints in styles.set, styles.remove, and viewports.list from project @canvas', async () => {
+    const stylesSetOp = defaultRegistry.get('styles.set')!;
+    const stylesRemoveOp = defaultRegistry.get('styles.remove')!;
+    const vpListOp = defaultRegistry.get('viewports.list')!;
+
+    // 1. Flat-model @canvas with 810 / 390
+    files.set('app/page.client.tsx', INITIAL_PAGE_CODE.replace(
+      '/* @canvas { single: true, height: \'auto\' } */',
+      `/** @canvas { "viewports": [{ "id": "desktop", "label": "Desktop", "width": 1200, "isPrimary": true, "order": 0 }, { "id": "tablet", "label": "Tablet", "width": 810, "isPrimary": false, "order": 1 }, { "id": "mobile", "label": "Mobile", "width": 390, "isPrimary": false, "order": 2 }, { "id": "laptop", "label": "Laptop", "width": 1024, "isPrimary": false, "order": 3 }], "positions": { "desktop": { "x": 0, "y": 0 }, "tablet": { "x": 1360, "y": 0 }, "mobile": { "x": 2330, "y": 0 }, "laptop": { "x": 2880, "y": 0 } } } */`,
+    ));
+
+    const listRes = await vpListOp.execute(snapshot, {}, context);
+    expect(listRes.viewports.map((v: { id: string; width: number }) => [v.id, v.width])).toEqual([
+      ['desktop', 1200],
+      ['tablet', 810],
+      ['mobile', 390],
+      ['laptop', 1024],
+    ]);
+
+    const tabletRes = await stylesSetOp.execute(snapshot, {
+      nodeId: 'main-1',
+      breakpoint: 'tablet',
+      styles: { padding: '24px' },
+    }, context);
+    applyChanges(tabletRes.changes);
+
+    const mobileRes = await stylesSetOp.execute(snapshot, {
+      nodeId: 'main-1',
+      breakpoint: 'mobile',
+      styles: { padding: '16px', gap: '12px' },
+    }, context);
+    applyChanges(mobileRes.changes);
+
+    let code = files.get('app/page.client.tsx')!;
+    expect(code).toContain('@media (max-width: 810px)');
+    expect(code).toContain('@media (max-width: 390px)');
+    expect(code).not.toContain('@media (max-width: 768px)');
+    expect(code).not.toContain('@media (max-width: 375px)');
+
+    // styles.remove also resolves named breakpoint to project width (390)
+    const removeMobileRes = await stylesRemoveOp.execute(snapshot, {
+      nodeId: 'main-1',
+      breakpoint: 'mobile',
+      properties: ['gap'],
+    }, context);
+    applyChanges(removeMobileRes.changes);
+    code = files.get('app/page.client.tsx')!;
+    expect(code).toContain('@media (max-width: 390px)');
+    expect(code).not.toContain('gap: 12px');
+
+    // 2. Secondary page without @canvas inherits project breakpoints from app/page.client.tsx
+    files.set('app/pricing/page.client.tsx', `export default function PricingPage() {\n  return <div data-id="root" style={{ position: 'relative', display: 'flex', flexDirection: 'column' }}><div data-id="box-1" style={{ position: 'relative', padding: '40px' }} /></div>;\n}`);
+    const secondaryRes = await stylesSetOp.execute(snapshot, {
+      filePath: 'app/pricing/page.client.tsx',
+      nodeId: 'box-1',
+      breakpoint: 'laptop',
+      styles: { padding: '28px' },
+    }, context);
+    applyChanges(secondaryRes.changes);
+    expect(files.get('app/pricing/page.client.tsx')!).toContain('@media (max-width: 1024px)');
+
+    // 3. START-model @canvas (width: 1199/809, designWidth: 810/390) resolves both names and designWidth numbers to range ceiling
+    files.set('app/page.client.tsx', INITIAL_PAGE_CODE.replace(
+      '/* @canvas { single: true, height: \'auto\' } */',
+      `/** @canvas { "viewports": [{ "id": "desktop", "label": "Desktop", "width": 1200, "isPrimary": true, "order": 0 }, { "id": "tablet", "label": "Tablet", "width": 1199, "designWidth": 810, "isPrimary": false, "order": 1 }, { "id": "mobile", "label": "Mobile", "width": 809, "designWidth": 390, "isPrimary": false, "order": 2 }], "positions": { "desktop": { "x": 0, "y": 0 }, "tablet": { "x": 1360, "y": 0 }, "mobile": { "x": 2330, "y": 0 } } } */`,
+    ));
+    const startTabletRes = await stylesSetOp.execute(snapshot, {
+      nodeId: 'main-1',
+      breakpoint: 'tablet',
+      styles: { padding: '20px' },
+    }, context);
+    applyChanges(startTabletRes.changes);
+    const startMobileByDesignWidthRes = await stylesSetOp.execute(snapshot, {
+      nodeId: 'main-1',
+      breakpoint: 390,
+      styles: { padding: '12px' },
+    }, context);
+    applyChanges(startMobileByDesignWidthRes.changes);
+
+    const startCode = files.get('app/page.client.tsx')!;
+    expect(startCode).toContain('@media (max-width: 1199px)');
+    expect(startCode).toContain('@media (max-width: 809px)');
+  });
 });

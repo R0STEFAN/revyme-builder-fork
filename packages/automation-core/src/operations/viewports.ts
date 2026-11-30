@@ -7,13 +7,18 @@ import { parseCanvasConfig, updateCanvasConfigInCode } from '@/code/project/canv
 import { parseJSXToNodes } from '@/code/parsing/parser';
 import { DEFAULT_BREAKPOINT_STARTS, VIEWPORT_GAP } from '@/shared/constants';
 import { parseOptionalPx, resolveBesidePlacement, type PlacedBox, type PlacementSide } from '@/shared/spatial-placement';
-import { validateStylesNotForbiddenAuto } from './styles';
+import {
+  resolveBreakpointWidth,
+  resolveProjectViewports,
+  validateStylesNotForbiddenAuto,
+} from './styles';
 import { normalizeStylePatch } from '../ingestion/styles';
 
 export interface ViewportDefinition {
   id: string;
   name: string;
   width: number;
+  designWidth?: number;
   isPrimary?: boolean;
 }
 
@@ -41,20 +46,30 @@ function getTargetFile(snapshot: Snapshot, filePath?: string): { path: string; c
 
 // 1. viewports.list
 export const viewportsListOperation: Operation<
-  Record<string, never>,
+  { filePath?: string },
   { viewports: ViewportDefinition[] }
 > = {
   name: 'viewports.list',
-  description: 'List supported responsive viewports and breakpoints',
+  description: 'List supported responsive viewports and breakpoints from the target page or project defaults',
   category: 'viewports',
   kind: 'read',
   permit: 'read',
   environment: 'headless',
   ownerTask: 'T07',
-  inputSchema: z.object({}),
-  async execute() {
+  inputSchema: z.object({
+    filePath: z.string().optional(),
+  }),
+  async execute(snapshot, input) {
+    const code = input.filePath ? snapshot.files.get(input.filePath) : undefined;
+    const configured = resolveProjectViewports(code, snapshot);
     return {
-      viewports: DEFAULT_VIEWPORTS,
+      viewports: configured.map((vp) => ({
+        id: vp.id,
+        name: vp.label || vp.id,
+        width: vp.width,
+        ...(typeof vp.designWidth === 'number' && vp.designWidth > 0 ? { designWidth: vp.designWidth } : {}),
+        ...(vp.isPrimary !== undefined ? { isPrimary: vp.isPrimary } : {}),
+      })),
     };
   },
 };
@@ -94,25 +109,7 @@ export const viewportsSetOverrideOperation: Operation<
     validateStylesNotForbiddenAuto(input.styles);
     const normalizedStyles = normalizeStylePatch(input.styles);
     const { path, code } = getTargetFile(snapshot, input.filePath);
-    let width: number;
-
-    if (typeof input.viewport === 'number') {
-      width = input.viewport;
-    } else {
-      const requestedName = input.viewport.trim().toLowerCase();
-      const configured = parseCanvasConfig(code)?.viewports.find(
-        (viewport) => viewport.id.toLowerCase() === requestedName || viewport.label.toLowerCase() === requestedName,
-      );
-      if (configured) {
-        width = configured.width;
-      } else {
-        const normalized = DEFAULT_VIEWPORTS.find((viewport) =>
-          viewport.id === requestedName || viewport.name.toLowerCase() === requestedName,
-        );
-        const parsed = parseInt(input.viewport, 10);
-        width = normalized?.width ?? (Number.isFinite(parsed) ? parsed : DEFAULT_BREAKPOINT_STARTS.tablet);
-      }
-    }
+    const width = resolveBreakpointWidth(input.viewport, code, snapshot);
 
     let nextCode = updateContainerQueryStyle(code, input.nodeId, width, normalizedStyles);
     const canvas = parseCanvasConfig(code);

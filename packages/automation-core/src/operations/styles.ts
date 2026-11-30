@@ -4,6 +4,7 @@ import type { Operation, FileChange, Snapshot } from '../contracts';
 import { defaultRegistry } from '../registry';
 import { parseJSXToNodes, extractStyleCSS, type CanvasNode } from '@/code/parsing/parser';
 import { normalizePseudoKind, parsePseudoRules, type PseudoStyles } from '@/code/parsing/pseudo-parser';
+import { parseCanvasConfig } from '@/code/project/canvas-config';
 import { parseVariantConfig } from '@/code/variants/variant-config';
 import { updateNodeInCode } from '@/code/generation/generator-crud';
 import {
@@ -12,6 +13,8 @@ import {
   applyVariantStyleUpdateInCode,
   type PseudoRuleKind,
 } from '@/code/generation/generator-styles';
+import { DEFAULT_BREAKPOINT_STARTS } from '@/shared/constants';
+import type { ViewportConfig } from '@/shared/types';
 import { normalizeStylePatch } from '../ingestion/styles';
 
 export function resolveTargetNode(
@@ -88,13 +91,80 @@ function getTargetFile(snapshot: Snapshot, filePath?: string): { path: string; c
   return { path: target, code: snapshot.files.get(target)! };
 }
 
-function resolveBreakpointWidth(bp: string | number): number {
-  if (typeof bp === 'number') return bp;
-  if (bp === 'mobile') return 375;
-  if (bp === 'tablet') return 768;
-  if (bp === 'desktop') return 1200;
-  const parsed = parseInt(bp, 10);
-  return isNaN(parsed) ? 768 : parsed;
+const DEFAULT_PROJECT_VIEWPORTS: ViewportConfig[] = [
+  { id: 'desktop', label: 'Desktop', width: DEFAULT_BREAKPOINT_STARTS.desktop, isPrimary: true, order: 0, x: 0, y: 0 },
+  { id: 'tablet', label: 'Tablet', width: DEFAULT_BREAKPOINT_STARTS.tablet, isPrimary: false, order: 1, x: 1360, y: 0 },
+  { id: 'mobile', label: 'Mobile', width: DEFAULT_BREAKPOINT_STARTS.mobile, isPrimary: false, order: 2, x: 2330, y: 0 },
+];
+
+export function resolveProjectViewports(code?: string, snapshot?: Snapshot): ViewportConfig[] {
+  if (code) {
+    const direct = parseCanvasConfig(code);
+    if (direct?.viewports && direct.viewports.length > 0) {
+      return direct.viewports;
+    }
+  }
+  if (snapshot) {
+    const primary = snapshot.files.get('app/page.client.tsx');
+    if (primary) {
+      const parsedPrimary = parseCanvasConfig(primary);
+      if (parsedPrimary?.viewports && parsedPrimary.viewports.length > 0) {
+        return parsedPrimary.viewports;
+      }
+    }
+    for (const [filePath, fileCode] of snapshot.files.entries()) {
+      if (!filePath.endsWith('page.client.tsx')) continue;
+      const parsedPage = parseCanvasConfig(fileCode);
+      if (parsedPage?.viewports && parsedPage.viewports.length > 0) {
+        return parsedPage.viewports;
+      }
+    }
+  }
+  return DEFAULT_PROJECT_VIEWPORTS;
+}
+
+function matchViewportByWidth(viewports: ViewportConfig[], width: number): ViewportConfig | undefined {
+  return (
+    viewports.find((vp) => vp.width === width) ??
+    viewports.find((vp) => vp.designWidth === width)
+  );
+}
+
+export function resolveBreakpointWidth(
+  bp: string | number,
+  code?: string,
+  snapshot?: Snapshot,
+): number {
+  const viewports = resolveProjectViewports(code, snapshot);
+
+  if (typeof bp === 'number') {
+    const matched = matchViewportByWidth(viewports, bp);
+    return matched ? matched.width : bp;
+  }
+
+  const trimmed = bp.trim();
+  const numericMatch = /^-?\d+(?:\.\d+)?(?:px)?$/i.test(trimmed);
+  if (numericMatch) {
+    const parsed = Number.parseFloat(trimmed);
+    if (Number.isFinite(parsed)) {
+      const matched = matchViewportByWidth(viewports, parsed);
+      return matched ? matched.width : parsed;
+    }
+  }
+
+  const lower = trimmed.toLowerCase();
+  const byName = viewports.find(
+    (vp) => vp.id.toLowerCase() === lower || (vp.label ?? '').toLowerCase() === lower,
+  );
+  if (byName) return byName.width;
+
+  const fallback = DEFAULT_PROJECT_VIEWPORTS.find(
+    (vp) => vp.id.toLowerCase() === lower || (vp.label ?? '').toLowerCase() === lower,
+  );
+  if (fallback) return fallback.width;
+
+  const parsed = parseInt(trimmed, 10);
+  return isNaN(parsed) ? DEFAULT_BREAKPOINT_STARTS.tablet : parsed;
 }
 
 function resolveValidatedPseudo(rawPseudo: string): PseudoRuleKind {
@@ -265,8 +335,8 @@ export const stylesSetOperation: Operation<
     } else if (input.pseudo) {
       const pseudoKind = resolveValidatedPseudo(input.pseudo);
       nextCode = updatePseudoStyleInCode(nextCode, effectiveNodeId, pseudoKind, normalizedStyles);
-    } else if (input.breakpoint) {
-      const width = resolveBreakpointWidth(input.breakpoint);
+    } else if (input.breakpoint !== undefined) {
+      const width = resolveBreakpointWidth(input.breakpoint, code, snapshot);
       nextCode = updateContainerQueryStyle(nextCode, effectiveNodeId, width, normalizedStyles);
     } else {
       nextCode = applyVariantAwareStylesToCode(nextCode, effectiveNodeId, normalizedStyles);
@@ -334,8 +404,8 @@ export const stylesRemoveOperation: Operation<
     } else if (input.pseudo) {
       const pseudoKind = resolveValidatedPseudo(input.pseudo);
       nextCode = updatePseudoStyleInCode(nextCode, effectiveNodeId, pseudoKind, removalStyles);
-    } else if (input.breakpoint) {
-      const width = resolveBreakpointWidth(input.breakpoint);
+    } else if (input.breakpoint !== undefined) {
+      const width = resolveBreakpointWidth(input.breakpoint, code, snapshot);
       nextCode = updateContainerQueryStyle(nextCode, effectiveNodeId, width, removalStyles);
     } else {
       nextCode = applyVariantAwareStylesToCode(nextCode, effectiveNodeId, removalStyles);
