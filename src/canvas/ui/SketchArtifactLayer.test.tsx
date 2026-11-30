@@ -129,4 +129,73 @@ describe('<SketchArtifactLayer />', () => {
     expect(screen.getByText('Direct In-Memory')).toBeTruthy();
     expect(store.get(sketchArtifactsAtom)).toEqual([direct]);
   });
+
+  it('drags artifact by header scaled by canvas zoom, disables iframe pointer-events during drag, and persists to ProjectFS', () => {
+    const store = getDefaultStore();
+    const artifact = {
+      id: 'art-drag-1',
+      title: 'Draggable Pricing',
+      html: '<section>Pricing</section>',
+      x: 100,
+      y: 200,
+      width: 400,
+      height: 300,
+      updatedAt: 500,
+    };
+
+    transformManager.setTransform({ x: 0, y: 0, scale: 0.5 });
+    projectFS.writeFile(SKETCH_ARTIFACTS_FILE_PATH, JSON.stringify([artifact]));
+
+    const { container } = render(<SketchArtifactLayer />);
+    const header = container.querySelector('[data-sketch-artifact-header="art-drag-1"]') as HTMLElement | null;
+    const iframe = container.querySelector('iframe') as HTMLIFrameElement | null;
+    expect(header).not.toBeNull();
+    expect(iframe).not.toBeNull();
+    expect(iframe?.style.pointerEvents).toBe('auto');
+
+    fireEvent.mouseDown(header!, { button: 0, clientX: 300, clientY: 150 });
+    expect(iframe?.style.pointerEvents).toBe('none');
+
+    fireEvent.mouseMove(window, { clientX: 350, clientY: 175 });
+    const card = container.querySelector('[data-sketch-artifact-id="art-drag-1"]') as HTMLElement;
+    // dx = (350 - 300) / 0.5 = 100 -> x = 200; dy = (175 - 150) / 0.5 = 50 -> y = 250
+    expect(card.style.left).toBe('200px');
+    expect(card.style.top).toBe('250px');
+
+    fireEvent.mouseUp(window);
+    expect(iframe?.style.pointerEvents).toBe('auto');
+
+    const stored = store.get(sketchArtifactsAtom);
+    expect(stored[0]?.x).toBe(200);
+    expect(stored[0]?.y).toBe(250);
+
+    const persisted = JSON.parse(projectFS.readFile(SKETCH_ARTIFACTS_FILE_PATH)!);
+    expect(persisted[0]?.x).toBe(200);
+    expect(persisted[0]?.y).toBe(250);
+  });
+
+  it('ignores non-primary mouse buttons when dragging header', () => {
+    const store = getDefaultStore();
+    store.set(sketchArtifactsAtom, [
+      {
+        id: 'art-right-click',
+        title: 'Right Click Guard',
+        html: '<div>Stay</div>',
+        x: 40,
+        y: 60,
+        width: 300,
+        height: 200,
+        updatedAt: 100,
+      },
+    ]);
+
+    const { container } = render(<SketchArtifactLayer />);
+    const header = container.querySelector('[data-sketch-artifact-header="art-right-click"]')!;
+    fireEvent.mouseDown(header, { button: 2, clientX: 100, clientY: 100 });
+    fireEvent.mouseMove(window, { clientX: 200, clientY: 200 });
+    fireEvent.mouseUp(window);
+
+    expect(store.get(sketchArtifactsAtom)[0]?.x).toBe(40);
+    expect(store.get(sketchArtifactsAtom)[0]?.y).toBe(60);
+  });
 });
