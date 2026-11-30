@@ -27,6 +27,7 @@ import * as t from '@babel/types';
 import { parseJSX } from '../parsing/ast-utils';
 import { generate } from '../generation/generator-utils';
 import { healMissingOverlayEffectsInCode } from '../generation/overlay-gen';
+import { stripUnconnectedCanvasNodesInCode } from '../generation/strip-unconnected-canvas-nodes';
 import { PAGE_TRANSITIONS_SOURCE, PAGE_EFFECTS_RUNTIME_SOURCE } from '../generation/page-transitions-gen';
 import { transformSiteFilesForNextFonts } from '../generation/next-font-gen';
 import { ensureLinkResetInCss } from '@/shared/link-reset';
@@ -1465,6 +1466,10 @@ export function prepareSiteFiles(
       files[path] = PAGE_EFFECTS_RUNTIME_SOURCE;
     } else if (/^(app|components)\/.*\.(tsx|jsx)$/.test(path) && code.includes('data-overlay=')) {
       files[path] = healMissingOverlayEffectsInCode(code);
+    }
+
+    if (/^(app|components)\/.*\.(tsx|jsx)$/.test(path) && files[path]) {
+      files[path] = stripUnconnectedCanvasNodesInCode(files[path]);
     }
 
     // Dynamic Mode: strip generateStaticParams from all server page files

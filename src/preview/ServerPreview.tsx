@@ -82,6 +82,7 @@ async function resolveCdnCodeComponentImports(files: Record<string, string>): Pr
   trace.action('server-preview:cdn-code-components-resolved', { count: resolved.size });
 }
 import { stripCanvasConfig } from '@/code/project/canvas-config';
+import { stripUnconnectedCanvasNodesInCode } from '@/code/generation/strip-unconnected-canvas-nodes';
 import PreviewFrame from './PreviewFrame';
 
 const PREVIEW_HOST = import.meta.env.VITE_PREVIEW_HOST || 'http://localhost:5173';
@@ -103,7 +104,10 @@ export function buildFiles(sessionId: string, fsInput?: Record<string, string>):
     if (content == null) continue;
 
     if (filePath.endsWith('.tsx') || filePath.endsWith('.jsx') || filePath.endsWith('.ts') || filePath.endsWith('.js')) {
-      files[filePath] = stripCanvasConfig(content);
+      const strippedConfig = stripCanvasConfig(content);
+      files[filePath] = (filePath.endsWith('.tsx') || filePath.endsWith('.jsx'))
+        ? stripUnconnectedCanvasNodesInCode(strippedConfig)
+        : strippedConfig;
     } else if (filePath.endsWith('.css') || filePath.endsWith('.json')) {
       files[filePath] = content;
     }
