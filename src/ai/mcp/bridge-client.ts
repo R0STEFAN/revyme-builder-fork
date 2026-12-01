@@ -33,9 +33,11 @@ import { isViewerMode } from '@/code/stores/viewer-mode-store';
 import { withAgentWriteAccessAsync } from '@/code/stores/agent-run-lock-store';
 import { registerExternalRunMirror } from '@/editor/agent/external-run';
 import { projectVersionAtom } from '@/code/project/project-fs';
-import { triggerAutosave, flushSaveNow } from '@/backend/autosave';
-import { saveStatusAtom } from '@/backend/save-store';
+import { triggerAutosave, flushSaveNow, cancelPendingAutosave, registerSnapshotReinitializer } from '@/backend/autosave';
+import { saveStatusAtom, saveConflictAtom } from '@/backend/save-store';
 import { getBaseRevision, setLoadedRevision } from '@/backend/save-revision';
+import { markLocalProjectSynced, clearPendingRecoverySnapshot } from '@/backend/local-backend';
+import type { ProjectData } from '@/backend/types';
 import { backend } from '@/backend';
 import { getProjectId } from '@/backend/project-id';
 import { getPresetTokens } from '@/code/project/preset-ops';
@@ -58,13 +60,13 @@ import {
   resumeWorkingFrames,
   stepCanvasRunTool,
 } from '@/code/stores/agent-canvas-presence-store';
-import { getCanvasBridge } from '@/canvas/canvas-bridge';
-import { findNodeRect, getRectInViewportSpace, getViewportPrefix } from '@/canvas/node-ops';
+import { getCanvasBridge, clearBridgeReadCaches } from '@/canvas/canvas-bridge';
+import { findNodeRect, getRectInViewportSpace, getViewportPrefix, forceCanvasRender, refreshCanvasTokens } from '@/canvas/node-ops';
 import { getI18nConfig, addLocale } from '@/code/project/locale-ops';
 import { listTranslatableTexts, readTranslationText, commitTranslationText, ensureIntlScaffold } from '@/code/project/translation-ops';
 import { scanPresetUsage } from '@/code/stores/preset-store';
-import { refreshCanvasTokens } from '@/canvas/node-ops';
-import { queueMutation, flushNow, getQueueActiveFilePath, syncQueueCode, hasQueuedMutations, isMutationQueueProcessing } from '@/code/mutation/mutation-queue';
+import { queueMutation, flushNow, getQueueActiveFilePath, syncQueueCode, setForceRender, hasQueuedMutations, isMutationQueueProcessing } from '@/code/mutation/mutation-queue';
+import { syncHistoryCode } from '@/code/mutation/history';
 import { listCollections, getCollectionSchema, getCollectionData, createBlankCollection } from '@/code/project/cms-ops';
 import {
   loadCmsProjectConfig,
@@ -125,6 +127,99 @@ export function assertProjectScopedPath(filePath: unknown): void {
   }
 }
 
+let pendingSnapshotReconcile: { projectId: string; revision: number } | null = null;
+let reconcileInFlight: Promise<any> | null = null;
+let lastFocusReconcileAt = 0;
+
+function schedulePendingSnapshotReconcile(projectId: string, revision: number): void {
+  if (!pendingSnapshotReconcile || pendingSnapshotReconcile.projectId !== projectId || revision > pendingSnapshotReconcile.revision) {
+    pendingSnapshotReconcile = { projectId, revision };
+  }
+}
+
+function clearPendingSnapshotReconcile(projectId: string, revision?: number | null): void {
+  if (!pendingSnapshotReconcile || pendingSnapshotReconcile.projectId !== projectId) return;
+  if (typeof revision !== 'number' || revision >= pendingSnapshotReconcile.revision) {
+    pendingSnapshotReconcile = null;
+  }
+}
+
+function isEditorCleanForSnapshotReplace(): boolean {
+  const store = getDefaultStore();
+  return (
+    store.get(saveStatusAtom) === 'saved' &&
+    !store.get(canvasInteractingAtom) &&
+    !store.get(isTextEditingAtom) &&
+    !hasQueuedMutations() &&
+    !isMutationQueueProcessing()
+  );
+}
+
+/**
+ * Re-initialize all live builder state (ProjectFS, branches, active file,
+ * mutation queue, undo baseline, tokens, caches, and canvas render) from a
+ * durable project snapshot so the browser immediately displays the new state
+ * cleanly as Saved.
+ */
+export function reinitializeFromProjectData(
+  projectId: string,
+  data: ProjectData,
+  appliedRevision: number | null,
+  options?: { clearPendingAutosave?: boolean },
+): { activeFilePath: string } {
+  const store = getDefaultStore();
+  const activeBranchId = projectFS.getActiveBranchId();
+  projectFS.loadSnapshot(new Map(Object.entries(data.files)));
+  if (data.branches) {
+    projectFS.hydrateBranches(data.branches, activeBranchId);
+  }
+
+  const prevActiveFile = store.get(activeFilePathAtom);
+  const targetActiveFile = projectFS.exists(prevActiveFile)
+    ? prevActiveFile
+    : projectFS.exists('app/page.client.tsx')
+      ? 'app/page.client.tsx'
+      : (projectFS.listFiles()[0] || prevActiveFile);
+
+  if (targetActiveFile !== prevActiveFile) {
+    store.set(activeFilePathAtom, targetActiveFile);
+    store.set(selectedIdsAtom, []);
+  }
+
+  const activeCode = projectFS.readFile(targetActiveFile);
+  if (activeCode !== null) {
+    store.set(codeAtom, activeCode);
+    syncHistoryCode(activeCode);
+  }
+
+  const queueFilePath = getQueueActiveFilePath();
+  const queueCode = queueFilePath ? projectFS.readFile(queueFilePath) : activeCode;
+  if (queueCode !== null) syncQueueCode(queueCode);
+
+  if (options?.clearPendingAutosave !== false) {
+    cancelPendingAutosave();
+  }
+  store.set(saveConflictAtom, null);
+  store.set(saveStatusAtom, 'saved');
+
+  setForceRender();
+  clearBridgeReadCaches();
+  refreshCanvasTokens();
+  store.set(projectVersionAtom, (version) => version + 1);
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => forceCanvasRender());
+  }
+
+  if (appliedRevision !== null) {
+    setLoadedRevision(appliedRevision);
+    markLocalProjectSynced(projectId, data, appliedRevision);
+  }
+  clearPendingRecoverySnapshot(projectId);
+  clearPendingSnapshotReconcile(projectId, appliedRevision);
+
+  return { activeFilePath: targetActiveFile };
+}
+
 /** Exported for tests — the dispatch table behind the EventSource. */
 export const bridgeHandlers: Record<string, BridgeHandler> = {
   async projectSnapshotChanged(params: {
@@ -141,12 +236,10 @@ export const bridgeHandlers: Record<string, BridgeHandler> = {
 
     const branchId = params.branchId || 'main';
     const activeBranchId = projectFS.getActiveBranchId();
-    if (branchId !== activeBranchId) {
-      return { applied: false, reason: 'BRANCH_MISMATCH', activeBranchId };
-    }
 
     const baseRevision = getBaseRevision();
     if (baseRevision !== null && baseRevision >= params.revision) {
+      clearPendingSnapshotReconcile(projectId, baseRevision);
       return { applied: false, reason: 'ALREADY_CURRENT', revision: baseRevision };
     }
 
@@ -154,7 +247,8 @@ export const bridgeHandlers: Record<string, BridgeHandler> = {
     const saveStatus = store.get(saveStatusAtom);
     const queuedMutations = hasQueuedMutations();
     const queueProcessing = isMutationQueueProcessing();
-    if (saveStatus !== 'saved' || store.get(canvasInteractingAtom) || store.get(isTextEditingAtom) || queuedMutations || queueProcessing) {
+    if (!isEditorCleanForSnapshotReplace()) {
+      schedulePendingSnapshotReconcile(projectId, params.revision);
       return {
         applied: false,
         reason: 'LOCAL_CHANGES_PENDING',
@@ -192,11 +286,12 @@ export const bridgeHandlers: Record<string, BridgeHandler> = {
     const latestSaveStatus = store.get(saveStatusAtom);
     const latestQueuedMutations = hasQueuedMutations();
     const latestQueueProcessing = isMutationQueueProcessing();
-    if (latestSaveStatus !== 'saved' || store.get(canvasInteractingAtom) || store.get(isTextEditingAtom) || latestQueuedMutations || latestQueueProcessing) {
+    if (!isEditorCleanForSnapshotReplace()) {
       // loadProject may advance the backend revision token. Since the snapshot
       // was not applied, keep this tab based on the revision of its still-live
       // ProjectFS so the next save cannot silently overwrite newer server work.
       setLoadedRevision(originalBaseRevision);
+      schedulePendingSnapshotReconcile(projectId, params.revision);
       return {
         applied: false,
         reason: 'LOCAL_CHANGES_PENDING',
@@ -210,20 +305,12 @@ export const bridgeHandlers: Record<string, BridgeHandler> = {
     const loadedRevision = getBaseRevision();
     if (loadedRevision !== null && loadedRevision < params.revision) {
       setLoadedRevision(originalBaseRevision);
+      schedulePendingSnapshotReconcile(projectId, params.revision);
       return { applied: false, reason: 'SNAPSHOT_BEHIND_COMMIT', loadedRevision };
     }
 
-    projectFS.loadSnapshot(new Map(Object.entries(data.files)));
-    if (data.branches) projectFS.hydrateBranches(data.branches, data.activeBranchId);
-    const activeFilePath = store.get(activeFilePathAtom);
-    const activeCode = projectFS.readFile(activeFilePath);
-    if (activeCode !== null) store.set(codeAtom, activeCode);
-    const queueFilePath = getQueueActiveFilePath();
-    const queueCode = queueFilePath ? projectFS.readFile(queueFilePath) : null;
-    if (queueCode !== null) syncQueueCode(queueCode);
-    store.set(projectVersionAtom, (version) => version + 1);
     const appliedRevision = loadedRevision ?? params.revision;
-    setLoadedRevision(appliedRevision);
+    reinitializeFromProjectData(projectId, data, appliedRevision);
     clearWorkingFrames();
     resumeWorkingFrames();
     const existingPill = store.get(canvasEditPillAtom);
@@ -240,6 +327,7 @@ export const bridgeHandlers: Record<string, BridgeHandler> = {
     trace.action('mcp-bridge:project-snapshot-applied', {
       projectId,
       branchId,
+      activeBranchId,
       revision: appliedRevision,
       changedFiles: params.changedFiles?.length ?? 0,
     });
@@ -1974,50 +2062,53 @@ function activeBridgeFrameKey(): string {
  * catch up a clean editor without discarding unsaved canvas work.
  */
 export async function reconcileProjectSnapshotOnReconnect(): Promise<any> {
-  const projectId = getProjectId();
-  const branchId = projectFS.getActiveBranchId();
-  const baseRevision = getBaseRevision();
-  if (!projectId || baseRevision === null || !backend.getProjectRevision) {
-    return { applied: false, reason: 'REVISION_UNAVAILABLE', baseRevision };
+  if (reconcileInFlight) return reconcileInFlight;
+  const run = (async () => {
+    const projectId = getProjectId();
+    const branchId = projectFS.getActiveBranchId();
+    const baseRevision = getBaseRevision();
+    if (!projectId || baseRevision === null || !backend.getProjectRevision) {
+      return { applied: false, reason: 'REVISION_UNAVAILABLE', baseRevision };
+    }
+
+    if (!isEditorCleanForSnapshotReplace()) {
+      return { applied: false, reason: 'LOCAL_CHANGES_PENDING', baseRevision };
+    }
+
+    const serverRevision = await backend.getProjectRevision(projectId);
+    if (serverRevision === null || serverRevision <= baseRevision) {
+      clearPendingSnapshotReconcile(projectId, baseRevision);
+      return { applied: false, reason: serverRevision === null ? 'REVISION_UNAVAILABLE' : 'ALREADY_CURRENT', baseRevision, serverRevision };
+    }
+
+    if (!isEditorCleanForSnapshotReplace() || projectFS.getActiveBranchId() !== branchId) {
+      schedulePendingSnapshotReconcile(projectId, serverRevision);
+      return { applied: false, reason: 'LOCAL_CHANGES_PENDING', baseRevision, serverRevision };
+    }
+
+    const result = await bridgeHandlers.projectSnapshotChanged({
+      projectId,
+      branchId,
+      baseRevision,
+      revision: serverRevision,
+      changedFiles: [],
+    });
+    trace.action('mcp-bridge:reconnect-snapshot-reconciled', {
+      projectId,
+      branchId,
+      baseRevision,
+      serverRevision,
+      applied: (result as any)?.applied === true,
+      reason: (result as any)?.reason,
+    });
+    return result;
+  })();
+  reconcileInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (reconcileInFlight === run) reconcileInFlight = null;
   }
-
-  const store = getDefaultStore();
-  const canReplaceSnapshot = () =>
-    store.get(saveStatusAtom) === 'saved' &&
-    !store.get(canvasInteractingAtom) &&
-    !store.get(isTextEditingAtom) &&
-    !hasQueuedMutations() &&
-    !isMutationQueueProcessing();
-
-  if (!canReplaceSnapshot()) {
-    return { applied: false, reason: 'LOCAL_CHANGES_PENDING', baseRevision };
-  }
-
-  const serverRevision = await backend.getProjectRevision(projectId);
-  if (serverRevision === null || serverRevision <= baseRevision) {
-    return { applied: false, reason: serverRevision === null ? 'REVISION_UNAVAILABLE' : 'ALREADY_CURRENT', baseRevision, serverRevision };
-  }
-
-  if (!canReplaceSnapshot() || projectFS.getActiveBranchId() !== branchId) {
-    return { applied: false, reason: 'LOCAL_CHANGES_PENDING', baseRevision, serverRevision };
-  }
-
-  const result = await bridgeHandlers.projectSnapshotChanged({
-    projectId,
-    branchId,
-    baseRevision,
-    revision: serverRevision,
-    changedFiles: [],
-  });
-  trace.action('mcp-bridge:reconnect-snapshot-reconciled', {
-    projectId,
-    branchId,
-    baseRevision,
-    serverRevision,
-    applied: (result as any)?.applied === true,
-    reason: (result as any)?.reason,
-  });
-  return result;
 }
 
 let source: EventSource | null = null;
@@ -2101,6 +2192,58 @@ async function postResult(body: { id: string | number; result?: unknown; error?:
  *  generations, and the hot.dispose hook closes ours before a new
  *  generation connects. */
 const BRIDGE_WINDOW_KEY = '__revymeMcpBridgeSource';
+const BRIDGE_LISTENERS_KEY = '__revymeMcpBridgeCleanup';
+let bridgeTeardown: (() => void) | null = null;
+
+function installBridgeSyncListeners(): void {
+  bridgeTeardown?.();
+  const prevWindowCleanup = (window as any)[BRIDGE_LISTENERS_KEY] as (() => void) | undefined;
+  if (prevWindowCleanup) {
+    try { prevWindowCleanup(); } catch { /* noop */ }
+  }
+
+  const store = getDefaultStore();
+  const tryFlushDeferredReconcile = () => {
+    if (!pendingSnapshotReconcile) return;
+    if (pendingSnapshotReconcile.projectId !== getProjectId()) return;
+    if (!isEditorCleanForSnapshotReplace()) return;
+    void reconcileProjectSnapshotOnReconnect().catch((err) => {
+      trace.error('mcp-bridge:deferred-snapshot-reconcile-failed', err);
+    });
+  };
+
+  const unsubSave = store.sub(saveStatusAtom, tryFlushDeferredReconcile);
+  const unsubInteracting = store.sub(canvasInteractingAtom, tryFlushDeferredReconcile);
+  const unsubTextEditing = store.sub(isTextEditingAtom, tryFlushDeferredReconcile);
+
+  const onWindowActive = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const now = Date.now();
+    if (now - lastFocusReconcileAt < 1000) return;
+    lastFocusReconcileAt = now;
+    void reconcileProjectSnapshotOnReconnect().catch((err) => {
+      trace.error('mcp-bridge:focus-snapshot-reconcile-failed', err);
+    });
+  };
+
+  window.addEventListener('focus', onWindowActive);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onWindowActive);
+  }
+
+  const cleanup = () => {
+    unsubSave();
+    unsubInteracting();
+    unsubTextEditing();
+    window.removeEventListener('focus', onWindowActive);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onWindowActive);
+    }
+  };
+  bridgeTeardown = cleanup;
+  (window as any)[BRIDGE_LISTENERS_KEY] = cleanup;
+}
+
 export function startMcpBridge(): void {
   // The chat's mirror of work asked for through MCP (editor/agent/
   // external-run.ts) — external runs only ever arrive over this bridge.
@@ -2111,6 +2254,8 @@ export function startMcpBridge(): void {
     try { prev.close(); } catch { /* already dead */ }
     trace.action('mcp-bridge:closed-stale-generation', {});
   }
+  installBridgeSyncListeners();
+  registerSnapshotReinitializer(reinitializeFromProjectData);
   trace.action('mcp-bridge:start', { url: AI_SERVICE_URL });
   // Key the connection by project so the multi-tenant bridge routes MCP
   // calls ONLY to this tab's project (production model; 'local' = dev key).
@@ -2141,12 +2286,20 @@ if (import.meta.hot) {
   import.meta.hot.dispose(() => {
     try { source?.close(); } catch { /* noop */ }
     source = null;
+    bridgeTeardown?.();
+    bridgeTeardown = null;
+    registerSnapshotReinitializer(null);
+    pendingSnapshotReconcile = null;
     trace.action('mcp-bridge:hmr-disposed', {});
   });
 }
 
 /** Tear down (tests / HMR). */
 export function stopMcpBridge(): void {
+  bridgeTeardown?.();
+  bridgeTeardown = null;
+  registerSnapshotReinitializer(null);
+  pendingSnapshotReconcile = null;
   if (!source) return;
   source.close();
   source = null;

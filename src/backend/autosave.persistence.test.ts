@@ -1,11 +1,24 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { getDefaultStore } from 'jotai';
 import { backend } from './index';
-import { cancelPendingAutosave, flushSaveNow, setAutosaveHeld, triggerAutosave } from './autosave';
-import { saveStatusAtom } from './save-store';
+import {
+  cancelPendingAutosave,
+  flushSaveNow,
+  overwriteServerWithLocalChanges,
+  setAutosaveHeld,
+  triggerAutosave,
+} from './autosave';
+import { saveConflictAtom, saveStatusAtom } from './save-store';
+import { getBaseRevision, setLoadedRevision } from './save-revision';
 import { projectFS, resetProjectFS } from '@/code/project/project-fs';
 
-vi.mock('./index', () => ({ backend: { saveProject: vi.fn() } }));
+vi.mock('./index', () => ({
+  backend: {
+    saveProject: vi.fn(),
+    getProjectRevision: vi.fn(),
+    loadProject: vi.fn(),
+  },
+}));
 vi.mock('./project-id', () => ({ getProjectId: () => 'site-1' }));
 vi.mock('./thumbnail-capture', () => ({ captureAndSaveProjectThumbnail: vi.fn() }));
 
@@ -199,4 +212,56 @@ it('rejects a waiting explicit flush when cancellation prevents its snapshot fro
   first.resolve();
   await expect(flush).rejects.toThrow(/cancelled/);
   expect(backend.saveProject).toHaveBeenCalledTimes(1);
+});
+
+it('stops doomed retries on 409 REVISION_CONFLICT, populates saveConflictAtom, and resolves via overwrite', async () => {
+  setLoadedRevision(4);
+  const conflictErr = Object.assign(new Error('REVISION_CONFLICT: expected 5'), {
+    code: 'REVISION_CONFLICT',
+    status: 409,
+    currentRevision: 5,
+  });
+  vi.mocked(backend.saveProject).mockRejectedValueOnce(conflictErr).mockResolvedValueOnce(undefined);
+  vi.mocked((backend as any).getProjectRevision).mockResolvedValue(5);
+
+  triggerAutosave();
+  await vi.advanceTimersByTimeAsync(2000);
+  await vi.advanceTimersByTimeAsync(30_000);
+
+  expect(backend.saveProject).toHaveBeenCalledTimes(1);
+  expect(getDefaultStore().get(saveStatusAtom)).toBe('error');
+  expect(getDefaultStore().get(saveConflictAtom)).toMatchObject({
+    projectId: 'site-1',
+    baseRevision: 4,
+    serverRevision: 5,
+  });
+
+  await overwriteServerWithLocalChanges();
+  expect(getBaseRevision()).toBe(5);
+  expect(getDefaultStore().get(saveConflictAtom)).toBeNull();
+  expect(getDefaultStore().get(saveStatusAtom)).toBe('saved');
+});
+
+it('auto-reconciles camera-only metadata 409 conflict without losing server edits or showing error', async () => {
+  setLoadedRevision(4);
+  projectFS.writeFile('_meta/page-camera.json', '{"app/page.client.tsx":{"x":10,"y":20,"scale":1}}');
+  const conflictErr = Object.assign(new Error('REVISION_CONFLICT'), {
+    code: 'REVISION_CONFLICT',
+    status: 409,
+    currentRevision: 5,
+  });
+  vi.mocked(backend.saveProject).mockRejectedValueOnce(conflictErr).mockResolvedValueOnce(undefined);
+  vi.mocked((backend as any).loadProject).mockImplementation(async () => {
+    setLoadedRevision(5);
+    return { format: 'revyme-v1', files: { [page]: 'MCP_NEW_CODE' } };
+  });
+
+  triggerAutosave({ metadataOnly: true });
+  await vi.advanceTimersByTimeAsync(2000);
+
+  expect(backend.saveProject).toHaveBeenCalledTimes(2);
+  expect(projectFS.readFile(page)).toBe('MCP_NEW_CODE');
+  expect(projectFS.readFile('_meta/page-camera.json')).toContain('"x":10');
+  expect(getDefaultStore().get(saveConflictAtom)).toBeNull();
+  expect(getDefaultStore().get(saveStatusAtom)).toBe('saved');
 });

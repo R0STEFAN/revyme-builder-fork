@@ -198,6 +198,7 @@ export function saveProject(
       );
       err.code = 'REVISION_CONFLICT';
       err.status = 409;
+      err.currentRevision = existingRevision;
       throw err;
     }
   }

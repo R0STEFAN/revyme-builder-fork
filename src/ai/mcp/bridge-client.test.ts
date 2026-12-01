@@ -1774,4 +1774,101 @@ describe('bridgeHandlers agent canvas presence', () => {
     expect(lifted.isError).toBe(false);
     expect(store.get(frameQuotesAtom)).toHaveLength(0);
   });
+
+  it('catches up cross-branch MCP commits while preserving the editor active branch', async () => {
+    const previousPath = window.location.pathname;
+    window.history.pushState({}, '', '/builder/project-branch-sync');
+    projectFS.createBranch('navbar');
+    projectFS.switchBranch('navbar');
+    setLoadedRevision(10);
+    getDefaultStore().set(saveStatusAtom, 'saved');
+    const mainUpdated = PAGE.replace('data-name="Page"', 'data-name="Updated Main"');
+    const branchCopy = PAGE.replace('data-name="Page"', 'data-name="Navbar Branch"');
+    const loadProject = vi.spyOn(backend, 'loadProject').mockImplementation(async () => {
+      setLoadedRevision(11);
+      return {
+        format: 'revyme-v2',
+        files: { [PAGE_PATH]: mainUpdated },
+        activeBranchId: 'main',
+        branches: {
+          navbar: {
+            files: { [PAGE_PATH]: branchCopy },
+            baseSnapshot: { [PAGE_PATH]: branchCopy },
+            status: 'clean',
+            parentId: 'main',
+            order: 0,
+            createdAt: 1,
+            lastEditedAt: null,
+          },
+        },
+      };
+    });
+
+    try {
+      const result = await bridgeHandlers.projectSnapshotChanged({
+        projectId: 'project-branch-sync',
+        branchId: 'main',
+        baseRevision: 10,
+        revision: 11,
+        changedFiles: [PAGE_PATH],
+      }) as any;
+
+      expect(result).toMatchObject({ applied: true, revision: 11 });
+      expect(projectFS.getActiveBranchId()).toBe('navbar');
+      expect(getBaseRevision()).toBe(11);
+      expect(projectFS.readFile(PAGE_PATH)).toContain('Navbar Branch');
+      expect(getDefaultStore().get(saveStatusAtom)).toBe('saved');
+    } finally {
+      projectFS.switchBranch('main');
+      loadProject.mockRestore();
+      window.history.pushState({}, '', previousPath);
+    }
+  });
+
+  it('automatically reconciles deferred LOCAL_CHANGES_PENDING snapshot once editor becomes saved', async () => {
+    const previousPath = window.location.pathname;
+    window.history.pushState({}, '', '/builder/project-deferred-sync');
+    const prevEventSource = globalThis.EventSource;
+    const sources: any[] = [];
+    (globalThis as any).EventSource = class MockEventSource {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: any) => void) | null = null;
+      onerror: ((err: any) => void) | null = null;
+      constructor(public url: string) { sources.push(this); }
+      close() {}
+    };
+
+    setLoadedRevision(10);
+    getDefaultStore().set(saveStatusAtom, 'unsaved');
+    const refreshedPage = PAGE.replace('data-name="Page"', 'data-name="Deferred MCP Commit"');
+    const getProjectRevision = vi.spyOn(backend, 'getProjectRevision').mockResolvedValue(11);
+    const loadProject = vi.spyOn(backend, 'loadProject').mockImplementation(async () => {
+      setLoadedRevision(11);
+      return { format: 'revyme-v1', files: { [PAGE_PATH]: refreshedPage } };
+    });
+
+    try {
+      startMcpBridge();
+      const firstAttempt = await bridgeHandlers.projectSnapshotChanged({
+        projectId: 'project-deferred-sync',
+        branchId: 'main',
+        baseRevision: 10,
+        revision: 11,
+      }) as any;
+      expect(firstAttempt).toMatchObject({ applied: false, reason: 'LOCAL_CHANGES_PENDING' });
+
+      getDefaultStore().set(saveStatusAtom, 'saved');
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(getBaseRevision()).toBe(11);
+      expect(projectFS.readFile(PAGE_PATH)).toContain('Deferred MCP Commit');
+    } finally {
+      stopMcpBridge();
+      getProjectRevision.mockRestore();
+      loadProject.mockRestore();
+      (globalThis as any).EventSource = prevEventSource;
+      window.history.pushState({}, '', previousPath);
+      getDefaultStore().set(saveStatusAtom, 'saved');
+    }
+  });
 });

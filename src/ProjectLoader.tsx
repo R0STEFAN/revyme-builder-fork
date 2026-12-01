@@ -4,13 +4,17 @@
 
 import { useState, useEffect } from 'react';
 import { CLOUD_ENABLED } from '@/shared/cloud-flag';
-import { useSetAtom, getDefaultStore } from 'jotai';
+import { useAtom, useSetAtom, getDefaultStore } from 'jotai';
 import App from './App';
 import RemixWorkspacePicker from './RemixWorkspacePicker';
 import { remixTemplate, remixTemplateShare } from '@/backend/revyme-backend';
 import { backend } from './backend';
 import { getProjectId } from './backend/project-id';
+import { findPendingRecoverySnapshot, clearPendingRecoverySnapshot } from './backend/local-backend';
+import { pendingRecoveryAtom } from './backend/save-store';
 import { userAtom } from './backend/user-store';
+import Modal from '@/design-system/Modal';
+import { toast } from 'sonner';
 import { projectFS, syncBuiltInCodeComponents, createEmptyProject } from './code/project/project-fs';
 import { hydrateCameras } from './canvas/transform';
 import { activeFilePathAtom, getPageFromUrl, getCmsFromUrl } from './code/project/active-file-store';
@@ -547,6 +551,32 @@ export default function ProjectLoader() {
       }
 
       setReady(true);
+      if (!CLOUD_ENABLED && fileCount > 0 && data) {
+        const pendingRecovery = findPendingRecoverySnapshot(id);
+        if (pendingRecovery) {
+          const serverFiles = data.files || {};
+          const recoveryFiles = pendingRecovery.data?.files || {};
+          const allPaths = new Set([...Object.keys(serverFiles), ...Object.keys(recoveryFiles)]);
+          let hasMeaningfulDiff = false;
+          for (const filePath of allPaths) {
+            if (filePath === '_meta/page-camera.json') continue;
+            if (serverFiles[filePath] !== recoveryFiles[filePath]) {
+              hasMeaningfulDiff = true;
+              break;
+            }
+          }
+          if (hasMeaningfulDiff) {
+            getDefaultStore().set(pendingRecoveryAtom, {
+              projectId: id,
+              storageKey: pendingRecovery.storageKey,
+              baseRevision: pendingRecovery.baseRevision,
+              data: pendingRecovery.data,
+            });
+          } else {
+            clearPendingRecoverySnapshot(id);
+          }
+        }
+      }
       trace.action('project-loader:ready');
     }
 
@@ -596,11 +626,75 @@ export default function ProjectLoader() {
     <>
       <App />
       <CanvasReadyShellOverlay />
+      <PendingRecoveryModal />
       {/* The remix picker rides ON TOP of the mounted builder so the choice is
           made over the template the user is looking at. Blocking — see the
           component: no ×, no Escape, no backdrop. */}
       {remixPrompt && <RemixWorkspacePicker websiteId={remixPrompt.websiteId} onDone={() => setRemixPrompt(null)} />}
     </>
+  );
+}
+
+function PendingRecoveryModal() {
+  const [pendingRecovery, setPendingRecovery] = useAtom(pendingRecoveryAtom);
+  const [working, setWorking] = useState(false);
+
+  if (!pendingRecovery) return null;
+
+  const handleRestore = async () => {
+    if (working) return;
+    setWorking(true);
+    try {
+      const { reinitializeFromProjectData } = await import('@/ai/mcp/bridge-client');
+      const { flushSaveNow } = await import('@/backend/autosave');
+      reinitializeFromProjectData(pendingRecovery.projectId, pendingRecovery.data, null, { clearPendingAutosave: true });
+      await flushSaveNow({ source: 'manual', label: 'Restored unsaved local edits' });
+      clearPendingRecoverySnapshot(pendingRecovery.projectId);
+      setPendingRecovery(null);
+      toast.success('Restored and saved your previous local edits');
+    } catch (err) {
+      trace.error('project-loader:recovery-restore-error', err);
+      toast.error('Could not restore previous local edits');
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const handleDiscard = () => {
+    if (working) return;
+    clearPendingRecoverySnapshot(pendingRecovery.projectId);
+    setPendingRecovery(null);
+  };
+
+  return (
+    <Modal isOpen={true} onClose={handleDiscard} title="Unsaved local edits found" width={360}>
+      <div className="px-3 py-3 flex flex-col gap-3">
+        <p className="text-xs text-[var(--text-primary)] leading-relaxed">
+          We found unsaved local edits from an earlier revision conflict
+          {pendingRecovery.baseRevision !== null ? ` (base revision ${pendingRecovery.baseRevision})` : ''}.
+          Restore them now or keep the current server version?
+        </p>
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={handleDiscard}
+            disabled={working}
+            className="flex-1 h-8 px-2 text-xs font-medium text-[var(--text-primary)] bg-[var(--btn-secondary-bg)] hover:bg-[var(--btn-secondary-bg-hover,var(--bg-hover))] cut-corners cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            Keep server version
+          </button>
+          <button
+            type="button"
+            onClick={handleRestore}
+            disabled={working}
+            style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg, #000000)' }}
+            className="flex-1 h-8 px-2 text-xs font-semibold hover:opacity-90 cut-corners cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {working ? 'Restoring…' : 'Restore my edits'}
+          </button>
+        </div>
+      </div>
+    </Modal>
   );
 }
 

@@ -898,7 +898,11 @@ export function selfHostApiPlugin(options?: SelfHostApiPluginOptions): Plugin {
             return sendJson(res, 200, { success: true, project: saved });
           } catch (err: any) {
             const status = err.status === 409 || err.code === 'REVISION_CONFLICT' ? 409 : 500;
-            return sendJson(res, status, { error: err.message || 'Failed to save project', code: err.code });
+            return sendJson(res, status, {
+              error: err.message || 'Failed to save project',
+              code: err.code,
+              ...(typeof err.currentRevision === 'number' ? { currentRevision: err.currentRevision } : {}),
+            });
           }
         }
 

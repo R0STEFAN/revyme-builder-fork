@@ -81,7 +81,7 @@ function scheduleWrite(): void {
       if (projectFS.exists(path) && isValidTransform(t)) out[path] = t;
     }
     projectFS.writeFile(CAMERA_FILE, JSON.stringify(out));
-    triggerAutosave();
+    triggerAutosave({ metadataOnly: true });
     trace.action('camera-persist:write', { count: Object.keys(out).length });
   }, WRITE_MS);
 }

@@ -48,6 +48,74 @@ function observeRevision(id: string, revision: number | null): void {
   if (revision !== null) observedRevisions.set(id, Math.max(observedRevisions.get(id) ?? 0, revision));
 }
 
+/**
+ * Find the newest preserved stale-recovery snapshot in `localStorage` for `id`,
+ * written by `loadProject` when the server advanced past an unsynced local save.
+ */
+export function findPendingRecoverySnapshot(
+  id: string,
+): { storageKey: string; baseRevision: number | null; data: ProjectData } | null {
+  if (typeof window === 'undefined' || !window.localStorage) return null;
+  const prefix = `${RECOVERY_PREFIX}${id}-`;
+  let best: { storageKey: string; baseRevision: number | null; persistRev: number; data: ProjectData } | null = null;
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || !k.startsWith(prefix)) continue;
+      const raw = localStorage.getItem(k);
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw) as ProjectData & {
+          [UNSYNCED_FIELD]?: boolean;
+          [REVISION_FIELD]?: number;
+          [BASE_REVISION_FIELD]?: number;
+        };
+        const { [UNSYNCED_FIELD]: _u, [REVISION_FIELD]: rawRev, [BASE_REVISION_FIELD]: rawBase, ...data } = parsed;
+        if (!data?.files || Object.keys(data.files).length === 0) continue;
+        const persistRev = readRevision(rawRev) ?? 0;
+        const baseRevision = readRevision(rawBase);
+        if (!best || persistRev > best.persistRev) {
+          best = { storageKey: k, baseRevision, persistRev, data: data as ProjectData };
+        }
+      } catch {
+        // Ignore malformed recovery record
+      }
+    }
+  } catch {
+    return null;
+  }
+  return best ? { storageKey: best.storageKey, baseRevision: best.baseRevision, data: best.data } : null;
+}
+
+/** Remove preserved stale-recovery snapshots for `id` after restore or dismissal. */
+export function clearPendingRecoverySnapshot(id: string): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  const prefix = `${RECOVERY_PREFIX}${id}-`;
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(prefix)) keys.push(k);
+    }
+    for (const k of keys) localStorage.removeItem(k);
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+/** Update the cached local snapshot to reflect a clean server-synced state. */
+export function markLocalProjectSynced(id: string, data: ProjectData, revision: number | null): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    localStorage.setItem(
+      STORAGE_PREFIX + id,
+      JSON.stringify({ ...data, [BASE_REVISION_FIELD]: revision }),
+    );
+  } catch {
+    // Best-effort cache refresh
+  }
+}
+
 export class LocalBackend implements ProjectBackend {
   async getUser(): Promise<RevymeUser | null> {
     return { id: 'local', name: 'Local User', email: 'local@dev' };
@@ -241,9 +309,16 @@ export class LocalBackend implements ProjectBackend {
         });
         if (res.status === 409) {
           const conflictData = await res.json().catch(() => ({}));
-          const conflictErr: any = new Error(conflictData.error || 'Revision conflict: project modified elsewhere');
+          const message = conflictData.error || 'Revision conflict: project modified elsewhere';
+          const conflictErr: any = new Error(message);
           conflictErr.code = 'REVISION_CONFLICT';
           conflictErr.status = 409;
+          if (typeof conflictData.currentRevision === 'number') {
+            conflictErr.currentRevision = conflictData.currentRevision;
+          } else {
+            const match = /current server revision (\d+)/i.exec(message);
+            if (match) conflictErr.currentRevision = Number(match[1]);
+          }
           throw conflictErr;
         }
         if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);

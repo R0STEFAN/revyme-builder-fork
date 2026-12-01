@@ -5,11 +5,27 @@ import { getDefaultStore } from 'jotai';
 import { CLOUD_ENABLED } from '@/shared/cloud-flag';
 import { backend } from './index';
 import { getProjectId } from './project-id';
-import { saveStatusAtom } from './save-store';
+import { saveStatusAtom, saveConflictAtom } from './save-store';
+import { getBaseRevision, adoptForOverwrite } from './save-revision';
+import { clearPendingRecoverySnapshot } from './local-backend';
 import type { ProjectData } from './types';
-import { projectFS } from '../code/project/project-fs';
+import { projectFS, projectVersionAtom } from '../code/project/project-fs';
 import { trace } from '@/shared/debug-trace';
 import { bumpVersionHistorySignal } from './version-history-store';
+
+type SnapshotReinitializer = (
+  projectId: string,
+  data: ProjectData,
+  revision: number | null,
+  options?: { clearPendingAutosave?: boolean },
+) => void;
+
+let registeredSnapshotReinitializer: SnapshotReinitializer | null = null;
+
+/** Register the full canvas/bridge snapshot re-initializer once mounted. */
+export function registerSnapshotReinitializer(fn: SnapshotReinitializer | null): void {
+  registeredSnapshotReinitializer = fn;
+}
 
 const DEBOUNCE_MS = 2000;
 /** Bounded auto-retry after a failed save. Without it, `pendingSave` stayed
@@ -17,6 +33,8 @@ const DEBOUNCE_MS = 2000;
  *  project silently never persisted (and there is no visible save status). */
 const RETRY_MS = 5000;
 const MAX_RETRIES = 3;
+const CAMERA_META_PATH = '_meta/page-camera.json';
+type DirtyKind = 'none' | 'camera-only' | 'content';
 let saveFailures = 0;
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingSave = false;
@@ -26,7 +44,18 @@ let dirtyRevision = 0;
 let savedRevision = 0;
 let saveGeneration = 0;
 let debounceReady = false;
+let dirtyKind: DirtyKind = 'none';
 let nextSaveMeta: { source: 'manual' | 'autosave' | 'restore'; label?: string } = { source: 'autosave', label: 'Autosave' };
+
+function isRevisionConflictError(err: unknown): err is Error & { currentRevision?: number } {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: unknown; status?: unknown; message?: unknown };
+  return (
+    e.code === 'REVISION_CONFLICT' ||
+    e.status === 409 ||
+    (typeof e.message === 'string' && e.message.includes('REVISION_CONFLICT'))
+  );
+}
 
 function getStore() {
   return getDefaultStore();
@@ -51,6 +80,7 @@ async function performSave(): Promise<void> {
   const id = getProjectId();
   const revision = dirtyRevision;
   const generation = saveGeneration;
+  const saveDirtyKind = dirtyKind;
   // An unresolved project id means this client never finished booting into a
   // real website (or is a stale HMR generation from before the id resolved) —
   // its PUT /api/websites/local can only 401 or, worse, clobber. Never ship it.
@@ -76,19 +106,76 @@ async function performSave(): Promise<void> {
   isSaving = true;
   trace.action('autosave:start', { id, fileCount: Object.keys(data.files).length, branches: data.branches ? Object.keys(data.branches).length : 0, branchId: saveMeta.branchId, source: saveMeta.source });
 
-  try {
-    await backend.saveProject(id, data, saveMeta);
-    if (generation !== saveGeneration || _disposed) return;
+  const markSuccess = () => {
     savedRevision = Math.max(savedRevision, revision);
     pendingSave = dirtyRevision > savedRevision;
+    if (!pendingSave) dirtyKind = 'none';
+    store.set(saveConflictAtom, null);
     store.set(saveStatusAtom, pendingSave ? 'unsaved' : 'saved');
     saveFailures = 0;
     trace.action('autosave:success', { id, revision, pendingSave });
     bumpVersionHistorySignal();
     // Best-effort thumbnail capture for dashboard card preview
     import('./thumbnail-capture').then(({ captureAndSaveProjectThumbnail }) => captureAndSaveProjectThumbnail(id)).catch(() => {});
+  };
+
+  try {
+    await backend.saveProject(id, data, saveMeta);
+    if (generation !== saveGeneration || _disposed) return;
+    markSuccess();
   } catch (err) {
     if (generation !== saveGeneration || _disposed) throw err;
+
+    if (isRevisionConflictError(err)) {
+      // If only camera pan/zoom metadata changed since the last clean sync,
+      // catch up to the server snapshot while preserving the local camera, then
+      // persist once against the fresh revision instead of trapping the user in 409.
+      if (saveDirtyKind === 'camera-only' && typeof backend.loadProject === 'function') {
+        try {
+          const localCamera = projectFS.readFile(CAMERA_META_PATH);
+          const serverData = await backend.loadProject(id);
+          if (generation !== saveGeneration || _disposed) return;
+          if (serverData?.files && Object.keys(serverData.files).length > 0) {
+            const mergedFiles = { ...serverData.files };
+            if (localCamera !== null) mergedFiles[CAMERA_META_PATH] = localCamera;
+            const mergedData: ProjectData = { ...serverData, files: mergedFiles };
+            await backend.saveProject(id, mergedData, saveMeta);
+            if (generation !== saveGeneration || _disposed) return;
+            if (registeredSnapshotReinitializer) {
+              registeredSnapshotReinitializer(id, mergedData, getBaseRevision(), { clearPendingAutosave: false });
+            } else {
+              const activeBranchId = projectFS.getActiveBranchId();
+              projectFS.loadSnapshot(new Map(Object.entries(mergedData.files)));
+              if (mergedData.branches) projectFS.hydrateBranches(mergedData.branches, activeBranchId);
+              store.set(projectVersionAtom, (v) => v + 1);
+            }
+            markSuccess();
+            trace.action('autosave:camera-conflict-reconciled', { id, revision: getBaseRevision() });
+            return;
+          }
+        } catch (reconcileErr) {
+          trace.error('autosave:camera-conflict-reconcile-failed', reconcileErr);
+        }
+      }
+
+      // Revision conflicts cannot succeed by retrying with the same stale baseRevision.
+      saveFailures = MAX_RETRIES + 1;
+      pendingSave = true;
+      store.set(saveStatusAtom, 'error');
+      store.set(saveConflictAtom, {
+        projectId: id,
+        baseRevision: getBaseRevision(),
+        serverRevision: typeof err.currentRevision === 'number' ? err.currentRevision : null,
+        message: err.message,
+      });
+      trace.error('autosave:revision-conflict', {
+        id,
+        baseRevision: getBaseRevision(),
+        serverRevision: err.currentRevision ?? null,
+      });
+      throw err;
+    }
+
     store.set(saveStatusAtom, 'error');
     pendingSave = true;
     trace.error('autosave:error', err);
@@ -224,7 +311,7 @@ export function setAutosaveHeld(held: boolean): void {
   }
 }
 
-export function triggerAutosave(opts?: { force?: boolean }): void {
+export function triggerAutosave(opts?: { force?: boolean; metadataOnly?: boolean }): void {
   // Shared ProjectFS helpers are also imported by the standalone automation
   // CLI. That process prepares proposed file changes but has no browser storage
   // or autosave lifecycle; persisting here would target a nonexistent local
@@ -234,6 +321,11 @@ export function triggerAutosave(opts?: { force?: boolean }): void {
     return;
   }
   if (_disposed) { trace.action('autosave:skipped-disposed-generation'); return; }
+  if (!opts?.metadataOnly) {
+    dirtyKind = 'content';
+  } else if (dirtyKind === 'none') {
+    dirtyKind = 'camera-only';
+  }
   if (isHeld) {
     // Remember that something wants saving, but don't schedule — the
     // release path re-arms the debounce.
@@ -287,8 +379,62 @@ export function cancelPendingAutosave(): void {
   pendingSave = false;
   saveGeneration++;
   debounceReady = false;
+  dirtyKind = 'none';
   savedRevision = dirtyRevision;
   trace.action('autosave:cancelled-pending');
+}
+
+/**
+ * Resolve a 409 REVISION_CONFLICT by adopting the latest server revision and
+ * persisting this tab's current manual changes over it.
+ */
+export async function overwriteServerWithLocalChanges(): Promise<void> {
+  const store = getStore();
+  const id = getProjectId();
+  const conflict = store.get(saveConflictAtom);
+  let serverRevision = conflict?.serverRevision ?? null;
+  if (typeof backend.getProjectRevision === 'function') {
+    const latest = await backend.getProjectRevision(id);
+    if (typeof latest === 'number') serverRevision = latest;
+  }
+  if (serverRevision === null) {
+    throw new Error('Could not determine latest server revision');
+  }
+  adoptForOverwrite(serverRevision);
+  clearPendingRecoverySnapshot(id);
+  saveFailures = 0;
+  dirtyKind = 'content';
+  store.set(saveConflictAtom, null);
+  await flushSaveNow({ source: 'manual', label: 'Manual save (resolved conflict)' });
+}
+
+/**
+ * Resolve a 409 REVISION_CONFLICT by discarding conflicting local edits and
+ * re-initializing the builder from the authoritative server snapshot.
+ */
+export async function discardLocalAndReloadFromServer(): Promise<void> {
+  const store = getStore();
+  const id = getProjectId();
+  cancelPendingAutosave();
+  saveFailures = 0;
+  clearPendingRecoverySnapshot(id);
+  store.set(saveConflictAtom, null);
+  if (typeof backend.loadProject !== 'function') {
+    throw new Error('Backend loadProject is unavailable');
+  }
+  const serverData = await backend.loadProject(id);
+  if (!serverData?.files || Object.keys(serverData.files).length === 0) {
+    throw new Error('Server project snapshot is unavailable');
+  }
+  if (registeredSnapshotReinitializer) {
+    registeredSnapshotReinitializer(id, serverData, getBaseRevision(), { clearPendingAutosave: true });
+  } else {
+    const activeBranchId = projectFS.getActiveBranchId();
+    projectFS.loadSnapshot(new Map(Object.entries(serverData.files)));
+    if (serverData.branches) projectFS.hydrateBranches(serverData.branches, activeBranchId);
+    store.set(projectVersionAtom, (v) => v + 1);
+  }
+  store.set(saveStatusAtom, 'saved');
 }
 
 // Register beforeunload handler to flush any pending save synchronously.
