@@ -916,4 +916,33 @@ export default function Page() {
   });
 });
 
+describe('bindFieldInCode (component instance props)', () => {
+  it('binds custom props directly as JSX attributes on component instances', () => {
+    const code = `import ProjectRow from '@/components/ProjectRow';
+export default function Page() {
+  return <div data-id="root">{projects.map((item, idx) => <ProjectRow data-id="row-1" year="2026" style={{ width: '100%' }} />)}</div>;
+}`;
+    let out = bindFieldInCode(code, 'row-1', 'year', 'year', 'item');
+    out = bindFieldInCode(out, 'row-1', 'title', 'title', 'item');
+    out = bindFieldInCode(out, 'row-1', 'image', 'previewImage', 'item');
+    out = bindFieldInCode(out, 'row-1', 'yearColor', 'kolirRoku', 'item');
+    expect(out).toContain('year={item.year}');
+    expect(out).toContain('title={item.title}');
+    expect(out).toContain('image={item.previewImage}');
+    expect(out).toContain('yearColor={item.kolirRoku}');
+    expect(out).not.toContain('title: item.title');
+    expect(parseJSX(out)).toBeTruthy();
+  });
+
+  it('keeps placement styles inside style={{}} on component instances', () => {
+    const code = `import ProjectRow from '@/components/ProjectRow';
+export default function Page() {
+  return <div data-id="root"><ProjectRow data-id="row-1" style={{ width: '100%' }} /></div>;
+}`;
+    const out = bindFieldInCode(code, 'row-1', 'opacity', 'cardOpacity', 'item');
+    expect(out).toContain('opacity: item.cardOpacity');
+    expect(parseJSX(out)).toBeTruthy();
+  });
+});
+
 

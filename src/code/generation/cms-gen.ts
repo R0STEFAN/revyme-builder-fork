@@ -369,6 +369,22 @@ export function bindFieldInCode(
     return bindBackgroundImageFieldInCode(code, nodeId, fieldId, itemVar);
   }
 
+  // On a React component instance (<ProjectRow />, <ProjectPreviewCard />, etc.),
+  // non-placement properties are component props/variables (e.g. `title`, `year`,
+  // `image`, `yearColor`), not inline CSS rules on the wrapper.
+  const elStart = findJSXElementByDataId(code, nodeId);
+  const tagName = elStart !== -1 ? (code.slice(elStart + 1).match(/^([A-Za-z][\w.-]*)/)?.[1] ?? '') : '';
+  const isComponentInstance = /^[A-Z]/.test(tagName) && tagName !== 'Link' && tagName !== 'Image' && tagName !== 'MotionLink';
+  const INSTANCE_WRAPPER_STYLE_PROPS = new Set([
+    'position', 'left', 'top', 'right', 'bottom', 'width', 'height',
+    'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
+    'margin', 'marginTop', 'marginBottom', 'marginLeft', 'marginRight',
+    'flex', 'order', 'alignSelf', 'zIndex', 'opacity', 'display', 'visibility',
+  ]);
+  if (isComponentInstance && !INSTANCE_WRAPPER_STYLE_PROPS.has(property)) {
+    return bindAttributeFieldInCode(code, nodeId, property, fieldId, itemVar);
+  }
+
   return bindStyleFieldInCode(code, nodeId, property, fieldId, itemVar);
 }
 
@@ -590,9 +606,10 @@ function bindAttributeFieldInCode(
 
   const tagSlice = code.slice(elStart, openTagEnd + 1);
 
-  // Match existing attribute: attrName="value" or attrName={value}
-  const strAttrRegex = new RegExp(`${attrName}="[^"]*"`);
-  const exprAttrRegex = new RegExp(`${attrName}=\\{[^}]*\\}`);
+  // Match existing attribute with word boundary so e.g. `year` never matches `yearColor`.
+  const escapedAttr = attrName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const strAttrRegex = new RegExp(`(?<![A-Za-z0-9_-])${escapedAttr}="[^"]*"`);
+  const exprAttrRegex = new RegExp(`(?<![A-Za-z0-9_-])${escapedAttr}=\\{[^}]*\\}`);
   const binding = `${attrName}={${itemVar}.${fieldId}}`;
 
   let newTagSlice: string;
