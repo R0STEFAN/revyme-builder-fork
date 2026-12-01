@@ -5,6 +5,7 @@ import sandboxConfig from '../../../vite.sandbox.config';
 import previewConfig from '../../../vite.preview.config';
 import { setContentRoot, setCurrentSandboxTransform } from './sandbox-state';
 import { captureElement, getViewportSummary, resolveCodeComponentLocAtPoint } from './read-handlers';
+import { resetFontEmbedCache } from './font-embed';
 
 const toPngMock = vi.fn().mockResolvedValue('data:image/png;base64,ok');
 const toJpegMock = vi.fn().mockResolvedValue('data:image/jpeg;base64,ok');
@@ -239,6 +240,55 @@ describe('captureElement', () => {
     });
     expect(okRes).toBe('data:image/png;base64,ok-variant');
     expect(plain.hasAttribute('data-variant')).toBe(false);
+  });
+
+  it('embeds matching custom @font-face CSS into fontEmbedCSS when skipFonts is not set', async () => {
+    resetFontEmbedCache();
+    const prevFetch = globalThis.fetch;
+    const styleEl = document.createElement('style');
+    styleEl.setAttribute('data-canvas-fonts', 'true');
+    styleEl.textContent = `
+      @font-face {
+        font-family: 'Compacta Mobsters';
+        src: url('/api/uploads/compacta.woff2') format('woff2');
+      }
+    `;
+    document.head.appendChild(styleEl);
+
+    const root = document.createElement('div');
+    const target = document.createElement('h2');
+    target.setAttribute('data-node-id', 'vp1_heading-1');
+    target.style.fontFamily = 'var(--typo-h2-fluid-font)';
+    root.appendChild(target);
+    setContentRoot(root);
+
+    const getCS = vi.spyOn(window, 'getComputedStyle').mockReturnValue({
+      fontFamily: '"Compacta Mobsters", sans-serif',
+    } as CSSStyleDeclaration);
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      headers: { get: () => 'font/woff2' },
+      arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+    }) as unknown as typeof fetch;
+
+    try {
+      await captureElement('heading-1', 'vp1_', { format: 'png', pixelRatio: 1 });
+      const opts = toPngMock.mock.calls[0][1] as { skipFonts?: boolean; fontEmbedCSS?: string };
+      expect(opts.skipFonts).toBe(true);
+      expect(opts.fontEmbedCSS).toContain("font-family: 'Compacta Mobsters'");
+      expect(opts.fontEmbedCSS).toContain('data:font/woff2;base64,AQIDBA==');
+
+      toPngMock.mockClear();
+      await captureElement('heading-1', 'vp1_', { format: 'png', pixelRatio: 1, skipFonts: true });
+      const skipOpts = toPngMock.mock.calls[0][1] as { skipFonts?: boolean; fontEmbedCSS?: string };
+      expect(skipOpts.skipFonts).toBe(true);
+      expect(skipOpts.fontEmbedCSS).toBeUndefined();
+    } finally {
+      globalThis.fetch = prevFetch;
+      getCS.mockRestore();
+      styleEl.remove();
+      resetFontEmbedCache();
+    }
   });
 });
 

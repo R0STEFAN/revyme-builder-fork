@@ -9,6 +9,7 @@ import {
   isMonotoneRgbaBuffer,
   settleSandboxDom,
 } from './visual-settle';
+import { collectSandboxFontEmbedCSS } from './font-embed';
 import { getScreenCorners } from '@/canvas/resize/geometry-utils';
 import { toKebab } from '@/shared/css-utils';
 import { cssEscape, findElByNodeId } from '../sandbox-dom-utils';
@@ -371,7 +372,7 @@ export function buildCaptureNormalization(el: Element): {
 export async function captureElement(
     nodeId: string,
     vpPrefix: string,
-    opts: { format: 'png' | 'jpeg' | 'svg'; pixelRatio: number; backgroundColor?: string; setupState?: CaptureSetupState },
+    opts: { format: 'png' | 'jpeg' | 'svg'; pixelRatio: number; backgroundColor?: string; skipFonts?: boolean; setupState?: CaptureSetupState },
   ): Promise<string | null> {
     if (!contentRoot) return null;
     // The element lives in THIS (iframe) document — `html-to-image` runs
@@ -435,7 +436,15 @@ export async function captureElement(
       // pixelRatio. The normalization pins the canvas to the border box and
       // zeroes the clone's own placement so the pixels fill it exactly.
       const norm = buildCaptureNormalization(el);
-      trace.action('canvas-sandbox:captureElement', { nodeId, vpPrefix, format: opts.format, width: norm.width, height: norm.height });
+      const fontEmbedCSS = opts.skipFonts ? '' : await collectSandboxFontEmbedCSS(el);
+      trace.action('canvas-sandbox:captureElement', {
+        nodeId,
+        vpPrefix,
+        format: opts.format,
+        width: norm.width,
+        height: norm.height,
+        embeddedFontBytes: fontEmbedCSS.length,
+      });
       const base = {
         pixelRatio: opts.pixelRatio,
         cacheBust: false,
@@ -446,6 +455,7 @@ export async function captureElement(
         height: norm.height,
         style: norm.style as Partial<CSSStyleDeclaration>,
         skipFonts: true,
+        ...(fontEmbedCSS ? { fontEmbedCSS } : {}),
       };
       if (opts.format === 'svg') {
         return await htmlToImage.toSvg(el, base);
