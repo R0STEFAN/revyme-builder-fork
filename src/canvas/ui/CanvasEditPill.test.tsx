@@ -6,10 +6,14 @@ import {
   canvasEditPillAtom,
   clearCanvasPresence,
 } from '@/code/stores/agent-canvas-presence-store';
+import { setViewerMode } from '@/code/stores/viewer-mode-store';
 import { CanvasEditPill } from './CanvasEditPill';
 
 describe('<CanvasEditPill />', () => {
-  beforeEach(() => clearCanvasPresence());
+  beforeEach(() => {
+    clearCanvasPresence();
+    setViewerMode(false);
+  });
 
   it('renders nothing when canvasEditPillAtom is null', () => {
     const { container } = render(<CanvasEditPill />);
@@ -82,5 +86,25 @@ describe('<CanvasEditPill />', () => {
     render(<CanvasEditPill />);
     expect(screen.getByTestId('canvas-edit-pill').getAttribute('data-phase')).toBe('waiting');
     expect(screen.getByText('Approve palette token')).toBeTruthy();
+  });
+
+  it('stacks above BottomToolbar by default and clears viewer/agent banner when active', () => {
+    const store = getDefaultStore();
+    store.set(canvasEditPillAtom, {
+      runId: 'r4',
+      phase: 'done',
+      instruction: 'Updated 2 files',
+      targetNodeIds: [],
+    });
+    const { rerender } = render(<CanvasEditPill />);
+    const wrapper = screen.getByTestId('canvas-edit-pill').parentElement!;
+    expect(wrapper.className).toContain('bottom-[68px]');
+    expect(wrapper.className).toContain('z-[9999]');
+
+    act(() => {
+      setViewerMode(true);
+    });
+    rerender(<CanvasEditPill />);
+    expect(wrapper.className).toContain('bottom-[104px]');
   });
 });

@@ -4,16 +4,21 @@ import {
   agentWaitingOnAtom,
   canvasEditPillAtom,
 } from '@/code/stores/agent-canvas-presence-store';
+import { useViewerReason } from '@/code/stores/viewer-mode-store';
 import { trace } from '@/shared/debug-trace';
 
 export const CanvasEditPill: React.FC = () => {
   const [pill, setPill] = useAtom(canvasEditPillAtom);
   const waitingOnFallback = useAtomValue(agentWaitingOnAtom);
+  const viewerReason = useViewerReason();
 
   if (!pill) return null;
 
   const waitingText = pill.waitingOn || waitingOnFallback || 'Waiting for input';
   const failedDetail = pill.waitingOn || pill.instruction;
+  // BottomToolbar docks at bottom:0 (~44px tall, z-[9998]); viewer/agent/offline
+  // banners occupy bottom:68. Stack above whichever top-most bar is active.
+  const bottomOffsetClass = viewerReason !== null ? 'bottom-[104px]' : 'bottom-[68px]';
 
   const handleDismiss = () => {
     trace.action('canvas-edit-pill:dismiss', { runId: pill.runId, phase: pill.phase });
@@ -21,7 +26,7 @@ export const CanvasEditPill: React.FC = () => {
   };
 
   return (
-    <div className="fixed bottom-5 left-1/2 z-[9990] -translate-x-1/2 pointer-events-none">
+    <div className={`fixed ${bottomOffsetClass} left-1/2 z-[9999] -translate-x-1/2 pointer-events-none`}>
       <div
         data-testid="canvas-edit-pill"
         data-phase={pill.phase}
