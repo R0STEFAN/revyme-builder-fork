@@ -16,6 +16,7 @@ import {
   createBridgeScreenshotService,
   createBridgeAuditSnapshotService,
   createBridgeViewportSummaryService,
+  sanitizeWrapperArgs,
 } from './mcp';
 
 export * from './config';
@@ -38,7 +39,7 @@ function parseCliTokens(args: string[]): { flags: Record<string, any>; positiona
         flags[k] = v.join('=');
       } else {
         const next = args[i + 1];
-        if (raw === 'dry-run' || raw === 'stdin') {
+        if (raw === 'dry-run' || raw === 'stdin' || raw === 'headless') {
           flags[raw] = true;
         } else if (next !== undefined && (!next.startsWith('-') || next === '-')) {
           flags[raw] = next;
@@ -439,12 +440,14 @@ EXAMPLES:
     throw err;
   }
 
+  const headless = Boolean(flags.headless || inputData.headless);
+  const sanitizedInput = sanitizeWrapperArgs(inputData, op.inputSchema);
   const bridgeUrl = resolveBridgeUrl();
-  const screenshotService = createBridgeScreenshotService(bridgeUrl);
+  const screenshotService = createBridgeScreenshotService(bridgeUrl, { headless });
   const auditSnapshotService = createBridgeAuditSnapshotService(bridgeUrl);
   const viewportSummaryService = createBridgeViewportSummaryService(bridgeUrl);
   const client = new AutomationClient({ apiUrl: config.apiUrl });
-  const result = await client.execute(scope, toolName, inputData, {
+  const result = await client.execute(scope, toolName, sanitizedInput, {
     dryRun: Boolean(flags['dry-run']),
     context: {
       adapters: {

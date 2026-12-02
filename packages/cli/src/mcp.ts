@@ -17,6 +17,7 @@ import type { Operation, OperationContext, Scope, ScopePolicy } from '@revyme/au
 import type { AutomationClient } from './client';
 import { loadConfig } from './config';
 import type { ProjectConfig } from './config';
+import { findChromiumExecutable, launchCdpBrowser } from './headless-browser';
 
 const DEFAULT_MCP_BRIDGE_URL = 'http://127.0.0.1:8082';
 const DEFAULT_PREVIEW_URL = 'http://localhost:5175';
@@ -144,7 +145,56 @@ async function probeReachableUrl(candidateUrls: string[]): Promise<string | null
   return null;
 }
 
+export function resolvePreviewRouteFromFiles(
+  filePath?: string,
+  files?: Map<string, string>,
+): string {
+  if (!filePath) return '/';
+  const normalized = filePath.replace(/\\/g, '/');
+  if (normalized === 'app/page.client.tsx' || normalized === 'app/page.tsx') return '/';
+
+  const stripped = normalized
+    .replace(/^app\//, '')
+    .replace(/\/page(\.client)?\.tsx$/, '')
+    .replace(/^page(\.client)?\.tsx$/, '');
+
+  const segments = stripped
+    .split('/')
+    .filter((seg) => Boolean(seg) && !/^\([^)]+\)$/.test(seg));
+
+  const resolvedSegments = segments.map((seg) => {
+    if (!/^\[.+\]$/.test(seg)) return seg;
+    // Pick first published CMS item slug when previewing a dynamic detail template
+    const collectionHint = segments.find((s) => !/^\[.+\]$/.test(s));
+    if (collectionHint && files) {
+      const cmsRaw = files.get(`cms/${collectionHint}.json`);
+      if (cmsRaw) {
+        try {
+          const items = JSON.parse(cmsRaw);
+          const first = Array.isArray(items) ? items[0] : null;
+          const slug = first?._slug || first?.slug;
+          if (typeof slug === 'string' && slug) return slug;
+        } catch {
+          // Ignore malformed CMS JSON
+        }
+      }
+    }
+    return 'preview';
+  });
+
+  return resolvedSegments.length === 0 ? '/' : `/${resolvedSegments.join('/')}`;
+}
+
 async function defaultLaunchPlaywrightBrowser(): Promise<any | null> {
+  const candidate = findChromiumExecutable();
+  if (candidate) {
+    try {
+      return await launchCdpBrowser(candidate.path);
+    } catch {
+      // Fall back to Playwright package if native CDP launch fails
+    }
+  }
+
   const localRequire = createNodeRequire(import.meta.url);
   for (const modName of ['playwright', '@playwright/test']) {
     try {
@@ -161,6 +211,8 @@ async function defaultLaunchPlaywrightBrowser(): Promise<any | null> {
 
 export async function captureHeadlessScreenshot({
   projectId,
+  filePath,
+  files,
   viewport,
   nodeId,
   format,
@@ -168,6 +220,8 @@ export async function captureHeadlessScreenshot({
   launchBrowser,
 }: {
   projectId?: string;
+  filePath?: string;
+  files?: Map<string, string>;
   viewport?: string;
   nodeId?: string;
   format?: 'png' | 'jpeg';
@@ -219,7 +273,7 @@ export async function captureHeadlessScreenshot({
         available: false,
         status: 'unavailable',
         reason: 'HEADLESS_CAPTURE_FAILED',
-        note: 'Playwright browser runtime is unavailable for headless capture.',
+        note: 'No Chromium/Chrome/Edge/Brave binary or Playwright runtime found for headless capture.',
         waitedMs: Date.now() - startTime,
       };
     }
@@ -233,6 +287,33 @@ export async function captureHeadlessScreenshot({
     }
 
     await page.goto(targetUrl, { waitUntil: 'networkidle', timeout: 15_000 });
+
+    const targetNode = nodeId || 'root';
+    if (targetUrl.startsWith(previewBase) && files && files.size > 0) {
+      const filesPayload = Array.from(files.entries());
+      const routeUrl = resolvePreviewRouteFromFiles(filePath, files);
+      await page.evaluate(
+        ({ filesList, route }: { filesList: Array<[string, string]>; route: string }) => {
+          window.postMessage({ type: 'preview:force-theme', theme: 'light' }, '*');
+          window.postMessage({ type: 'preview:project-files', files: filesList }, '*');
+          window.postMessage({ type: 'preview:navigate', url: route }, '*');
+        },
+        { filesList: filesPayload, route: routeUrl },
+      );
+      if (typeof page.waitForFunction === 'function') {
+        await page
+          .waitForFunction(
+            (sel: string) => Boolean(document.querySelector(sel)),
+            targetNode === 'root' ? '[data-id="root"]' : `[data-id="${targetNode}"]`,
+            { timeout: 6_000 },
+          )
+          .catch(() => {});
+      }
+      if (typeof page.waitForTimeout === 'function') {
+        await page.waitForTimeout(350);
+      }
+    }
+
     await page.evaluate(() => (document as any).fonts?.ready).catch(() => {});
     if (typeof page.waitForFunction === 'function') {
       await page
@@ -243,7 +324,6 @@ export async function captureHeadlessScreenshot({
         .catch(() => {});
     }
 
-    const targetNode = nodeId || 'root';
     const imgType = format === 'jpeg' ? 'jpeg' : 'png';
     const ext = imgType === 'jpeg' ? 'jpg' : 'png';
     const mime = imgType === 'jpeg' ? 'image/jpeg' : 'image/png';
@@ -320,6 +400,8 @@ export function createBridgeScreenshotService(
       if (preferHeadless) {
         const headlessResult = await captureHeadlessScreenshot({
           projectId: snapshot.scope.projectId,
+          filePath,
+          files: snapshot.files,
           viewport,
           nodeId,
           format,
@@ -360,6 +442,8 @@ export function createBridgeScreenshotService(
           if (payload?.error?.startsWith('No editor tab connected')) {
             const headlessFallback = await captureHeadlessScreenshot({
               projectId: snapshot.scope.projectId,
+              filePath,
+              files: snapshot.files,
               viewport,
               nodeId,
               format,
@@ -393,6 +477,8 @@ export function createBridgeScreenshotService(
         ) {
           const headlessFallback = await captureHeadlessScreenshot({
             projectId: snapshot.scope.projectId,
+            filePath,
+            files: snapshot.files,
             viewport,
             nodeId,
             format,
@@ -628,6 +714,12 @@ export function createMcpServer(options: McpServerOptions): Server {
         properties.dryRun = {
           type: 'boolean',
           description: 'If true, generates and validates the plan without committing to storage',
+        };
+      }
+      if (!properties.headless && (BRIDGE_BACKED_TOOLS.has(op.name) || op.environment === 'browser')) {
+        properties.headless = {
+          type: 'boolean',
+          description: 'Bypass active browser tab and run autonomous headless capture (auto-fallback still runs when editor is closed)',
         };
       }
 
