@@ -20,7 +20,7 @@ import { useNode } from '@/code/stores/node-family';
 import { activeFilePathAtom, isComponentFilePath } from '@/code/project/active-file-store';
 import { projectFS, projectVersionAtom } from '@/code/project/project-fs';
 import { addVariant, addInteractionState } from '@/code/variants/variant-ops';
-import { parseVariantConfig, hasInteractionState } from '@/code/variants/variant-config';
+import { parseVariantConfig, hasInteractionState, getInteractionStatesForVariant } from '@/code/variants/variant-config';
 import { interactingViewportIdAtom } from '@/code/stores/viewport-store';
 import { transformManager, panToNode } from '@/canvas/transform';
 import { getContentRoot, findNodeRect } from '@/canvas/node-ops';
@@ -30,7 +30,52 @@ import { screenPointToCanvas } from '@/canvas/drag/helpers/coords';
 import { PlusBadgeIcon } from '@/shared/icons';
 import { trace } from '@/shared/debug-trace';
 
-/** One row in the Hover/Pressed dropdown — `+` icon + label, hover highlight. */
+/** Small portal/fixed dropdown menu shared by Variant and Hover/Pressed cards. */
+function AddDropdownMenu({
+  x,
+  y,
+  onClose,
+  children,
+}: {
+  x: number;
+  y: number;
+  onClose: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <>
+      <div
+        onPointerDown={(e) => { e.stopPropagation(); }}
+        onMouseDown={(e) => { e.stopPropagation(); }}
+        onClick={(e) => { e.stopPropagation(); onClose(); }}
+        style={{ position: 'fixed', inset: 0, zIndex: 2002 }}
+      />
+      <div
+        onPointerDown={(e) => { e.stopPropagation(); }}
+        onMouseDown={(e) => { e.stopPropagation(); }}
+        onClick={(e) => { e.stopPropagation(); }}
+        style={{
+          position: 'fixed',
+          left: x,
+          top: y,
+          minWidth: 140,
+          background: 'var(--bg-surface)',
+          border: '1px solid var(--border-light)',
+          borderRadius: 6,
+          padding: 4,
+          zIndex: 2003,
+          display: 'flex',
+          flexDirection: 'column',
+          boxShadow: 'var(--shadow-lg)',
+        }}
+      >
+        {children}
+      </div>
+    </>
+  );
+}
+
+/** One row in the Add Variant / Hover/Pressed dropdown — `+` icon + label, hover highlight. */
 function HPMenuItem({ label, onClick }: { label: string; onClick: () => void }) {
   const [hov, setHov] = useState(false);
   return (
@@ -96,6 +141,13 @@ export default function AddVariantUI() {
   const showPressed = !pressedExists;
   const showHPStrip = showHover || showPressed;
 
+  const hasSourceStates = useMemo(
+    () => !isOnInteractionState && getInteractionStatesForVariant(variantConfigs, currentVariantName).length > 0,
+    [variantConfigs, currentVariantName, isOnInteractionState],
+  );
+
+  const [variantMenuOpen, setVariantMenuOpen] = useState(false);
+  const [variantMenuPos, setVariantMenuPos] = useState<{ x: number; y: number } | null>(null);
   const [hpMenuOpen, setHpMenuOpen] = useState(false);
   // Screen point the dropdown anchors to — the cursor position at click.
   const [hpMenuPos, setHpMenuPos] = useState<{ x: number; y: number } | null>(null);
@@ -139,11 +191,14 @@ export default function AddVariantUI() {
     scanBelow: true,
   });
 
-  // Close the Hover/Pressed dropdown when the selection or variant context
-  // changes (e.g. right after a state is added and the canvas re-targets).
-  useEffect(() => { setHpMenuOpen(false); }, [selectedId, vpId]);
+  // Close dropdowns when the selection or variant context changes
+  // (e.g. right after a variant or state is added and the canvas re-targets).
+  useEffect(() => {
+    setHpMenuOpen(false);
+    setVariantMenuOpen(false);
+  }, [selectedId, vpId]);
 
-  const handleAddVariant = useCallback(() => {
+  const handleAddVariant = useCallback((includeStates = false) => {
     const freshCode = projectFS.readFile(activeFilePath) || '';
     const existingVariants = parseVariantConfig(freshCode);
     const existingNames = new Set(existingVariants.map(v => v.name));
@@ -160,7 +215,16 @@ export default function AddVariantUI() {
     const sourceLabel = selectedNode?.name || 'Variant';
     const sourceVariantName = vpId === 'desktop' ? 'default' : vpId;
     const sourceDataId = selectedId;
-    const result = addVariant(activeFilePath, name, canvasPos, sourceLabel, sourceVariantName);
+    const result = addVariant(
+      activeFilePath,
+      name,
+      canvasPos,
+      sourceLabel,
+      sourceVariantName,
+      undefined,
+      undefined,
+      includeStates ? { includeStates: true } : undefined,
+    );
     if (result) {
       setVersion(v => v + 1);
       const newCode = projectFS.readFile(activeFilePath);
@@ -179,7 +243,7 @@ export default function AddVariantUI() {
           });
         }
       }
-      trace.action('add-variant-ui:add', { name, canvasPos });
+      trace.action('add-variant-ui:add', { name, canvasPos, includeStates });
     }
   }, [activeFilePath, screenPosRight, selectedId, setCode, setVersion, setSelectedIds, setInteractingVp, selectedNode, vpId]);
 
@@ -238,13 +302,43 @@ export default function AddVariantUI() {
   return createPortal(
     <>
       {showVariantButton && screenPosRight && (
-        <AddEntryCard
-          rect={screenPosRight}
-          label="Variant"
-          title="Add Variant"
-          isInteracting={isInteracting}
-          onClick={handleAddVariant}
-        />
+        <>
+          <AddEntryCard
+            rect={screenPosRight}
+            label="Variant"
+            title="Add Variant"
+            isInteracting={isInteracting}
+            forceHover={variantMenuOpen}
+            onClick={(e) => {
+              if (!hasSourceStates) {
+                handleAddVariant(false);
+                return;
+              }
+              const willOpen = !variantMenuOpen;
+              trace.action('add-variant-ui:variant-menu-toggle', { willOpen });
+              setHpMenuOpen(false);
+              if (willOpen) setVariantMenuPos({ x: e.clientX, y: e.clientY });
+              setVariantMenuOpen(willOpen);
+            }}
+          />
+
+          {variantMenuOpen && (
+            <AddDropdownMenu
+              x={variantMenuPos?.x ?? screenPosRight.left}
+              y={variantMenuPos?.y ?? screenPosRight.top + screenPosRight.height + 4}
+              onClose={() => setVariantMenuOpen(false)}
+            >
+              <HPMenuItem
+                label="Without States"
+                onClick={() => { setVariantMenuOpen(false); handleAddVariant(false); }}
+              />
+              <HPMenuItem
+                label="Include States"
+                onClick={() => { setVariantMenuOpen(false); handleAddVariant(true); }}
+              />
+            </AddDropdownMenu>
+          )}
+        </>
       )}
       {showHPStrip && screenPosBelow && (
         <>
@@ -259,6 +353,7 @@ export default function AddVariantUI() {
             onClick={(e) => {
               const willOpen = !hpMenuOpen;
               trace.action('add-variant-ui:hp-menu-toggle', { willOpen });
+              setVariantMenuOpen(false);
               // Anchor the dropdown to the exact cursor position, not the
               // button — `clientX/Y` are viewport coords (the menu is fixed).
               if (willOpen) setHpMenuPos({ x: e.clientX, y: e.clientY });
@@ -267,48 +362,24 @@ export default function AddVariantUI() {
           />
 
           {hpMenuOpen && (
-            <>
-              {/* Full-screen backdrop — any outside click closes the menu. */}
-              <div
-                onPointerDown={(e) => { e.stopPropagation(); }}
-                onMouseDown={(e) => { e.stopPropagation(); }}
-                onClick={(e) => { e.stopPropagation(); setHpMenuOpen(false); }}
-                style={{ position: 'fixed', inset: 0, zIndex: 2002 }}
-              />
-              {/* Dropdown — positioned just below the button. */}
-              <div
-                onPointerDown={(e) => { e.stopPropagation(); }}
-                onMouseDown={(e) => { e.stopPropagation(); }}
-                onClick={(e) => { e.stopPropagation(); }}
-                style={{
-                  position: 'fixed',
-                  left: hpMenuPos?.x ?? screenPosBelow.left,
-                  top: hpMenuPos?.y ?? screenPosBelow.top + screenPosBelow.height + 4,
-                  minWidth: 140,
-                  background: 'var(--bg-surface)',
-                  border: '1px solid var(--border-light)',
-                  borderRadius: 6,
-                  padding: 4,
-                  zIndex: 2003,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  boxShadow: 'var(--shadow-lg)',
-                }}
-              >
-                {showHover && (
-                  <HPMenuItem
-                    label="Hover"
-                    onClick={() => { setHpMenuOpen(false); handleAddInteractionState('hover'); }}
-                  />
-                )}
-                {showPressed && (
-                  <HPMenuItem
-                    label="Pressed"
-                    onClick={() => { setHpMenuOpen(false); handleAddInteractionState('pressed'); }}
-                  />
-                )}
-              </div>
-            </>
+            <AddDropdownMenu
+              x={hpMenuPos?.x ?? screenPosBelow.left}
+              y={hpMenuPos?.y ?? screenPosBelow.top + screenPosBelow.height + 4}
+              onClose={() => setHpMenuOpen(false)}
+            >
+              {showHover && (
+                <HPMenuItem
+                  label="Hover"
+                  onClick={() => { setHpMenuOpen(false); handleAddInteractionState('hover'); }}
+                />
+              )}
+              {showPressed && (
+                <HPMenuItem
+                  label="Pressed"
+                  onClick={() => { setHpMenuOpen(false); handleAddInteractionState('pressed'); }}
+                />
+              )}
+            </AddDropdownMenu>
           )}
         </>
       )}

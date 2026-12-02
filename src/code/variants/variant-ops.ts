@@ -4,12 +4,12 @@
 
 import { modifyProjectFile } from '../project/modify-file';
 import { ensureRootPerfIsolation } from './variant-perf';
-import { parseVariantConfig, serializeVariantConfig, hasInteractionState, type VariantConfig } from './variant-config';
-import { addConnection, removeConnectionEntry, removeConnectionsForVariantInCode, type ConnectionTrigger } from './connection-config';
+import { parseVariantConfig, serializeVariantConfig, hasInteractionState, getInteractionStatesForVariant, type VariantConfig } from './variant-config';
+import { addConnection, removeConnectionEntry, removeConnectionsForVariantInCode, parseConnections, rebuildConnections, type Connection, type ConnectionTrigger } from './connection-config';
 import { projectFS } from '../project/project-fs';
 import { parseJSXToNodes } from '../parsing/parser';
 import { setVariantVisibilityInCode } from '../generation/variant-visibility-gen';
-import { removeObjectEntryBalanced, extractObjectEntryBalanced } from '../generation/generator-utils';
+import { removeObjectEntryBalanced, extractObjectEntryBalanced, findBalancedBraceEnd } from '../generation/generator-utils';
 import { parseJSX } from '../parsing/ast-utils';
 import { trace } from '@/shared/debug-trace';
 import { parseOptionalPx, resolveBesidePlacement, type PlacedBox, type PlacementSide } from '@/shared/spatial-placement';
@@ -110,66 +110,23 @@ export function addVariant(
   sourceVariant?: string,
   interaction?: { type: 'hover' | 'pressed'; parent: string },
   placement?: { beside?: string; side?: PlacementSide },
+  options?: { includeStates?: boolean },
 ): VariantConfig[] | null {
   try {
     let configs: VariantConfig[] | null = null;
 
     modifyProjectFile(filePath, (code) => {
-      configs = parseVariantConfig(code);
-
-      // Use provided position, declarative beside/side placement, or fall back to below last variant
-      const { x, y } = resolveVariantPosition(code, configs, {
+      const { code: updated, configs: nextConfigs } = addVariantToCode(code, {
+        name,
         position,
+        label,
+        sourceVariant,
+        interaction,
         beside: placement?.beside,
         side: placement?.side,
-        sourceVariant,
-        interactionParent: interaction?.parent,
+        includeStates: options?.includeStates,
       });
-
-      const newConfig: VariantConfig = {
-        name,
-        label: label || name,
-        x,
-        y,
-        isPrimary: false,
-      };
-      if (interaction) {
-        newConfig.interactionType = interaction.type;
-        newConfig.parentVariant = interaction.parent;
-      }
-      configs.push(newConfig);
-
-      // 1. Replace variantConfig in code
-      let updated = replaceVariantConfigInCode(code, configs);
-
-      // 1b. CLEAN any STALE footprint for this NAME first (variant-object entries +
-      //     conditional ternary branches). A make-component extraction can leave
-      //     entries for the SOURCE component's variants — e.g. the Logo Mark carried
-      //     `'variant-6'/'7'/'8'` from the Header — so a newly-created `variant-6`
-      //     COLLIDES with that leftover and inherits the stale value (a black dot)
-      //     instead of the source variant's (a green dot). Wipe the name, then the
-      //     add + cascade below re-seed it purely from the source.
-      updated = removeVariantKeyFromAllObjects(updated, name);
-      updated = removeVariantBranchFromConditionalTernaries(updated, name);
-
-      // 2. Add the new variant key to all `variants` objects (copy from source variant).
-      //    Interaction states (hover/pressed) REPLACE the variant via setVariant so
-      //    they seed the source's RESOLVED value (incl. default); a regular new
-      //    variant INHERITS via animate={['default', variant]} and stays sparse.
-      updated = addVariantKeyToAllObjects(updated, name, sourceVariant, !!interaction);
-
-      // 3. Cascade JSX-level conditional patterns so the new variant
-      //    matches the source variant's behavior:
-      //      - AnimatePresence visibility (`{variant === 'X' && <e/>}`)
-      //      - Conditional style ternaries (`order: variant === 'X' ? 1 : 0`)
-      //    Without this, "Add Variant" from variant-1 produced a copy
-      //    that inherited variant-1's `variants` object overrides but
-      //    NOT the JSX conditionals — so e.g. an AnimatePresence-only
-      //    child visible on variant-1 was missing on the new variant.
-      const effectiveSource = sourceVariant ?? 'default';
-      const allVariantNames = configs.map(v => v.name);
-      updated = cascadeVisibilityForNewVariant(updated, name, effectiveSource, allVariantNames);
-      updated = cascadeConditionalTernariesForNewVariant(updated, name, effectiveSource);
+      configs = nextConfigs;
 
       // VALIDATE-OR-REVERT — Add Variant is a rare, single-shot action where
       // one extra parse is imperceptible and a broken write is catastrophic
@@ -188,7 +145,7 @@ export function addVariant(
       return updated;
     });
 
-    trace.action('variant-ops:add', { filePath, name, interaction });
+    trace.action('variant-ops:add', { filePath, name, interaction, includeStates: options?.includeStates });
     return configs;
   } catch (err) {
     trace.error('variant-ops:addVariant-failed', { filePath, name, error: err instanceof Error ? err.message : String(err) });
@@ -504,7 +461,13 @@ function transformRestEntry(objContent: string): string | null {
   return `{ ${parts.join(', ')} }`;
 }
 
-function addVariantKeyToAllObjects(code: string, newName: string, sourceVariant?: string, seedResolvedDefault: boolean = false): string {
+function addVariantKeyToAllObjects(
+  code: string,
+  newName: string,
+  sourceVariant?: string,
+  seedResolvedDefault: boolean = false,
+  fallbackParentVariant?: string,
+): string {
   // Find all: const xxxVariants = { ... };
   const variantObjRegex = /const\s+(\w+Variants)\s*=\s*\{([\s\S]*?)\};/g;
   let result = code;
@@ -525,6 +488,9 @@ function addVariantKeyToAllObjects(code: string, newName: string, sourceVariant?
     let sourceContent: string | null = null;
     if (sourceVariant && sourceVariant !== 'default') {
       sourceContent = extractObjectEntryBalanced(objContent, sourceVariant);
+    }
+    if (!sourceContent && fallbackParentVariant && fallbackParentVariant !== 'default') {
+      sourceContent = extractObjectEntryBalanced(objContent, fallbackParentVariant);
     }
     // The source variant has NO explicit entry here → it INHERITS the default.
     // A regular NEW VARIANT must inherit too (sparse model — animate={['default',
@@ -926,6 +892,83 @@ function removeVariantKeyFromAllObjects(code: string, variantName: string): stri
   return removeObjectEntryBalanced(code, variantName);
 }
 
+function boxesOverlapRect(
+  ax: number,
+  ay: number,
+  aw: number,
+  ah: number,
+  b: PlacedBox,
+): boolean {
+  return ax < b.x + b.width && ax + aw > b.x && ay < b.y + b.height && ay + ah > b.y;
+}
+
+function resolveClonedStatePosition(
+  code: string,
+  configs: VariantConfig[],
+  sourceState: VariantConfig,
+  sourceBase: VariantConfig | undefined,
+  newBase: VariantConfig,
+  newBaseName: string,
+): { x: number; y: number } {
+  const { boxes, sizeOf } = extractVariantBoxes(code, configs);
+  const stateSize = sizeOf(sourceState.name);
+  if (sourceBase) {
+    const relX = newBase.x + (sourceState.x - sourceBase.x);
+    const relY = newBase.y + (sourceState.y - sourceBase.y);
+    const collides = boxes.some(b => boxesOverlapRect(relX, relY, stateSize.width, stateSize.height, b));
+    if (!collides) {
+      return { x: relX, y: relY };
+    }
+  }
+  const existingHover = configs.find(v => v.parentVariant === newBaseName && v.interactionType === 'hover');
+  if (sourceState.interactionType === 'pressed' && existingHover) {
+    return resolveVariantPosition(code, configs, {
+      beside: existingHover.name,
+      side: 'right',
+      sourceVariant: newBaseName,
+      interactionParent: newBaseName,
+      gap: HP_STATE_GAP,
+    });
+  }
+  return resolveVariantPosition(code, configs, {
+    beside: newBaseName,
+    side: 'below',
+    sourceVariant: newBaseName,
+    interactionParent: newBaseName,
+    gap: HP_STATE_GAP,
+  });
+}
+
+function cloneDataVariantCssRules(code: string, sourceVariant: string, targetVariant: string): string {
+  if (!sourceVariant || sourceVariant === 'default' || sourceVariant === targetVariant) return code;
+  const sourceToken = `[data-variant="${sourceVariant}"]`;
+  if (!code.includes(sourceToken)) return code;
+
+  const styleBlockRegex = /(<style\b[^>]*>\s*\{([`'"]))([\s\S]*?)(\2\}\s*<\/style>)/g;
+  return code.replace(styleBlockRegex, (full, prefix, _quote, css: string, suffix) => {
+    if (!css.includes(sourceToken)) return full;
+    const additions: string[] = [];
+    let i = 0;
+    while (i < css.length) {
+      const openIdx = css.indexOf('{', i);
+      if (openIdx === -1) break;
+      const selector = css.slice(i, openIdx).trim();
+      const closeIdx = findBalancedBraceEnd(css, openIdx);
+      if (closeIdx === -1) break;
+      const body = css.slice(openIdx, closeIdx);
+      i = closeIdx;
+
+      if (!selector.includes(sourceToken) || selector.startsWith('@')) continue;
+      const clonedSelector = selector.split(sourceToken).join(`[data-variant="${targetVariant}"]`);
+      if (css.includes(clonedSelector)) continue;
+      additions.push(`    ${clonedSelector} ${body}`);
+    }
+    if (additions.length === 0) return full;
+    const trimmed = css.replace(/\s*$/, '');
+    return `${prefix}${trimmed}\n${additions.join('\n')}\n  ${suffix}`;
+  });
+}
+
 /**
  * Pure declare-variant transform (P8 (vi)): the exact body addVariant runs
  * inside modifyProjectFile, factored so branch-bound runs can declare a
@@ -944,9 +987,10 @@ export function addVariantToCode(
     interaction?: { type: 'hover' | 'pressed'; parent: string };
     beside?: string;
     side?: PlacementSide;
+    includeStates?: boolean;
   },
 ): { code: string; configs: VariantConfig[] } {
-  const { name, position, label, sourceVariant, interaction, beside, side } = opts;
+  const { name, position, label, sourceVariant, interaction, beside, side, includeStates } = opts;
   const configs = parseVariantConfig(code);
 
   // Use provided position, declarative beside/side placement, or fall back to below last variant
@@ -1002,6 +1046,80 @@ export function addVariantToCode(
   const allVariantNames = configs.map(v => v.name);
   updated = cascadeVisibilityForNewVariant(updated, name, effectiveSource, allVariantNames);
   updated = cascadeConditionalTernariesForNewVariant(updated, name, effectiveSource);
+  updated = cloneDataVariantCssRules(updated, effectiveSource, name);
+
+  // 4. Optional: clone all interaction states (hover/pressed) belonging to
+  //    `effectiveSource` onto the newly created base variant, preserving their
+  //    styles, visibility, conditionals, CSS rules, and interaction connections.
+  if (includeStates && !interaction) {
+    const sourceStates = getInteractionStatesForVariant(configs, effectiveSource);
+    if (sourceStates.length > 0) {
+      const sourceBaseConfig = configs.find(v => v.name === effectiveSource);
+      const clonedPairs: Array<{ sourceState: string; targetState: string }> = [];
+
+      for (const st of sourceStates) {
+        if (!st.interactionType) continue;
+        const targetStateName = `${name}-${st.interactionType}`;
+        if (configs.some(v => v.name === targetStateName)) continue;
+
+        const stateWord = st.interactionType === 'hover' ? 'Hover' : 'Pressed';
+        const targetStateLabel = `${newConfig.label} - ${stateWord}`;
+        const statePos = resolveClonedStatePosition(updated, configs, st, sourceBaseConfig, newConfig, name);
+
+        configs.push({
+          name: targetStateName,
+          label: targetStateLabel,
+          x: statePos.x,
+          y: statePos.y,
+          isPrimary: false,
+          interactionType: st.interactionType,
+          parentVariant: name,
+        });
+        updated = replaceVariantConfigInCode(updated, configs);
+        updated = removeVariantKeyFromAllObjects(updated, targetStateName);
+        updated = removeVariantBranchFromConditionalTernaries(updated, targetStateName);
+        updated = addVariantKeyToAllObjects(updated, targetStateName, st.name, true, name);
+
+        const allVariantNamesNow = configs.map(v => v.name);
+        updated = cascadeVisibilityForNewVariant(updated, targetStateName, st.name, allVariantNamesNow);
+        updated = cascadeConditionalTernariesForNewVariant(updated, targetStateName, st.name);
+        updated = cloneDataVariantCssRules(updated, st.name, targetStateName);
+
+        clonedPairs.push({ sourceState: st.name, targetState: targetStateName });
+      }
+
+      if (clonedPairs.length > 0) {
+        const existingConnections = parseConnections(updated);
+        if (existingConnections.length > 0) {
+          const stateMap = new Map<string, string>([
+            [effectiveSource, name],
+            ...clonedPairs.map((p): [string, string] => [p.sourceState, p.targetState]),
+          ]);
+          const clonedConnections: Connection[] = [];
+          for (const c of existingConnections) {
+            if (!stateMap.has(c.from) || !stateMap.has(c.to)) continue;
+            if (c.from === effectiveSource && c.to === effectiveSource) continue;
+            const nextFrom = stateMap.get(c.from)!;
+            const nextTo = stateMap.get(c.to)!;
+            const isDup =
+              existingConnections.some(ec =>
+                ec.from === nextFrom && ec.to === nextTo && ec.trigger === c.trigger
+                && (ec.sourceNode ?? null) === (c.sourceNode ?? null))
+              || clonedConnections.some(ec =>
+                ec.from === nextFrom && ec.to === nextTo && ec.trigger === c.trigger
+                && (ec.sourceNode ?? null) === (c.sourceNode ?? null));
+            if (!isDup) {
+              clonedConnections.push({ ...c, from: nextFrom, to: nextTo });
+            }
+          }
+          if (clonedConnections.length > 0) {
+            updated = rebuildConnections(updated, [...existingConnections, ...clonedConnections]);
+          }
+        }
+      }
+    }
+  }
+
   return { code: updated, configs };
 }
 
