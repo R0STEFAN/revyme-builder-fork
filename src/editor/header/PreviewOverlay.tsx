@@ -74,6 +74,76 @@ const PRESETS = {
   mobile: { width: DEFAULT_BREAKPOINT_STARTS.mobile, height: 812 },
 };
 
+export interface PreviewBreakpoint {
+  id: string;
+  width: number;
+  designWidth?: number;
+  isPrimary?: boolean;
+}
+
+/**
+ * Compute inclusive upper-bound widths (`max-width`) for mobile and tablet bands.
+ * In both the classic (`max-width`) and start (`designWidth` + `width`) models,
+ * each non-primary viewport's `width` is the upper end of its CSS `@media (max-width)`
+ * band, whereas `primaryVp.width` is the desktop canvas width (e.g. 1600px) and must
+ * not push desktop's minimum above the 1440px preview preset on classic pages.
+ */
+function getPreviewBandBounds(viewports: readonly PreviewBreakpoint[]) {
+  const tabletVp = viewports.find((v) => v.id === 'tablet');
+  const mobileVp = viewports.find((v) => v.id === 'mobile');
+
+  if (!tabletVp && !mobileVp) {
+    return {
+      tabletVp,
+      mobileVp,
+      mobileEnd: DEFAULT_BREAKPOINT_STARTS.tablet - 1,
+      tabletEnd: DEFAULT_BREAKPOINT_STARTS.desktop - 1,
+    };
+  }
+
+  const mobileEnd = mobileVp
+    ? mobileVp.width
+    : tabletVp
+      ? (tabletVp.designWidth && tabletVp.designWidth > 0
+          ? tabletVp.designWidth - 1
+          : Math.min(tabletVp.width - 1, DEFAULT_BREAKPOINT_STARTS.mobile))
+      : DEFAULT_BREAKPOINT_STARTS.tablet - 1;
+
+  const tabletEnd = tabletVp ? tabletVp.width : mobileEnd;
+
+  return { tabletVp, mobileVp, mobileEnd, tabletEnd };
+}
+
+/** Resolve which header viewport icon ('desktop' | 'tablet' | 'mobile') matches `width`. */
+export function resolvePreviewViewport(
+  width: number,
+  viewports: readonly PreviewBreakpoint[],
+): keyof typeof PRESETS {
+  const { mobileEnd, tabletEnd } = getPreviewBandBounds(viewports);
+  if (width <= mobileEnd) return 'mobile';
+  if (width <= tabletEnd) return 'tablet';
+  return 'desktop';
+}
+
+/** Resolve the preview width to apply when clicking a header viewport preset button. */
+export function resolvePreviewPresetWidth(
+  vp: keyof typeof PRESETS,
+  viewports: readonly PreviewBreakpoint[],
+): number {
+  const { tabletVp, mobileVp, mobileEnd, tabletEnd } = getPreviewBandBounds(viewports);
+  if (vp === 'desktop') {
+    return Math.max(PRESETS.desktop.width, tabletEnd + 1);
+  }
+  if (vp === 'tablet') {
+    if (!tabletVp) return PRESETS.tablet.width;
+    return PRESETS.tablet.width > mobileEnd && PRESETS.tablet.width <= tabletEnd
+      ? PRESETS.tablet.width
+      : startOf(tabletVp);
+  }
+  if (!mobileVp) return PRESETS.mobile.width;
+  return PRESETS.mobile.width <= mobileEnd ? PRESETS.mobile.width : startOf(mobileVp);
+}
+
 // Header height — the preview surface sits below the 52px LeftHeader/
 // RightHeader strip and spans the full window width (covers LeftMenu/
 // LeftPanel) so users get the largest possible preview area.
@@ -285,12 +355,7 @@ export default function PreviewOverlay({ open, onClose }: Props) {
 
   // Which breakpoint the previewed width falls in — by the PAGE's own starts (a breakpoint runs
   // from its start up to the next wider one's), not the device presets.
-  const primaryVp = pageViewports.find((v) => v.isPrimary);
-  const tabletVp = pageViewports.find((v) => v.id === 'tablet');
-  const desktopStart = primaryVp ? startOf(primaryVp) : DEFAULT_BREAKPOINT_STARTS.desktop;
-  const tabletStart = tabletVp ? startOf(tabletVp) : DEFAULT_BREAKPOINT_STARTS.tablet;
-  const activeViewport = currentWidth >= desktopStart ? 'desktop'
-    : currentWidth >= tabletStart ? 'tablet' : 'mobile';
+  const activeViewport = resolvePreviewViewport(currentWidth, pageViewports);
 
   // ─── Drag handlers (4-side grip resize) ────────────────────────────
 
@@ -348,11 +413,12 @@ export default function PreviewOverlay({ open, onClose }: Props) {
 
   const handleViewportSelect = useCallback((vp: keyof typeof PRESETS) => {
     const preset = PRESETS[vp];
-    setPreviewWidth(preset.width);
+    const width = resolvePreviewPresetWidth(vp, pageViewports);
+    setPreviewWidth(width);
     setPreviewHeight(preset.height);
     setIsFullScreen(false);
-    trace.action('preview-overlay:viewport-select', { viewport: vp, width: preset.width });
-  }, []);
+    trace.action('preview-overlay:viewport-select', { viewport: vp, width });
+  }, [pageViewports]);
 
   const handleReload = useCallback(() => {
     setIframeReady(false);
