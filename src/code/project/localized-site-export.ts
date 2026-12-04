@@ -313,8 +313,6 @@ export default function proxy(request: NextRequest) {
   return NextResponse.rewrite(rewriteUrl);
 }
 
-export const middleware = proxy;
-
 export const config = {
   matcher: ['/((?!api|_next/static|_next/image|favicon.ico).*)'],
 };

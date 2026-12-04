@@ -59,7 +59,7 @@ function resolve(map: any, pathname: string): any {
   return (map && map.__default) || null;
 }
 
-export function SmoothScroll() {
+function SmoothScrollRuntime() {
   const pathname = usePathname();
   React.useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -106,6 +106,14 @@ export function SmoothScroll() {
     };
   }, [pathname]);
   return null;
+}
+
+export function SmoothScroll() {
+  return (
+    <React.Suspense fallback={null}>
+      <SmoothScrollRuntime />
+    </React.Suspense>
+  );
 }
 `;
 

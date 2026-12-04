@@ -267,6 +267,11 @@ export function buildCmsDetailServerWrapper(input: BuildDetailWrapperInput): str
   if (apiConfig) {
     const headersCode = serializeHeadersForCode(apiConfig.headers);
     const revalidate = apiConfig.cacheMaxAge ?? 14400;
+    const cacheLifeProfile = apiConfig.cacheLifeProfile;
+    const shouldCache = Boolean(cacheLifeProfile) || revalidate > 0;
+    const cacheLifeStmt = cacheLifeProfile
+      ? `cacheLife(${JSON.stringify(cacheLifeProfile)});`
+      : `cacheLife({ stale: ${Math.min(300, revalidate)}, revalidate: ${revalidate}, expire: ${Math.max(revalidate * 4, 86400)} });`;
 
     let slugParam = 'filter[slug][_eq]';
     if (apiConfig.provider === 'baserow') slugParam = 'filter__slug__equal';
@@ -415,8 +420,14 @@ export function buildCmsDetailServerWrapper(input: BuildDetailWrapperInput): str
   );`
     : `  return <PageClient item={item || raw} />;`;
 
+  const cacheImports = shouldCache ? `\nimport { cacheLife, cacheTag } from 'next/cache';` : '';
+  const cacheDirectives = shouldCache
+    ? `\n  'use cache';\n  ${cacheLifeStmt}\n  cacheTag('cms', 'cms:${collection}', \`cms:${collection}:\${slug}\`);\n`
+    : '\n';
+
   return `import PageClient from './page.client';
-import { notFound } from 'next/navigation';
+import { Suspense } from 'react';
+import { notFound } from 'next/navigation';${cacheImports}
 
 const seoDefaults = ${defaultsLiteral};
 
@@ -424,19 +435,25 @@ const seoBindings = ${bindingsLiteral};
 
 const seoExpressions = ${expressionsLiteral};
 ${evalHelper}
+async function getCmsDetailItem(slug: string, lang?: string) {${cacheDirectives}  const endpoint = ${buildEndpointExpr(false)};
+  const res = await fetch(endpoint, {${methodLine}
+    headers: ${headersCode},
+    signal: AbortSignal.timeout(10000),
+  });
+  if (res.status === 404) return { status: 404 as const, item: null };
+  if (!res.ok) {
+    throw new Error(\`Failed to fetch CMS detail for \${slug}: \${res.status} \${res.statusText}\`);
+  }
+  const json = await res.json();
+  const item = ${itemExtract};
+  return { status: item ? (200 as const) : (404 as const), item };
+}
+
 export async function generateMetadata({ params }: { params: Promise<{ slug: string; lang?: string }> }) {
   const { slug, lang } = (await params) as { slug: string; lang?: string };
-  const endpoint = ${buildEndpointExpr(false)};
   try {
-    const res = await fetch(endpoint, {${methodLine}
-      headers: ${headersCode},
-      signal: AbortSignal.timeout(10000),
-      next: { revalidate: ${revalidate} },
-    });
-    if (!res.ok) return seoDefaults;
-    const json = await res.json();
-    const item = ${itemExtract};
-    if (!item) return seoDefaults;
+    const { status, item } = await getCmsDetailItem(slug, lang);
+    if (status !== 200 || !item) return seoDefaults;
 
   const evalExpr = (expr: string) => {
     try {
@@ -499,29 +516,25 @@ export async function generateMetadata({ params }: { params: Promise<{ slug: str
   }
 }
 ${staticParams}
-export const dynamicParams = true;
+export default function Page({ params }: { params: Promise<{ slug: string; lang?: string }> }) {
+  return (
+    <Suspense fallback={null}>
+      <CmsDetailContent params={params} />
+    </Suspense>
+  );
+}
 
-export default async function Page({ params }: { params: Promise<{ slug: string; lang?: string }> }) {
+async function CmsDetailContent({ params }: { params: Promise<{ slug: string; lang?: string }> }) {
   const { slug, lang } = (await params) as { slug: string; lang?: string };
-  const endpoint = ${buildEndpointExpr(false)};
-  let res;
+  let result;
   try {
-    res = await fetch(endpoint, {${methodLine}
-      headers: ${headersCode},
-      signal: AbortSignal.timeout(10000),
-      next: { revalidate: ${revalidate} },
-    });
+    result = await getCmsDetailItem(slug, lang);
   } catch (err) {
     console.error('Network error fetching CMS detail for ' + slug + ':', err);
     throw err;
   }
-  if (res.status === 404) notFound();
-  if (!res.ok) {
-    throw new Error(\`Failed to fetch CMS detail for \${slug}: \${res.status} \${res.statusText}\`);
-  }
-  const json = await res.json();
-  const item = ${itemExtract};
-  if (!item) notFound();
+  if (result.status === 404 || !result.item) notFound();
+  const item = result.item;
 
   return <PageClient item={item} />;
 }
@@ -594,6 +607,7 @@ export default async function Page({ params }: { params: Promise<{ slug: string;
 
   return `import PageClient from './page.client';
 import ${varName} from '@/cms/${collection}.json';
+import { Suspense } from 'react';
 import { notFound } from 'next/navigation';
 
 const seoDefaults = ${defaultsLiteral};
@@ -669,9 +683,15 @@ export async function generateMetadata({ params }) {
   };
 }
 ${staticParams}
-export const dynamicParams = true;
+export default function Page({ params }: { params?: Promise<Record<string, string>> } = {}) {
+  return (
+    <Suspense fallback={null}>
+      <CmsDetailContent params={params} />
+    </Suspense>
+  );
+}
 
-export default async function Page({ params }: { params?: Promise<Record<string, string>> } = {}) {
+async function CmsDetailContent({ params }: { params?: Promise<Record<string, string>> } = {}) {
   const resolved = (params ? await params : undefined);
   const items = Array.isArray(${varName}) ? ${varName} : [];
   const slugVal = resolved?.slug || (resolved ? Object.entries(resolved).find(([k, v]) => k !== 'lang' && typeof v === 'string')?.[1] : undefined);
@@ -1037,9 +1057,9 @@ export function hasGenerateStaticParams(serverCode: string): boolean {
 export function ensureCmsDetailStaticParams(serverCode: string, paramName = 'slug'): string {
   if (hasGenerateStaticParams(serverCode)) return serverCode;
 
-  const importMatch = /import\s+([A-Za-z0-9_$]+)\s+from\s+['"]@\/cms\/[A-Za-z0-9_-]+\.json['"]/.exec(serverCode);
-  const collection = wrapperCollection(serverCode);
-  const varName = importMatch?.[1] ?? (collection ? importVarName(collection) : 'items');
+  const importMatch = /import\s+(?:\{\s*([A-Za-z0-9_$]+)(?:\s+as\s+([A-Za-z0-9_$]+))?\s*\}|([A-Za-z0-9_$]+))\s+from\s+['"]@\/cms\/([A-Za-z0-9_-]+)\.(?:json|data)['"]/.exec(serverCode);
+  const collection = wrapperCollection(serverCode) ?? importMatch?.[4] ?? null;
+  const varName = importMatch?.[2] || importMatch?.[1] || importMatch?.[3] || (collection ? importVarName(collection) : 'items');
 
   const snippet = `export async function generateStaticParams() {
   const items = Array.isArray(${varName}) ? ${varName} : [];
@@ -1271,21 +1291,32 @@ export function ensureDynamicRouteStaticParams(options: {
   const paramNames = matches.map((m) => m.slice(1, -1));
 
   // If single param and imports a collection directly, delegate to ensureCmsDetailStaticParams
-  const importMatch = /import\s+([A-Za-z0-9_$]+)\s+from\s+['"]@\/cms\/[A-Za-z0-9_-]+\.json['"]/.exec(serverCode);
+  const importMatch = /import\s+(?:\{\s*([A-Za-z0-9_$]+)(?:\s+as\s+([A-Za-z0-9_$]+))?\s*\}|([A-Za-z0-9_$]+))\s+from\s+['"]@\/cms\/([A-Za-z0-9_-]+)\.(?:json|data)['"]/.exec(serverCode);
   if (paramNames.length === 1 && importMatch) {
+    const colSlug = importMatch[4];
+    const jsonContent = allFiles[`cms/${colSlug}.json`];
+    if (jsonContent !== undefined) {
+      try {
+        const parsed = JSON.parse(jsonContent);
+        const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.items) ? parsed.items : null;
+        if (list && list.length === 0) return serverCode;
+      } catch {}
+    }
     return ensureCmsDetailStaticParams(serverCode, paramNames[0]);
   }
 
   // Otherwise discover from links & collections
   const discovered = discoverDynamicRouteParams(routePath, allFiles, apiConfigs);
   const items = discovered?.results || [];
+  // Under Next.js 16 Cache Components, an empty generateStaticParams() (return []) fails build validation.
+  // When no static combinations are known, keep the route dynamic inside <Suspense> without generateStaticParams.
+  if (items.length === 0) return serverCode;
 
   const itemsJson = JSON.stringify(items, null, 2);
-  const dynamicParamsSnippet = !serverCode.includes('dynamicParams') ? '\nexport const dynamicParams = true;\n' : '';
   const snippet = `export async function generateStaticParams() {
   return ${itemsJson};
 }
-${dynamicParamsSnippet}`;
+`;
 
   if (/export\s+default\b/.test(serverCode)) {
     return serverCode.replace(/export\s+default\b/, `${snippet}\nexport default`);
@@ -1294,14 +1325,27 @@ ${dynamicParamsSnippet}`;
 }
 
 /**
- * Strips generateStaticParams from a server page wrapper for Dynamic mode SSR.
- * Replaces re-export specifiers, strips function declarations, and ensures dynamicParams = true.
+ * Strip route segment config exports that are incompatible with Next.js 16
+ * `cacheComponents: true` (dynamicParams, dynamic, fetchCache, revalidate).
+ */
+export function stripIncompatibleCacheComponentConfigs(serverCode: string): string {
+  if (!/\b(?:dynamicParams|dynamic|fetchCache|revalidate)\b/.test(serverCode)) return serverCode;
+  return serverCode
+    .replace(/^\s*export\s+(?:const|let|var)\s+dynamicParams\s*=\s*[^;\n]+;?[ \t]*\r?\n?/gm, '')
+    .replace(/^\s*export\s+(?:const|let|var)\s+dynamic\s*=\s*[^;\n]+;?[ \t]*\r?\n?/gm, '')
+    .replace(/^\s*export\s+(?:const|let|var)\s+fetchCache\s*=\s*[^;\n]+;?[ \t]*\r?\n?/gm, '')
+    .replace(/^\s*export\s+(?:const|let|var)\s+revalidate\s*=\s*[^;\n]+;?[ \t]*\r?\n?/gm, '');
+}
+
+/**
+ * Strips generateStaticParams and incompatible Cache Components configs from a server page wrapper.
  */
 export function stripGenerateStaticParams(serverCode: string): string {
-  if (!serverCode.includes('generateStaticParams')) return serverCode;
+  let stripped = stripIncompatibleCacheComponentConfigs(serverCode);
+  if (!stripped.includes('generateStaticParams')) return stripped;
 
   // 1. Re-export specifiers: export { default, generateStaticParams } from '...'
-  let stripped = serverCode.replace(
+  stripped = stripped.replace(
     /export\s*\{\s*(?:default\s*,\s*generateStaticParams|generateStaticParams\s*,\s*default)\s*\}\s*from/g,
     'export { default } from',
   );
@@ -1360,15 +1404,6 @@ export function stripGenerateStaticParams(serverCode: string): string {
     } else {
       break;
     }
-  }
-
-  // Ensure dynamicParams is present for dynamic SSR
-  if (
-    !stripped.includes('dynamicParams') &&
-    !stripped.includes("dynamic = 'force-dynamic'") &&
-    !stripped.includes('dynamic = "force-dynamic"')
-  ) {
-    stripped += '\nexport const dynamicParams = true;\n';
   }
 
   return stripped;

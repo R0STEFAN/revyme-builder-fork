@@ -32,6 +32,7 @@ export interface LlmsGeneratorInput {
   cmsCollections?: LlmsCmsCollection[];
   customSections?: Array<{ title: string; content: string }>;
   isFull?: boolean;
+  isStaticExport?: boolean;
 }
 
 export type LlmsRouteGeneratorInput = LlmsGeneratorInput;
@@ -60,6 +61,7 @@ export function generateLlmsRouteCode(input: LlmsGeneratorInput = {}): string {
     cmsCollections = [],
     customSections = [],
     isFull = false,
+    isStaticExport = false,
   } = input;
 
   const imports: string[] = [];
@@ -161,20 +163,22 @@ export function generateLlmsRouteCode(input: LlmsGeneratorInput = {}): string {
   }
   const headerCode = headerLines.join('\\n\\n');
 
-  const code = `${imports.join('\n')}
-
-export const dynamic = 'force-dynamic';
-
-export async function GET(request?: Request): Promise<Response> {
-  let baseUrl = process.env.NEXT_PUBLIC_SITE_URL || '';
-  try {
+  const dynamicBlock = isStaticExport ? `\nexport const dynamic = 'force-static';\n` : '';
+  const requestHeadersBlock = isStaticExport
+    ? ''
+    : `  try {
     const host = request?.headers?.get('x-forwarded-host') || request?.headers?.get('host') || '';
     const proto = request?.headers?.get('x-forwarded-proto') || (host.startsWith('localhost') || host.startsWith('127.0.0.1') ? 'http' : 'https');
     if (host) {
       baseUrl = \`\${proto}://\${host}\`;
     }
-  } catch {}
-  if (!baseUrl) {
+  } catch {}\n`;
+
+  const code = `${imports.join('\n')}
+${dynamicBlock}
+export async function GET(${isStaticExport ? '' : 'request?: Request'}): Promise<Response> {
+  let baseUrl = process.env.NEXT_PUBLIC_SITE_URL || '';
+${requestHeadersBlock}  if (!baseUrl) {
     baseUrl = 'http://localhost:3000';
   }
   baseUrl = baseUrl.replace(/\\/+$/, '');

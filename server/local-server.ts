@@ -365,6 +365,8 @@ export function killProcessOnPortSync(
 const DEFAULT_NEXT_CONFIG = `/** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
+  cacheComponents: true,
+  partialPrefetching: true,
   typescript: { ignoreBuildErrors: true },
 };
 export default nextConfig;
@@ -562,17 +564,33 @@ export class LocalServerManager {
     }
 
     // Clean up stale files from previous exports that no longer exist in current project files
-    const managedPrefixes = ['app', 'components', 'cms', 'i18n', 'messages', 'plugins'];
+    const managedPrefixes = ['app', 'components', 'cms', 'i18n', 'messages', 'plugins', 'lib', 'scripts'];
     const validRelativePaths = new Set(
       Object.keys(files)
         .filter((p) => !isIgnoredFile(p))
         .map((p) => p.replace(/\\/g, '/'))
     );
+    validRelativePaths.add('lib/image-utils.ts');
+    validRelativePaths.add('scripts/optimize-images.mjs');
 
     for (const prefix of managedPrefixes) {
       const dirPath = path.join(targetDir, prefix);
       if (fs.existsSync(dirPath)) {
         this.cleanStaleFiles(dirPath, targetDir, validRelativePaths);
+      }
+    }
+
+    // Remove stale root routing files if no longer present in current project files
+    for (const staleRootFile of ['proxy.ts', 'middleware.ts']) {
+      if (!validRelativePaths.has(staleRootFile)) {
+        const staleRootPath = path.join(targetDir, staleRootFile);
+        if (fs.existsSync(staleRootPath)) {
+          try {
+            fs.unlinkSync(staleRootPath);
+          } catch {
+            // ignore
+          }
+        }
       }
     }
 
@@ -615,45 +633,57 @@ export class LocalServerManager {
       fs.writeFileSync(fullPath, fileContent, 'utf-8');
     }
 
-    // Scaffold defaults if missing
+    // Always refresh scaffold defaults unless the project supplies explicit overrides in `files`
+    const hasCustomNextConfig = Boolean(files['next.config.mjs'] || files['next.config.js']);
     const nextConfigMjsPath = path.join(targetDir, 'next.config.mjs');
     const nextConfigJsPath = path.join(targetDir, 'next.config.js');
-    if (!fs.existsSync(nextConfigMjsPath) && !fs.existsSync(nextConfigJsPath)) {
+    if (!hasCustomNextConfig) {
+      if (fs.existsSync(nextConfigJsPath)) {
+        try {
+          fs.unlinkSync(nextConfigJsPath);
+        } catch {
+          // ignore
+        }
+      }
       fs.writeFileSync(nextConfigMjsPath, DEFAULT_NEXT_CONFIG, 'utf-8');
     }
 
     const tsconfigPath = path.join(targetDir, 'tsconfig.json');
-    if (!fs.existsSync(tsconfigPath)) {
+    if (!files['tsconfig.json']) {
       fs.writeFileSync(tsconfigPath, DEFAULT_TSCONFIG, 'utf-8');
     }
 
     const packageJsonPath = path.join(targetDir, 'package.json');
-    if (!fs.existsSync(packageJsonPath)) {
-      fs.writeFileSync(packageJsonPath, DEFAULT_PACKAGE_JSON, 'utf-8');
-    } else if (!files['package.json']) {
-      try {
-        const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf-8'));
-        if (pkg.name === 'revyme-live-site' && pkg.scripts && pkg.scripts.build) {
-          if (!pkg.scripts['optimize-images'] || !pkg.scripts['prebuild']) {
-            pkg.scripts['optimize-images'] = 'node scripts/optimize-images.mjs';
-            pkg.scripts['prebuild'] = 'npm run optimize-images';
-            fs.writeFileSync(packageJsonPath, JSON.stringify(pkg, null, 2) + '\n', 'utf-8');
+    if (!files['package.json']) {
+      let shouldWriteDefaultPkg = !fs.existsSync(packageJsonPath);
+      if (!shouldWriteDefaultPkg) {
+        try {
+          const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf-8'));
+          if (!pkg || pkg.name === 'revyme-live-site') {
+            shouldWriteDefaultPkg = true;
           }
+        } catch {
+          shouldWriteDefaultPkg = true;
         }
-      } catch {
+      }
+      if (shouldWriteDefaultPkg) {
         fs.writeFileSync(packageJsonPath, DEFAULT_PACKAGE_JSON, 'utf-8');
       }
     }
 
-    const optimizeScriptPath = path.join(targetDir, 'scripts', 'optimize-images.mjs');
-    const scriptDir = path.dirname(optimizeScriptPath);
-    if (!fs.existsSync(scriptDir)) fs.mkdirSync(scriptDir, { recursive: true });
-    fs.writeFileSync(optimizeScriptPath, OPTIMIZE_IMAGES_SCRIPT, 'utf-8');
+    if (!files['scripts/optimize-images.mjs']) {
+      const optimizeScriptPath = path.join(targetDir, 'scripts', 'optimize-images.mjs');
+      const scriptDir = path.dirname(optimizeScriptPath);
+      if (!fs.existsSync(scriptDir)) fs.mkdirSync(scriptDir, { recursive: true });
+      fs.writeFileSync(optimizeScriptPath, OPTIMIZE_IMAGES_SCRIPT, 'utf-8');
+    }
 
-    const imageUtilsPath = path.join(targetDir, 'lib', 'image-utils.ts');
-    const libDir = path.dirname(imageUtilsPath);
-    if (!fs.existsSync(libDir)) fs.mkdirSync(libDir, { recursive: true });
-    fs.writeFileSync(imageUtilsPath, IMAGE_UTILS_TS, 'utf-8');
+    if (!files['lib/image-utils.ts']) {
+      const imageUtilsPath = path.join(targetDir, 'lib', 'image-utils.ts');
+      const libDir = path.dirname(imageUtilsPath);
+      if (!fs.existsSync(libDir)) fs.mkdirSync(libDir, { recursive: true });
+      fs.writeFileSync(imageUtilsPath, IMAGE_UTILS_TS, 'utf-8');
+    }
 
     // Ensure uploads are copied into public/api/uploads and public/uploads synchronously (without triggering background image optimization)
     this.syncUploadFiles(targetDir, projectId, files);

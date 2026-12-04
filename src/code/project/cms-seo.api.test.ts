@@ -40,7 +40,8 @@ describe('cms-seo — API Headless CMS Server Wrapper Generation', () => {
 
     expect(code).toContain("import articles from '@/cms/articles.json';");
     expect(code).toContain('export async function generateMetadata');
-    expect(code).toContain('export default async function Page');
+    expect(code).toContain('<Suspense fallback={null}>');
+    expect(code).toContain('<CmsDetailContent params={params} />');
   });
 
   it('generates async server fetch wrapper with process.env headers for API collection', () => {
@@ -72,15 +73,17 @@ describe('cms-seo — API Headless CMS Server Wrapper Generation', () => {
     expect(code).toContain("import { notFound } from 'next/navigation';");
     // Contains process.env token header interpolation
     expect(code).toContain('`Bearer ${process.env.DIRECTUS_TOKEN}`');
-    // Generates metadata with dynamic server fetch
+    // Generates metadata with cached server fetch helper
     expect(code).toContain('export async function generateMetadata');
+    expect(code).toContain("'use cache';");
     expect(code).toContain('revalidate: 14400');
+    expect(code).toContain("cacheTag('cms', 'cms:tattoos', `cms:tattoos:${slug}`)");
     // Generates static params
     expect(code).toContain('export async function generateStaticParams');
-    // Dynamic params enabled
-    expect(code).toContain('export const dynamicParams = true;');
-    // Exports async Page component with notFound guard and PageClient prop
-    expect(code).toContain('export default async function Page');
+    // Renders dynamic params inside Suspense boundary
+    expect(code).toContain('<Suspense fallback={null}>');
+    expect(code).toContain('<CmsDetailContent params={params} />');
+    expect(code).not.toContain('export const dynamicParams = true;');
     expect(code).toContain('notFound()');
     expect(code).toContain('<PageClient item={item} />');
   });

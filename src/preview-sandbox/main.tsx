@@ -291,7 +291,15 @@ const MODULE_MAP: Record<string, any> = {
   'next/navigation': esm({ useRouter: useRouterShim, usePathname, useSearchParams, useParams: useParamsShim }),
   // Server-only modules — stubbed so client-rendered preview doesn't crash.
   'next/headers': esm({ cookies: () => new Map(), headers: () => new Map() }),
-  'next/cache': esm({ revalidatePath: () => {}, revalidateTag: () => {}, unstable_cache: (fn: any) => fn }),
+  'next/cache': esm({
+    revalidatePath: () => {},
+    revalidateTag: () => {},
+    updateTag: () => {},
+    refresh: () => {},
+    cacheLife: () => {},
+    cacheTag: () => {},
+    unstable_cache: (fn: any) => fn,
+  }),
   // motion (formerly framer-motion). Both import paths point to the same
   // namespace so user code authored against either name works. `MotionReact`
   // is already a real ESM namespace from the `motion/react` package, so

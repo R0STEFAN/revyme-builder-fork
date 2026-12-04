@@ -21,6 +21,8 @@ export interface CmsImageOptimizationConfig {
   customPattern?: string;
 }
 
+export type CacheLifeProfile = 'seconds' | 'minutes' | 'hours' | 'days' | 'weeks' | 'max';
+
 export interface ApiCollectionConfig {
   slug: string;
   name: string;
@@ -32,6 +34,7 @@ export interface ApiCollectionConfig {
   defaultQueryParams?: import('@/shared/types').CollectionQueryParam[];
   cacheMaxAge?: number; // in seconds, default: 14400 (4 hours)
   revalidateTtl?: number; // in seconds, ISR / upstream fetch cache TTL
+  cacheLifeProfile?: CacheLifeProfile; // Next.js 16 cacheLife profile override
   imageOptimization?: CmsImageOptimizationConfig;
   itemsKey?: string; // e.g. "data" for Directus/Strapi, "results" for Baserow
   idField?: string;

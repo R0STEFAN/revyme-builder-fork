@@ -23,6 +23,7 @@ export interface RobotsGeneratorInput {
     allow?: string | string[];
     disallow?: string | string[];
   }>;
+  isStaticExport?: boolean;
 }
 
 const AI_BOT_NAMES: Record<keyof RobotsAiBotPolicies, string> = {
@@ -44,6 +45,7 @@ export function generateRobotsCode(input: RobotsGeneratorInput = {}): string {
     aiBots = {},
     sitemapPath = '/sitemap.xml',
     customRules = [],
+    isStaticExport = false,
   } = input;
 
   const rules: Array<Record<string, unknown>> = [];
@@ -99,22 +101,26 @@ export function generateRobotsCode(input: RobotsGeneratorInput = {}): string {
     ? `\n    sitemap: \`\${baseUrl}${sitemapPath.startsWith('/') ? sitemapPath : `/${sitemapPath}`}\`,`
     : '';
 
-  const code = `import type { MetadataRoute } from 'next';
-import { headers } from 'next/headers';
-
-export const dynamic = 'force-dynamic';
-
-export default async function robots(): Promise<MetadataRoute.Robots> {
-  let baseUrl = process.env.NEXT_PUBLIC_SITE_URL || '';
-  try {
+  const importsBlock = isStaticExport
+    ? `import type { MetadataRoute } from 'next';`
+    : `import type { MetadataRoute } from 'next';\nimport { headers } from 'next/headers';`;
+  const dynamicBlock = isStaticExport ? `\nexport const dynamic = 'force-static';\n` : '';
+  const headersBlock = isStaticExport
+    ? ''
+    : `  try {
     const reqHeaders = await headers();
     const host = reqHeaders.get('x-forwarded-host') || reqHeaders.get('host') || '';
     const proto = reqHeaders.get('x-forwarded-proto') || (host.startsWith('localhost') || host.startsWith('127.0.0.1') ? 'http' : 'https');
     if (host) {
       baseUrl = \`\${proto}://\${host}\`;
     }
-  } catch {}
-  if (!baseUrl) {
+  } catch {}\n`;
+
+  const code = `${importsBlock}
+${dynamicBlock}
+export default async function robots(): Promise<MetadataRoute.Robots> {
+  let baseUrl = process.env.NEXT_PUBLIC_SITE_URL || '';
+${headersBlock}  if (!baseUrl) {
     baseUrl = 'http://localhost:3000';
   }
   baseUrl = baseUrl.replace(/\\/+$/, '');

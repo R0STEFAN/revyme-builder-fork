@@ -308,6 +308,7 @@ describe('T23: Release, Export & Publishing Capability Suite', () => {
       const files = result.files!;
       const nextConfig = files['next.config.mjs'] || files['next.config.js'] || '';
       expect(nextConfig).toContain("output: 'export'");
+      expect(nextConfig).not.toContain('cacheComponents: true');
     });
 
     it('exports base64 zip archive with valid PK zip header', async () => {

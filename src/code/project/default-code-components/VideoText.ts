@@ -38,7 +38,7 @@ export const VIDEO_TEXT_COMPONENT = `'use client';
   "fontFamily": { "type": "text", "label": "Font", "default": "Inter, sans-serif" }
 } */
 
-import { useMemo } from 'react';
+import { useId } from 'react';
 import { withResponsiveProps } from '@revyme/runtime';
 
 function VideoText({
@@ -54,9 +54,10 @@ function VideoText({
   fontSize?: number; fontWeight?: string; fontFamily?: string;
   [key: string]: any;
 }) {
-  // Random mask id per mount so multiple instances of VideoText on the
-  // same page don't collide on the same SVG mask element.
-  const maskId = useMemo(() => 'video-text-mask-' + Math.random().toString(36).slice(2, 8), []);
+  // Deterministic mask id per mount so multiple instances of VideoText on the
+  // same page don't collide and Next.js 16 Cache Components prerenders cleanly.
+  const rawId = useId();
+  const maskId = 'video-text-mask-' + String(rawId).replace(/[^a-zA-Z0-9_-]/g, '');
 
   const Background = videoUrl ? (
     <video

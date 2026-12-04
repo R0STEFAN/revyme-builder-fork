@@ -41,7 +41,7 @@ export const MORPHING_TEXT_COMPONENT = `'use client';
   "fontFamily": { "type": "text", "label": "Font", "default": "Inter, sans-serif" }
 } */
 
-import { useEffect, useRef, useMemo } from 'react';
+import { useEffect, useRef, useMemo, useId } from 'react';
 import { withResponsiveProps, useStaticCanvas } from '@revyme/runtime';
 
 function MorphingText({
@@ -60,7 +60,8 @@ function MorphingText({
 
   const span1Ref = useRef<HTMLSpanElement | null>(null);
   const span2Ref = useRef<HTMLSpanElement | null>(null);
-  const filterId = useMemo(() => 'morph-' + Math.random().toString(36).slice(2, 8), []);
+  const rawId = useId();
+  const filterId = 'morph-' + String(rawId).replace(/[^a-zA-Z0-9_-]/g, '');
   const isStatic = useStaticCanvas();
 
   useEffect(() => {

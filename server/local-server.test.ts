@@ -252,6 +252,9 @@ describe('LocalServerManager', () => {
 
       // Check auto-generated boilerplates
       expect(fs.existsSync(path.join(targetDir, 'next.config.mjs'))).toBe(true);
+      const nextCfg = fs.readFileSync(path.join(targetDir, 'next.config.mjs'), 'utf-8');
+      expect(nextCfg).toContain('cacheComponents: true');
+      expect(nextCfg).toContain('partialPrefetching: true');
       expect(fs.existsSync(path.join(targetDir, 'tsconfig.json'))).toBe(true);
       expect(fs.existsSync(path.join(targetDir, 'package.json'))).toBe(true);
 
@@ -334,6 +337,24 @@ describe('LocalServerManager', () => {
         expect(fs.existsSync(path.join(pubUploads, 'banner-320w.webp'))).toBe(true);
         expect(fs.existsSync(path.join(pubUploads, 'banner-640w.webp'))).toBe(true);
         expect(fs.existsSync(path.join(pubUploads, 'banner-768w.webp'))).toBe(true);
+
+        // Rebuild with stale scaffold files and verify scaffolds/proxy refresh while optimized images are preserved
+        const variantPath = path.join(pubUploads, 'banner-320w.webp');
+        const oldVariantStat = fs.statSync(variantPath);
+        fs.writeFileSync(path.join(targetDir, 'next.config.mjs'), 'export default { legacy: true };', 'utf-8');
+        fs.writeFileSync(path.join(targetDir, 'tsconfig.json'), '{"legacy":true}', 'utf-8');
+        fs.writeFileSync(path.join(targetDir, 'proxy.ts'), 'export function proxy() {}', 'utf-8');
+        fs.writeFileSync(path.join(targetDir, 'lib', 'stale.ts'), 'export const stale = 1;', 'utf-8');
+
+        manager.exportProject('test-opt-sync', files);
+        await manager.syncUploads(targetDir, undefined, undefined, 'test-opt-sync', files);
+
+        expect(fs.readFileSync(path.join(targetDir, 'next.config.mjs'), 'utf-8')).toContain('cacheComponents: true');
+        expect(fs.readFileSync(path.join(targetDir, 'tsconfig.json'), 'utf-8')).not.toBe('{"legacy":true}');
+        expect(fs.existsSync(path.join(targetDir, 'proxy.ts'))).toBe(false);
+        expect(fs.existsSync(path.join(targetDir, 'lib', 'stale.ts'))).toBe(false);
+        expect(fs.existsSync(variantPath)).toBe(true);
+        expect(fs.statSync(variantPath).mtimeMs).toBe(oldVariantStat.mtimeMs);
       } finally {
         process.env.REVYME_DATA_DIR = prevEnv;
       }

@@ -14,6 +14,7 @@ import {
   generateEnvExample,
   localizeUrlImports,
   NEXT_CONFIG,
+  buildNextConfig,
   TSCONFIG,
   GITIGNORE,
   type ModuleFetch,
@@ -530,7 +531,11 @@ export const exportGenerateOperation: Operation<ExportGenerateInput, ExportGener
     }
 
     // 3. Prepare site files using AST transformers
-    const prepared = prepareSiteFiles(rawFiles, { ssg: isSsg, buildMode: isSsg ? 'ssg' : 'dynamic' });
+    const prepared = prepareSiteFiles(rawFiles, {
+      ssg: isSsg,
+      buildMode: isSsg ? 'ssg' : 'dynamic',
+      isStaticExport: isSsg,
+    });
 
     // 4. Localize remote marketplace components
     const customFetch: ModuleFetch = async (url) => {
@@ -564,15 +569,15 @@ export const exportGenerateOperation: Operation<ExportGenerateInput, ExportGener
       if (!finalFiles['package.json']) {
         finalFiles['package.json'] = buildPackageJson(slug, input.runtimeRange || 'latest', new Date());
       }
-      if (!finalFiles['next.config.mjs'] && !finalFiles['next.config.js']) {
-        if (isSsg) {
-          finalFiles['next.config.mjs'] = NEXT_CONFIG.replace(
-            'const nextConfig = {',
-            "const nextConfig = {\n  output: 'export',\n  images: { unoptimized: true },",
-          );
-        } else {
-          finalFiles['next.config.mjs'] = NEXT_CONFIG;
-        }
+      const existingExportNextConfig = finalFiles['next.config.mjs'] ?? finalFiles['next.config.js'];
+      const isScaffoldExportNextConfig =
+        typeof existingExportNextConfig === 'string' &&
+        existingExportNextConfig.includes('Builder-generated code is runtime-correct');
+      if ((!finalFiles['next.config.mjs'] && !finalFiles['next.config.js']) || isScaffoldExportNextConfig) {
+        delete finalFiles['next.config.js'];
+        finalFiles['next.config.mjs'] = isSsg
+          ? buildNextConfig({ isStaticExport: true })
+          : NEXT_CONFIG;
       }
       if (!finalFiles['tsconfig.json']) {
         finalFiles['tsconfig.json'] = TSCONFIG;
@@ -583,12 +588,8 @@ export const exportGenerateOperation: Operation<ExportGenerateInput, ExportGener
       if (!finalFiles['README.md']) {
         finalFiles['README.md'] = buildReadme(input.projectName || slug);
       }
-      if (!finalFiles['scripts/optimize-images.mjs']) {
-        finalFiles['scripts/optimize-images.mjs'] = OPTIMIZE_IMAGES_SCRIPT;
-      }
-      if (!finalFiles['lib/image-utils.ts']) {
-        finalFiles['lib/image-utils.ts'] = IMAGE_UTILS_TS;
-      }
+      finalFiles['scripts/optimize-images.mjs'] = OPTIMIZE_IMAGES_SCRIPT;
+      finalFiles['lib/image-utils.ts'] = IMAGE_UTILS_TS;
     }
 
     // 8. Bundle Binary Assets

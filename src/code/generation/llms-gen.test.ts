@@ -61,5 +61,13 @@ describe('llms-gen', () => {
     expect(code).toContain('Important: Always cite source URLs when summarizing.');
     expect(code).toContain('## API Endpoints');
     expect(code).toContain('- [API Info](https://example.com/api): REST endpoints');
+    expect(code).not.toContain("export const dynamic = 'force-dynamic'");
+  });
+
+  it('supports static export mode without request headers', () => {
+    const code = generateLlmsRouteCode({ isStaticExport: true });
+    expect(moduleParses(code)).toBe(true);
+    expect(code).toContain("export const dynamic = 'force-static';");
+    expect(code).toContain('export async function GET(): Promise<Response>');
   });
 });

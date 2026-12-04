@@ -33,5 +33,13 @@ describe('robots-gen', () => {
     expect(code).toContain('"userAgent": "GPTBot"');
     expect(code).toContain('"userAgent": "ClaudeBot"');
     expect(code).toContain('"userAgent": "PerplexityBot"');
+    expect(code).not.toContain("export const dynamic = 'force-dynamic'");
+  });
+
+  it('supports static export mode without headers()', () => {
+    const code = generateRobotsCode({ isStaticExport: true });
+    expect(moduleParses(code)).toBe(true);
+    expect(code).toContain("export const dynamic = 'force-static';");
+    expect(code).not.toContain('next/headers');
   });
 });

@@ -34,10 +34,21 @@ export const LOCALE_SWITCHER_COMPONENT = `'use client';
   "borderRadius": { "type": "number", "label": "Radius", "min": 0, "max": 32, "step": 1, "default": 8, "unit": "px" }
 } */
 
-import { useEffect, useState } from 'react';
+import { Suspense, useEffect, useLayoutEffect, useState } from 'react';
 import { useLocale } from 'next-intl';
 import { usePathname } from 'next/navigation';
 import { useStaticCanvas, withResponsiveProps } from '@revyme/runtime';
+
+function LocalePathnameObserver({ onPathname }: { onPathname: (p: string) => void }) {
+  let pathname = '/';
+  try {
+    pathname = usePathname() || '/';
+  } catch {}
+  useLayoutEffect(() => {
+    onPathname(pathname);
+  }, [pathname, onPathname]);
+  return null;
+}
 
 function LocaleSwitcher({
   locales = 'en, fr, es',
@@ -53,10 +64,7 @@ function LocaleSwitcher({
     .filter(Boolean);
   const providerLocale = useLocale();
   const isCanvas = useStaticCanvas();
-  let pathname = '/';
-  try {
-    pathname = usePathname() || '/';
-  } catch {}
+  const [pathname, setPathname] = useState('/');
   const initialLocale = localeList.indexOf(providerLocale) >= 0
     ? providerLocale
     : (localeList[0] || 'en');
@@ -115,6 +123,9 @@ function LocaleSwitcher({
         ...props.style,
       }}
     >
+      <Suspense fallback={null}>
+        <LocalePathnameObserver onPathname={setPathname} />
+      </Suspense>
       <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
         <circle cx="12" cy="12" r="10" />
         <line x1="2" y1="12" x2="22" y2="12" />

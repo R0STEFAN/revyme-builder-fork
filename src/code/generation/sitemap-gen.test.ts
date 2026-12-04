@@ -84,7 +84,10 @@ describe('sitemap-gen', () => {
 
     expect(moduleParses(code)).toBe(true);
     expect(code).toContain('https://api.example.com/products');
-    expect(code).toContain('revalidate: 3600');
+    expect(code).toContain("'use cache';");
+    expect(code).toContain("cacheLife('hours')");
+    expect(code).toContain('cacheTag(\'cms\', "cms:products")');
+    expect(code).not.toContain("export const dynamic = 'force-dynamic'");
     expect(code).toContain('...productsItemsUrls');
   });
 });

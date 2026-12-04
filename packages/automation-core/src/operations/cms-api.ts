@@ -49,6 +49,8 @@ export const cmsImageOptimizationSchema = z.object({
   customPattern: z.string().optional(),
 });
 
+export const cacheLifeProfileSchema = z.enum(['seconds', 'minutes', 'hours', 'days', 'weeks', 'max']);
+
 export const apiCollectionConfigSchema = z.object({
   slug: z.string().min(1),
   name: z.string().min(1),
@@ -59,6 +61,7 @@ export const apiCollectionConfigSchema = z.object({
   defaultParams: z.record(z.string(), z.string()).optional(),
   cacheMaxAge: z.number().int().nonnegative().optional().default(14400),
   revalidateTtl: z.number().int().nonnegative().optional(),
+  cacheLifeProfile: cacheLifeProfileSchema.optional(),
   itemsKey: z.string().optional(),
   idField: z.string().optional(),
   slugField: z.string().optional(),
@@ -282,6 +285,7 @@ export type ApiCollectionSetInput = {
   defaultParams?: Record<string, string>;
   cacheMaxAge?: number;
   revalidateTtl?: number;
+  cacheLifeProfile?: 'seconds' | 'minutes' | 'hours' | 'days' | 'weeks' | 'max';
   itemsKey?: string;
   idField?: string;
   slugField?: string;
@@ -322,6 +326,7 @@ export const cmsApiCollectionSetOperation: Operation<
       ...(parsed.defaultParams !== undefined ? { defaultParams: parsed.defaultParams } : {}),
       cacheMaxAge: parsed.cacheMaxAge ?? 14400,
       ...(parsed.revalidateTtl !== undefined ? { revalidateTtl: parsed.revalidateTtl } : {}),
+      ...(parsed.cacheLifeProfile !== undefined ? { cacheLifeProfile: parsed.cacheLifeProfile } : {}),
       ...(itemsKey !== undefined ? { itemsKey } : {}),
       ...(parsed.idField !== undefined ? { idField: parsed.idField } : {}),
       ...(parsed.slugField !== undefined ? { slugField: parsed.slugField } : {}),

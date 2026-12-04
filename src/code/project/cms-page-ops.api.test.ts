@@ -69,8 +69,10 @@ describe('cms-page-ops — Next.js Codegen for API CMS collections', () => {
     const serverCode = projectFS.readFile(serverPath) || '';
     expect(serverCode).toContain('export async function generateMetadata');
     expect(serverCode).toContain('export async function generateStaticParams');
-    expect(serverCode).toContain('export const dynamicParams = true;');
-    expect(serverCode).toContain('export default async function Page');
+    expect(serverCode).toContain("'use cache';");
+    expect(serverCode).toContain("cacheTag('cms', 'cms:artworks', `cms:artworks:${slug}`)");
+    expect(serverCode).toContain('<Suspense fallback={null}>');
+    expect(serverCode).toContain('<CmsDetailContent params={params} />');
     expect(serverCode).toContain('<PageClient item={item} />');
   });
 
@@ -100,6 +102,8 @@ describe('cms-page-ops — Next.js Codegen for API CMS collections', () => {
     const serverPath = 'app/artworks/page.tsx';
     const serverCode = projectFS.readFile(serverPath) || '';
     expect(serverCode).toContain('export default async function Page');
+    expect(serverCode).toContain("'use cache';");
+    expect(serverCode).toContain("cacheTag('cms', 'cms:artworks')");
     expect(serverCode).toContain('<PageClient items={items} />');
   });
 

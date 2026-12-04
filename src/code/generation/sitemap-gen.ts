@@ -32,6 +32,7 @@ export interface SitemapGeneratorInput {
   locales?: string[];
   defaultLocale?: string;
   includeAlternates?: boolean;
+  isStaticExport?: boolean;
 }
 
 function toValidIdentifier(name: string): string {
@@ -49,15 +50,19 @@ export function generateSitemapCode(input: SitemapGeneratorInput): string {
     locales = [],
     defaultLocale = 'en',
     includeAlternates = false,
+    isStaticExport = false,
   } = input;
 
   const defaultLoc = defaultLocale || 'en';
   const otherLocales = locales.filter((l) => l && l !== defaultLoc);
 
+  const hasApiCollections = cmsCollections.some((c) => Boolean(c.apiConfig?.endpoint));
   const imports: string[] = [
     "import type { MetadataRoute } from 'next';",
-    "import { headers } from 'next/headers';",
+    ...(!isStaticExport ? ["import { headers } from 'next/headers';"] : []),
+    ...(!isStaticExport && hasApiCollections ? ["import { cacheLife, cacheTag } from 'next/cache';"] : []),
   ];
+  const collectionHelpers: string[] = [];
   const collectionProcessors: string[] = [];
   const importedCollections = new Set<string>();
 
@@ -131,17 +136,36 @@ export function generateSitemapCode(input: SitemapGeneratorInput): string {
       // API collection with server-side fetch
       const headers = JSON.stringify(col.apiConfig.headers || {});
       const endpoint = col.apiConfig.endpoint;
+      const helperName = `fetchSitemapCollection_${i}`;
+
+      if (!isStaticExport) {
+        collectionHelpers.push(`
+async function ${helperName}() {
+  'use cache';
+  cacheLife('hours');
+  cacheTag('cms', ${JSON.stringify(`cms:${col.collection}`)});
+  const res = await fetch(${JSON.stringify(endpoint)}, {
+    headers: ${headers},
+  });
+  if (!res.ok) return null;
+  return res.json();
+}`);
+      }
 
       collectionProcessors.push(`
   // API CMS Collection: ${col.collection} (${col.routePrefix})
   const ${urlsVar}: MetadataRoute.Sitemap = [];
   try {
-    const res = await fetch(${JSON.stringify(endpoint)}, {
+    ${
+      !isStaticExport
+        ? `const json = await ${helperName}();
+    if (json) {`
+        : `const res = await fetch(${JSON.stringify(endpoint)}, {
       headers: ${headers},
-      next: { revalidate: 3600 },
     });
     if (res.ok) {
-      const json = await res.json();
+      const json = await res.json();`
+    }
       const items = Array.isArray(json) ? json : (json?.data || json?.items || []);
       if (Array.isArray(items)) {
         for (const item of items) {
@@ -201,21 +225,24 @@ export function generateSitemapCode(input: SitemapGeneratorInput): string {
     }
   }
 
-  const code = `${imports.join('\n')}
-
-export const dynamic = 'force-dynamic';
-
-export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
-  let baseUrl = process.env.NEXT_PUBLIC_SITE_URL || '';
-  try {
+  const helpersBlock = collectionHelpers.length > 0 ? `${collectionHelpers.join('\n')}\n` : '';
+  const dynamicLine = isStaticExport ? `\nexport const dynamic = 'force-static';\n` : '';
+  const headersLookup = isStaticExport
+    ? ''
+    : `  try {
     const reqHeaders = await headers();
     const host = reqHeaders.get('x-forwarded-host') || reqHeaders.get('host') || '';
     const proto = reqHeaders.get('x-forwarded-proto') || (host.startsWith('localhost') || host.startsWith('127.0.0.1') ? 'http' : 'https');
     if (host) {
       baseUrl = \`\${proto}://\${host}\`;
     }
-  } catch {}
-  if (!baseUrl) {
+  } catch {}\n`;
+
+  const code = `${imports.join('\n')}
+${dynamicLine}${helpersBlock}
+export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
+  let baseUrl = process.env.NEXT_PUBLIC_SITE_URL || '';
+${headersLookup}  if (!baseUrl) {
     baseUrl = 'http://localhost:3000';
   }
   baseUrl = baseUrl.replace(/\\/+$/, '');

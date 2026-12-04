@@ -1013,18 +1013,31 @@ export function orchestrateServerFetchForQueries(
 }
 `;
 
-  const fetchLines: string[] = [];
-  fetchLines.push('  const cmsDatasets: Record<string, any[]> = {};');
+  const helperFunctions: string[] = [];
+  const fetchCallLines: string[] = ['  const cmsDatasets: Record<string, any[]> = {};'];
+  let needsCacheImports = false;
 
   apiQueries.forEach((q, idx) => {
     const conf = ((apiConfigs && apiConfigs[q.source]) || getApiCollection(q.source))!;
     const headersCode = serializeHeadersForCode(conf.headers);
     const revalidate = conf.cacheMaxAge ?? 14400;
+    const cacheLifeProfile = conf.cacheLifeProfile;
+    const shouldCache = Boolean(cacheLifeProfile) || revalidate > 0;
+    if (shouldCache) needsCacheImports = true;
+    const cacheLifeStmt = cacheLifeProfile
+      ? `  cacheLife(${JSON.stringify(cacheLifeProfile)});`
+      : `  cacheLife({ stale: ${Math.min(300, revalidate)}, revalidate: ${revalidate}, expire: ${Math.max(revalidate * 4, 86400)} });`;
     const methodLine = conf.method && conf.method.toUpperCase() !== 'GET'
       ? `\n        method: '${conf.method.toUpperCase()}',`
       : '';
 
     const lines: string[] = [];
+    lines.push(`async function fetchCmsDataset_${idx}(routeParams: Record<string, any>) {`);
+    if (shouldCache) {
+      lines.push(`  'use cache';`);
+      lines.push(cacheLifeStmt);
+      lines.push(`  cacheTag('cms', 'cms:${q.source}');`);
+    }
     lines.push(`  const qParams_${idx} = new URLSearchParams();`);
 
     if (conf.defaultParams) {
@@ -1074,26 +1087,34 @@ export function orchestrateServerFetchForQueries(
     lines.push(`    const res_${idx} = await fetch(url_${idx}, {${methodLine}`);
     lines.push(`      headers: ${headersCode},`);
     lines.push(`      signal: AbortSignal.timeout(10000),`);
-    lines.push(`      next: { revalidate: ${revalidate} },`);
     lines.push(`    });`);
     lines.push(`    if (res_${idx}.ok) {`);
     lines.push(`      const json_${idx} = await res_${idx}.json();`);
-    lines.push(`      const items_${idx} = extractItems(json_${idx}${conf.itemsKey ? `, ${JSON.stringify(conf.itemsKey)}` : ''});`);
-    lines.push(`      cmsDatasets[${JSON.stringify(q.listId)}] = items_${idx};`);
-    lines.push(`      if (!cmsDatasets[${JSON.stringify(q.source)}]) {`);
-    lines.push(`        cmsDatasets[${JSON.stringify(q.source)}] = items_${idx};`);
-    lines.push(`      }`);
-    lines.push(`    } else {`);
-    lines.push(`      console.error('Failed to fetch CMS dataset for ${q.listId}: ' + res_${idx}.status);`);
+    lines.push(`      return extractItems(json_${idx}${conf.itemsKey ? `, ${JSON.stringify(conf.itemsKey)}` : ''});`);
     lines.push(`    }`);
+    lines.push(`    console.error('Failed to fetch CMS dataset for ${q.listId}: ' + res_${idx}.status);`);
     lines.push(`  } catch (err) {`);
     lines.push(`    console.error('Error fetching CMS dataset for ${q.listId}:', err);`);
     lines.push(`  }`);
+    lines.push(`  return [];`);
+    lines.push(`}`);
 
-    fetchLines.push(lines.join('\n'));
+    helperFunctions.push(lines.join('\n'));
+    fetchCallLines.push(`  const items_${idx} = await fetchCmsDataset_${idx}(routeParams);`);
+    fetchCallLines.push(`  cmsDatasets[${JSON.stringify(q.listId)}] = items_${idx};`);
+    fetchCallLines.push(`  if (!cmsDatasets[${JSON.stringify(q.source)}]) {`);
+    fetchCallLines.push(`    cmsDatasets[${JSON.stringify(q.source)}] = items_${idx};`);
+    fetchCallLines.push(`  }`);
   });
 
   let updated = serverCode;
+
+  if (!updated.includes('Suspense')) {
+    updated = `import { Suspense } from 'react';\n${updated}`;
+  }
+  if (needsCacheImports && !updated.includes('cacheLife')) {
+    updated = `import { cacheLife, cacheTag } from 'next/cache';\n${updated}`;
+  }
 
   let helpersToInsert = '';
   if (hasExpressions && !updated.includes('function evaluateParam')) {
@@ -1102,34 +1123,35 @@ export function orchestrateServerFetchForQueries(
   if (!updated.includes('function extractItems')) {
     helpersToInsert += `${extractItemsHelper}\n`;
   }
+  helpersToInsert += `${helperFunctions.join('\n\n')}\n\n`;
 
   const pageFnMatch = updated.match(/export\s+default\s+(async\s+)?function\s+Page\s*\(([^)]*)\)\s*\{/);
   if (!pageFnMatch) return updated;
 
   const fnSignature = pageFnMatch[0];
   const fnParams = pageFnMatch[2]?.trim() || '';
+  const pageParamSignature = fnParams
+    ? fnParams
+    : '{ params }: { params?: Promise<Record<string, string | string[]>> } = {}';
 
-  let newSignature = fnSignature;
-  if (!fnSignature.includes('async')) {
-    newSignature = newSignature.replace(/export\s+default\s+function/, 'export default async function');
-  }
-  if (!fnParams || fnParams === '') {
-    newSignature = newSignature.replace(
-      /Page\s*\(\s*\)/,
-      'Page({ params }: { params?: Promise<Record<string, string | string[]>> } = {})',
-    );
-  }
+  const routeParamsInit = updated.includes('routeParams')
+    ? ''
+    : updated.includes('await params')
+      ? '  const routeParams = (await params) as Record<string, any>;\n'
+      : '  const routeParams = (params ? await params : {}) as Record<string, any>;\n';
 
-  let routeParamsInit = '';
-  if (!updated.includes('routeParams')) {
-    if (updated.includes('await params')) {
-      routeParamsInit = '  const routeParams = (await params) as Record<string, any>;\n';
-    } else {
-      routeParamsInit = '  const routeParams = (params ? await params : {}) as Record<string, any>;\n';
-    }
-  }
+  const suspenseShell =
+    `export default function Page(${pageParamSignature}) {\n` +
+    `  return (\n` +
+    `    <Suspense fallback={null}>\n` +
+    `      <CmsPageContent params={params} />\n` +
+    `    </Suspense>\n` +
+    `  );\n` +
+    `}\n\n` +
+    `async function CmsPageContent({ params }: { params?: Promise<Record<string, string | string[]>> } = {}) {\n` +
+    `${routeParamsInit}${fetchCallLines.join('\n')}\n`;
 
-  updated = updated.replace(fnSignature, `${helpersToInsert}${newSignature}\n${routeParamsInit}${fetchLines.join('\n\n')}\n`);
+  updated = updated.replace(fnSignature, `${helpersToInsert}${suspenseShell}`);
 
   if (!updated.includes('cmsDatasets={cmsDatasets}')) {
     updated = updated.replace(/<PageClient(\s+[^>]*)?\/>/, (full, existingProps) => {
@@ -1155,6 +1177,11 @@ export function buildCmsIndexServerWrapper(
 ): string {
   const headersCode = serializeHeadersForCode(apiConfig.headers);
   const revalidate = apiConfig.cacheMaxAge ?? 14400;
+  const cacheLifeProfile = apiConfig.cacheLifeProfile;
+  const shouldCache = Boolean(cacheLifeProfile) || revalidate > 0;
+  const cacheLifeStmt = cacheLifeProfile
+    ? `cacheLife(${JSON.stringify(cacheLifeProfile)});`
+    : `cacheLife({ stale: ${Math.min(300, revalidate)}, revalidate: ${revalidate}, expire: ${Math.max(revalidate * 4, 86400)} });`;
   const defaultQuery = new URLSearchParams();
   if (apiConfig.defaultParams) {
     for (const [k, v] of Object.entries(apiConfig.defaultParams)) {
@@ -1182,14 +1209,20 @@ export function buildCmsIndexServerWrapper(
     }
   }
 
-  // Preserve custom imports (excluding PageClient and cms json imports)
+  // Preserve custom imports (excluding PageClient, cms json imports, and managed next/cache + Suspense imports)
   const customImports: string[] = [];
   if (existingServerCode) {
     const importRegex = /import\s+[^;]+from\s+['"][^'"]+['"];?/g;
     let m: RegExpExecArray | null;
     while ((m = importRegex.exec(existingServerCode)) !== null) {
       const imp = m[0].trim();
-      if (!imp.includes('./page.client') && !imp.includes('/cms/') && !customImports.includes(imp)) {
+      if (
+        !imp.includes('./page.client') &&
+        !imp.includes('/cms/') &&
+        !imp.includes('next/cache') &&
+        !/import\s*\{\s*Suspense\s*\}\s*from\s*['"]react['"]/.test(imp) &&
+        !customImports.includes(imp)
+      ) {
         customImports.push(imp);
       }
     }
@@ -1227,25 +1260,54 @@ export function buildCmsIndexServerWrapper(
   }
 
   const fnParamStr = paramsSignature ? paramsSignature : '';
-  const importsStr = customImports.length > 0 ? `\n${customImports.join('\n')}` : '';
+  const needsSuspense = Boolean(paramsSignature) || !shouldCache;
+  const managedImports: string[] = [];
+  if (needsSuspense) managedImports.push(`import { Suspense } from 'react';`);
+  if (shouldCache) managedImports.push(`import { cacheLife, cacheTag } from 'next/cache';`);
+  const allExtraImports = [...managedImports, ...customImports];
+  const importsStr = allExtraImports.length > 0 ? `\n${allExtraImports.join('\n')}` : '';
 
-  return `import PageClient from './page.client';${importsStr}
+  const cacheBlock = shouldCache
+    ? `  'use cache';\n  ${cacheLifeStmt}\n  cacheTag('cms', 'cms:${collectionSlug}');\n`
+    : '';
 
-${metadataBlock}
-
-export default async function Page(${fnParamStr}) {${routeParamsInit}
-  const res = await fetch(\`${fetchUrl}\`, {${methodLine}
+  const fetcherFn = `async function getCmsIndexItems() {
+${cacheBlock}  const res = await fetch(\`${fetchUrl}\`, {${methodLine}
     headers: ${headersCode},
     signal: AbortSignal.timeout(10000),
-    next: { revalidate: ${revalidate} },
   });
   if (!res.ok) {
     throw new Error(\`Failed to fetch CMS index for ${collectionSlug}: \${res.status} \${res.statusText}\`);
   }
   const json = await res.json();
-  const items = ${itemsExtract};
-  return ${returnJsx}
+  return ${itemsExtract};
+}`;
+
+  const pageExport = needsSuspense
+    ? `export default function Page(${fnParamStr}) {
+  return (
+    <Suspense fallback={null}>
+      <CmsIndexContent ${paramsSignature ? 'params={params} ' : ''}/>
+    </Suspense>
+  );
 }
+
+async function CmsIndexContent(${fnParamStr}) {${routeParamsInit}
+  const items = await getCmsIndexItems();
+  return ${returnJsx}
+}`
+    : `export default async function Page() {
+  const items = await getCmsIndexItems();
+  return ${returnJsx}
+}`;
+
+  return `import PageClient from './page.client';${importsStr}
+
+${metadataBlock}
+
+${fetcherFn}
+
+${pageExport}
 `;
 }
 
@@ -1397,6 +1459,8 @@ export function syncAffectedCmsPageWrappers(
         if (
           !imp.includes('./page.client') &&
           !imp.includes('next/navigation') &&
+          !imp.includes('next/cache') &&
+          !/import\s*\{\s*Suspense\s*\}\s*from\s*['"]react['"]/.test(imp) &&
           !imp.includes('/cms/') &&
           !customImports.includes(imp)
         ) {
