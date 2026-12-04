@@ -76,6 +76,25 @@ describe('getCmsSuggestionsForParam', () => {
       { value: 'ruka', name: 'На руці', source: 'placements' },
     ]);
   });
+
+  it('discovers route link suggestions when no dedicated CMS collection exists for a param', () => {
+    const files = new Map<string, string>([
+      [
+        'components/Navbar.tsx',
+        `<Link href="/gallery/women">Women</Link><Link href="/gallery/men">Men</Link><Link href={"/gallery/men/" + item.slug}>Item</Link>`,
+      ],
+    ]);
+    const suggestions = getCmsSuggestionsForParam(
+      'category',
+      new Map(),
+      'app/(main)/gallery/[category]/[place]/page.tsx',
+      files,
+    );
+    expect(suggestions).toEqual([
+      { value: 'women', name: '', source: 'routes' },
+      { value: 'men', name: '', source: 'routes' },
+    ]);
+  });
 });
 
 describe('getItemSlug', () => {

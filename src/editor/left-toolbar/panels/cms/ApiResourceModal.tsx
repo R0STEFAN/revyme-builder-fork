@@ -19,6 +19,7 @@ import {
   evaluateParamExpression,
   type ApiCollectionConfig,
   type ApiProvider,
+  type CacheLifeProfile,
   type CmsImageOptimizationConfig,
   type CmsImageTransformEngine,
 } from '@/code/project/cms-api-config';
@@ -34,6 +35,16 @@ interface ApiResourceModalProps {
   initialSlug?: string;
   onSaved: (slug: string) => void;
 }
+
+const CACHE_PROFILE_OPTIONS: { value: CacheLifeProfile | ''; label: string; hint: string }[] = [
+  { value: '', label: 'Custom (use ISR TTL)', hint: 'Uses the ISR TTL (seconds) value above' },
+  { value: 'seconds', label: 'seconds (1s / 1m)', hint: 'Client stale 30s • Auto-refresh every 1s • Max age 1m' },
+  { value: 'minutes', label: 'minutes (1m / 1h)', hint: 'Client stale 5m • Auto-refresh every 1m • Max age 1h' },
+  { value: 'hours', label: 'hours (1h / 1d)', hint: 'Client stale 5m • Auto-refresh every 1h • Max age 1d' },
+  { value: 'days', label: 'days (1d / 7d)', hint: 'Client stale 5m • Auto-refresh every 1d • Max age 7d' },
+  { value: 'weeks', label: 'weeks (7d / 30d)', hint: 'Client stale 5m • Auto-refresh every 7d • Max age 30d' },
+  { value: 'max', label: 'max (30d / 1y)', hint: 'Client stale 5m • Auto-refresh every 30d • Max age 1y' },
+];
 
 const PROVIDER_OPTIONS: { value: ApiProvider; label: string }[] = [
   { value: 'directus', label: 'Directus' },
@@ -247,6 +258,7 @@ export function ApiResourceModal({
   const [params, setParams] = useState<Array<{ key: string; value: string; isExpression?: boolean }>>([]);
   const [cacheMaxAge, setCacheMaxAge] = useState(14400);
   const [revalidateTtl, setRevalidateTtl] = useState<number | undefined>(undefined);
+  const [cacheLifeProfile, setCacheLifeProfile] = useState<CacheLifeProfile | ''>('');
   const [itemsKey, setItemsKey] = useState('');
 
   // Image optimization & CDN config
@@ -266,8 +278,10 @@ export function ApiResourceModal({
   } | null>(null);
   const [inferredSchema, setInferredSchema] = useState<CollectionSchema | null>(null);
 
-  // Initialize from initialSlug if editing
+  // Initialize from initialSlug if editing (always clearing stale testResult/schema across opens)
   useEffect(() => {
+    setTestResult(null);
+    setInferredSchema(null);
     if (isOpen && initialSlug) {
       const existing = getApiCollection(initialSlug);
       if (existing) {
@@ -278,6 +292,7 @@ export function ApiResourceModal({
         setUrl(existing.url);
         setCacheMaxAge(existing.cacheMaxAge ?? 14400);
         setRevalidateTtl(existing.revalidateTtl);
+        setCacheLifeProfile(existing.cacheLifeProfile ?? '');
         setItemsKey(existing.itemsKey ?? '');
         setHeaders(
           Object.entries(existing.headers).map(([k, v]) => ({ key: k, value: v }))
@@ -309,6 +324,7 @@ export function ApiResourceModal({
       setUrl('');
       setCacheMaxAge(14400);
       setRevalidateTtl(undefined);
+      setCacheLifeProfile('');
       setItemsKey('');
       setHeaders([{ key: 'Content-Type', value: 'application/json' }]);
       setParams([]);
@@ -318,8 +334,6 @@ export function ApiResourceModal({
       setImageFormat('webp');
       setCloudflareZoneUrl('');
       setCustomPattern('');
-      setTestResult(null);
-      setInferredSchema(null);
     }
   }, [isOpen, initialSlug]);
 
@@ -332,6 +346,10 @@ export function ApiResourceModal({
 
   // Smart URL parser: if user pastes URL with query params
   const handleUrlChange = (rawUrl: string) => {
+    if (rawUrl !== url) {
+      setTestResult(null);
+      setInferredSchema(null);
+    }
     setUrl(rawUrl);
     if (rawUrl) {
       try {
@@ -559,6 +577,7 @@ export function ApiResourceModal({
       defaultQueryParams: defaultQueryParamsList.length > 0 ? defaultQueryParamsList : undefined,
       cacheMaxAge,
       revalidateTtl: revalidateTtl || undefined,
+      cacheLifeProfile: cacheLifeProfile || undefined,
       imageOptimization,
       itemsKey: itemsKey || undefined,
     };
@@ -669,6 +688,64 @@ export function ApiResourceModal({
                 placeholder="e.g. data or results"
                 text
               />
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <div className="flex gap-2 items-end">
+              <div className="w-[185px] flex flex-col gap-1">
+                <label className="text-[10px] font-bold uppercase text-[var(--text-disabled)]">Cache Profile</label>
+                <ToolSelect
+                  value={cacheLifeProfile}
+                  onChange={v => setCacheLifeProfile(v as CacheLifeProfile | '')}
+                  options={CACHE_PROFILE_OPTIONS.map(o => ({ value: o.value, label: o.label }))}
+                />
+              </div>
+              <div className="flex-1 flex flex-col gap-1 min-w-0">
+                <span className="text-[10px] font-bold uppercase text-[var(--text-disabled)]">
+                  On-demand Webhook (click to copy)
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                  <button
+                    type="button"
+                    title="Copy webhook endpoint path"
+                    onClick={() => {
+                      navigator.clipboard?.writeText('/api/revalidate');
+                      toast.success('Copied: /api/revalidate');
+                    }}
+                    className="px-1.5 py-0.5 rounded border border-[var(--border-light)] bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)] cursor-pointer font-mono transition-colors"
+                  >
+                    POST /api/revalidate
+                  </button>
+                  <button
+                    type="button"
+                    title="Copy webhook JSON body"
+                    onClick={() => {
+                      const payload = JSON.stringify({ collection: slug || 'posts', immediate: true });
+                      navigator.clipboard?.writeText(payload);
+                      toast.success(`Copied payload: ${payload}`);
+                    }}
+                    className="px-1.5 py-0.5 rounded border border-[var(--border-light)] bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)] cursor-pointer font-mono truncate max-w-full transition-colors"
+                  >
+                    {`{ "collection": "${slug || 'posts'}", "immediate": true }`}
+                  </button>
+                  <button
+                    type="button"
+                    title="Copy secret header name (matches REVALIDATION_SECRET env)"
+                    onClick={() => {
+                      navigator.clipboard?.writeText('x-revalidate-secret');
+                      toast.success('Copied header: x-revalidate-secret (env REVALIDATION_SECRET)');
+                    }}
+                    className="px-1.5 py-0.5 rounded border border-[var(--border-light)] bg-[var(--bg-secondary)] text-[var(--text-disabled)] hover:border-[var(--accent)] hover:text-[var(--text-primary)] cursor-pointer font-mono transition-colors"
+                  >
+                    Header: x-revalidate-secret
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div className="text-[10px] text-[var(--text-disabled)]">
+              {CACHE_PROFILE_OPTIONS.find(o => o.value === cacheLifeProfile)?.hint}
+              {' • '}Auth: <code className="text-[var(--text-secondary)]">REVALIDATION_SECRET</code> (default <code className="text-[var(--text-secondary)]">revyme-revalidate-token</code>).
             </div>
           </div>
 

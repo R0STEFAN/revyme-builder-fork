@@ -228,6 +228,8 @@ export interface ParamSuggestion {
 export function getCmsSuggestionsForParam(
   param: string,
   allData: Map<string, any[]>,
+  activeFilePath?: string,
+  projectFiles?: Map<string, string> | Record<string, string>,
 ): ParamSuggestion[] {
   const candidateSlugs = [
     param,
@@ -254,6 +256,70 @@ export function getCmsSuggestionsForParam(
           name: name && name !== val ? name : '',
           source: cs,
         });
+      }
+    }
+  }
+
+  // Fallback 1: scan item properties on existing collections when no dedicated collection matches `param`
+  if (suggestions.length === 0) {
+    for (const [colSlug, items] of allData) {
+      if (!Array.isArray(items)) continue;
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue;
+        const rawVal = item[param] ?? item[param + 's'] ?? (param === 'category' ? item.categories : undefined);
+        if (typeof rawVal === 'string' && rawVal.trim()) {
+          const val = rawVal.trim();
+          if (!seen.has(val.toLowerCase())) {
+            seen.add(val.toLowerCase());
+            suggestions.push({ value: val, name: '', source: colSlug });
+          }
+        } else if (rawVal && typeof rawVal === 'object' && !Array.isArray(rawVal)) {
+          const val = String(rawVal.slug ?? rawVal._slug ?? rawVal.id ?? rawVal._id ?? '').trim();
+          if (val && !seen.has(val.toLowerCase())) {
+            seen.add(val.toLowerCase());
+            const name = String(rawVal.name ?? rawVal.title ?? '').trim();
+            suggestions.push({ value: val, name: name && name !== val ? name : '', source: colSlug });
+          }
+        }
+      }
+    }
+  }
+
+  // Fallback 2: extract matching segments from static hrefs / route links in project files (e.g. /gallery/men, /gallery/women)
+  if (activeFilePath && projectFiles) {
+    const cleanRoute = activeFilePath
+      .replace(/^app\//, '')
+      .replace(/\/?\([^)]+\)\/?/g, '/')
+      .replace(/\/page\.(?:tsx|jsx|ts|js)$/, '');
+    const routeSegments = cleanRoute.split('/').filter(Boolean);
+    const paramIndex = routeSegments.findIndex((seg) => seg === `[${param}]` || seg === `[...${param}]`);
+    if (paramIndex !== -1) {
+      const entries =
+        projectFiles instanceof Map ? Array.from(projectFiles.entries()) : Object.entries(projectFiles);
+      const hrefRe = /(?:href\s*=\s*[{"'`]+|router\.push\s*\(\s*['"`]|["'`])(\/[a-zA-Z0-9_./-]+)(?:["'`])/g;
+      for (const [fPath, content] of entries) {
+        if (!content || !/\.(tsx|jsx|ts|js)$/.test(fPath)) continue;
+        let m: RegExpExecArray | null;
+        while ((m = hrefRe.exec(content)) !== null) {
+          const urlPath = m[1];
+          if (!urlPath || urlPath.startsWith('/api/') || urlPath.startsWith('/uploads/')) continue;
+          const urlParts = urlPath.replace(/^\/+/, '').split('/').filter(Boolean);
+          if (urlParts.length <= paramIndex) continue;
+          let prefixMatches = true;
+          for (let i = 0; i < paramIndex; i++) {
+            const rSeg = routeSegments[i];
+            if (/^\[/.test(rSeg)) continue;
+            if (rSeg !== urlParts[i]) {
+              prefixMatches = false;
+              break;
+            }
+          }
+          if (!prefixMatches) continue;
+          const candidate = urlParts[paramIndex];
+          if (!candidate || candidate.startsWith('[') || seen.has(candidate.toLowerCase())) continue;
+          seen.add(candidate.toLowerCase());
+          suggestions.push({ value: candidate, name: '', source: 'routes' });
+        }
       }
     }
   }

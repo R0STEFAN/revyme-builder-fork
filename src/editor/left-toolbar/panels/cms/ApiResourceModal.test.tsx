@@ -260,4 +260,84 @@ describe('ApiResourceModal', () => {
       { key: 'lang_filter', value: "({en: 'en-US', uk: 'uk-UA'})[params.lang]", isExpression: true },
     ]);
   });
+
+  it('copies webhook endpoint, JSON payload, and secret header on click', () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    render(<ApiResourceModal isOpen={true} onClose={vi.fn()} onSaved={vi.fn()} />);
+
+    const slugInput = screen.getByPlaceholderText('e.g. tattoos');
+    fireEvent.change(slugInput, { target: { value: 'tattoos' } });
+    fireEvent.blur(slugInput);
+
+    fireEvent.click(screen.getByTitle('Copy webhook endpoint path'));
+    expect(writeText).toHaveBeenCalledWith('/api/revalidate');
+
+    fireEvent.click(screen.getByTitle('Copy webhook JSON body'));
+    expect(writeText).toHaveBeenCalledWith('{"collection":"tattoos","immediate":true}');
+
+    fireEvent.click(screen.getByTitle(/Copy secret header name/i));
+    expect(writeText).toHaveBeenCalledWith('x-revalidate-secret');
+  });
+
+  it('clears previous testResult when opening a different existing collection so saving does not overwrite its cms/<slug>.json', async () => {
+    fsStore.set(
+      '_meta/cms-api-config.json',
+      JSON.stringify({
+        mode: 'api',
+        apiCollections: {
+          tattoos: {
+            slug: 'tattoos',
+            name: 'Tattoos',
+            provider: 'directus',
+            url: 'https://api.example.com/items/tattoos',
+            method: 'GET',
+            headers: {},
+            itemsKey: 'data',
+          },
+          placements: {
+            slug: 'placements',
+            name: 'Placements',
+            provider: 'directus',
+            url: 'https://api.example.com/items/placements',
+            method: 'GET',
+            headers: {},
+            itemsKey: 'data',
+          },
+        },
+      }),
+    );
+    fsStore.set('cms/placements.json', JSON.stringify([{ id: 1, slug: 'ruka', name: 'Hand' }]));
+
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        data: [{ id: 95, slug: 'dragon-tattoo', title: 'Dragon Tattoo' }],
+      }),
+    });
+
+    const onClose = vi.fn();
+    const onSaved = vi.fn();
+    const { rerender } = render(
+      <ApiResourceModal isOpen={true} initialSlug="tattoos" onClose={onClose} onSaved={onSaved} />,
+    );
+
+    // Run Test Connection on tattoos
+    fireEvent.click(screen.getByRole('button', { name: /load data \/ test connection/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Loaded 1 items/i)).toBeTruthy();
+    });
+
+    // Reopen modal for placements without running Test Connection and click Save
+    rerender(<ApiResourceModal isOpen={false} initialSlug="tattoos" onClose={onClose} onSaved={onSaved} />);
+    rerender(<ApiResourceModal isOpen={true} initialSlug="placements" onClose={onClose} onSaved={onSaved} />);
+    fireEvent.click(screen.getByRole('button', { name: /save api collection/i }));
+
+    const placementsData = JSON.parse(fsStore.get('cms/placements.json')!);
+    expect(placementsData).toEqual([{ id: 1, slug: 'ruka', name: 'Hand' }]);
+  });
 });

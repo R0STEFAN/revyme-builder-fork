@@ -394,6 +394,17 @@ function ApiCollectionListView({
                 menuItems={menuItems}
                 right={
                   <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      title="Refresh Data & Schema"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleRefreshData(slug);
+                      }}
+                      className="p-0.5 rounded text-[var(--text-disabled)] hover:text-[var(--text-primary)] hover:bg-white/10 transition-colors cursor-pointer"
+                    >
+                      ↻
+                    </button>
                     <span className="px-1 py-0.5 rounded bg-[var(--chip-bg,rgba(255,255,255,0.06))] text-[9px] uppercase font-mono text-[var(--accent)]">
                       {col?.provider || 'rest'}
                     </span>

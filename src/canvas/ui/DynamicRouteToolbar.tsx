@@ -85,13 +85,24 @@ function RouteParamCombobox({ param, value, onChange, onCommit }: RouteParamComb
   const panelRef = useRef<HTMLDivElement>(null);
   const [rect, setRect] = useState<{ top: number; left: number; width: number } | null>(null);
 
+  const activeFilePath = useAtomValue(activeFilePathAtom);
   const allCmsData = useAtomValue(collectionDataAtom);
   const historyMap = useAtomValue(routeParamHistoryAtom);
   const recordHistory = useSetAtom(recordRouteParamHistoryAtom);
   const removeHistory = useSetAtom(removeRouteParamHistoryAtom);
 
   const history = historyMap[param] || [];
-  const cmsSuggestions = getCmsSuggestionsForParam(param, allCmsData);
+  const cmsSuggestions = (() => {
+    if (!open) return [];
+    const routeFiles: Record<string, string> = {};
+    for (const f of projectFS.listFiles()) {
+      if (/^(app|components)\/.*\.(tsx|jsx)$/.test(f)) {
+        const content = projectFS.readFile(f);
+        if (content) routeFiles[f] = content;
+      }
+    }
+    return getCmsSuggestionsForParam(param, allCmsData, activeFilePath, routeFiles);
+  })();
 
   // Sync internal query with prop when not focused/open
   useEffect(() => {
@@ -309,7 +320,9 @@ function RouteParamCombobox({ param, value, onChange, onCommit }: RouteParamComb
                 <div>
                   <div className="flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-[var(--text-tertiary)] uppercase tracking-wider mt-1 border-t border-[var(--border-light)]/40 pt-1.5">
                     <DatabaseIcon />
-                    <span>Collection ({filteredCms[0]?.source})</span>
+                    <span>
+                      {filteredCms[0]?.source === 'routes' ? 'Route Links' : `Collection (${filteredCms[0]?.source})`}
+                    </span>
                   </div>
                   {filteredCms.map((item, idx) => {
                     const itemIdx = filteredHistory.length + idx;
