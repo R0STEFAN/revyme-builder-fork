@@ -121,17 +121,26 @@ export function resolveTiming(t: TransitionConfig): { easing: string; duration: 
 
 // ─── Full CSS builder (§5.1) ─────────────────────────────────────────────────
 
+function isSideStatic(s?: SideConfig): boolean {
+  if (!s) return true;
+  return (s.opacity == null || s.opacity >= 1) && !s.mask && sideToTransform(s) === 'none';
+}
+
 /** Build the complete `<style>` body for one navigation's transition. Either
  *  side may be omitted (that side just sits, no animation). */
 export function buildViewTransitionCSS(exit?: SideConfig, enter?: SideConfig): string {
+  const enterOnTop = Boolean(enter && isSideStatic(exit));
+  const exitZ = enterOnTop ? 1 : 2;
+  const enterZ = enterOnTop ? 2 : 1;
+
   const lines: string[] = [];
   lines.push('@media (prefers-reduced-motion: reduce) {');
   lines.push('  .revyme-pt-exit, .revyme-pt-enter { animation-duration: 0s !important; animation-delay: 0s !important; }');
   lines.push('}');
   lines.push('[data-revyme-pt-stage] { position: relative; width: 100%; isolation: isolate; }');
   lines.push('[data-revyme-pt-stage].revyme-pt-animating { overflow: clip; }');
-  lines.push('.revyme-pt-exit { position: absolute; top: 0; left: 0; width: 100%; pointer-events: none; z-index: 2; mix-blend-mode: normal; will-change: transform, opacity; backface-visibility: hidden; transform: translateZ(0); }');
-  lines.push('.revyme-pt-enter { width: 100%; position: relative; z-index: 1; mix-blend-mode: normal; will-change: transform, opacity; backface-visibility: hidden; transform: translateZ(0); }');
+  lines.push(`.revyme-pt-exit { position: absolute; top: 0; left: 0; width: 100%; pointer-events: none; z-index: ${exitZ}; mix-blend-mode: normal; will-change: transform, opacity; backface-visibility: hidden; transform: translateZ(0); }`);
+  lines.push(`.revyme-pt-enter { width: 100%; position: relative; z-index: ${enterZ}; mix-blend-mode: normal; will-change: transform, opacity; backface-visibility: hidden; transform: translateZ(0); }`);
 
   if (exit) {
     const t = resolveTiming(exit.transition);

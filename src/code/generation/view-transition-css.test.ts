@@ -100,6 +100,20 @@ describe('view-transition-css: buildViewTransitionCSS', () => {
     expect(css).toContain('from { opacity: 1; transform: none; clip-path: circle(0% at 50% 50%);');
     expect(css).toContain('to { opacity: 1; transform: none; clip-path: circle(150% at 50% 50%);');
   });
+  it('places enter above stationary exit for slide and wipe presets, and exit above for crossfade/fade-out-in', () => {
+    for (const preset of ['slide-left', 'slide-right', 'slide-up', 'slide-down', 'wipe-left', 'wipe-up', 'wipe-right', 'wipe-down']) {
+      const { exit, enter } = applyPreset(preset);
+      const css = buildViewTransitionCSS(exit, enter);
+      expect(css).toMatch(/\.revyme-pt-exit\s*\{[^}]*z-index:\s*1;/);
+      expect(css).toMatch(/\.revyme-pt-enter\s*\{[^}]*z-index:\s*2;/);
+    }
+    for (const preset of ['crossfade', 'fade-out-in', 'push-left', 'push-right', 'push-up', 'push-down']) {
+      const { exit, enter } = applyPreset(preset);
+      const css = buildViewTransitionCSS(exit, enter);
+      expect(css).toMatch(/\.revyme-pt-exit\s*\{[^}]*z-index:\s*2;/);
+      expect(css).toMatch(/\.revyme-pt-enter\s*\{[^}]*z-index:\s*1;/);
+    }
+  });
 });
 
 describe('view-transition-css: PRESETS', () => {

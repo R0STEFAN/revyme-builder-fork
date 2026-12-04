@@ -7,7 +7,7 @@ import {
   pageEffectsDataPath,
   pageTransitionsPath,
 } from './page-transitions-gen';
-import { buildViewTransitionCSS } from './view-transition-css';
+import { buildViewTransitionCSS, PRESETS, applyPreset } from './view-transition-css';
 import { createDefaultSide } from '../project/page-effects-config';
 
 const parsesTsx = (code: string) =>
@@ -85,10 +85,10 @@ describe('page-transitions-gen: generated source files', () => {
     expect(PAGE_TRANSITIONS_SOURCE).toContain('imageSrcset');
     expect(PAGE_TRANSITIONS_SOURCE).toContain('addEventListener(\'click\', onClick, true)'); // capture phase
   });
-  it('the runtime helpers module is valid TS with @rt-v7 marker', () => {
+  it('the runtime helpers module is valid TS with @rt-v8 marker', () => {
     parsesTs(PAGE_EFFECTS_RUNTIME_SOURCE);
-    expect(PAGE_EFFECTS_RUNTIME_SOURCE).toContain('@rt-v7');
-    expect(PAGE_TRANSITIONS_SOURCE).toContain('@rt-v10');
+    expect(PAGE_EFFECTS_RUNTIME_SOURCE).toContain('@rt-v8');
+    expect(PAGE_TRANSITIONS_SOURCE).toContain('@rt-v11');
   });
   it('path helpers sit next to the LayoutClient', () => {
     expect(pageEffectsDataPath('app/(Body)/LayoutClient.tsx')).toBe('app/(Body)/page-effects.ts');
@@ -117,4 +117,10 @@ describe('page-transitions-gen: deployed runtime matches the editor builder (no 
       expect(rt.buildViewTransitionCSS(exit as any, enter as any)).toBe(buildViewTransitionCSS(exit as any, enter as any));
     });
   });
+  for (const presetName of Object.keys(PRESETS)) {
+    it(`preset "${presetName}": deployed CSS === editor CSS`, () => {
+      const { exit, enter } = applyPreset(presetName);
+      expect(rt.buildViewTransitionCSS(exit as any, enter as any)).toBe(buildViewTransitionCSS(exit as any, enter as any));
+    });
+  }
 });

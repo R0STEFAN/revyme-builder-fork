@@ -281,11 +281,11 @@ function createPageTransitionScaffoldChanges(
   addChangedFile(snapshot, layoutClientPath, injectedLayout, changes);
 
   const currentRuntime = snapshot.files.get(runtimePath);
-  if (!currentRuntime || !currentRuntime.includes('@rt-v7')) {
+  if (!currentRuntime || !currentRuntime.includes('@rt-v8')) {
     addChangedFile(snapshot, runtimePath, PAGE_EFFECTS_RUNTIME_SOURCE, changes);
   }
   const currentTransitions = snapshot.files.get(transitionsPath);
-  if (!currentTransitions || !currentTransitions.includes('@rt-v9')) {
+  if (!currentTransitions || !currentTransitions.includes('@rt-v11')) {
     addChangedFile(snapshot, transitionsPath, PAGE_TRANSITIONS_SOURCE, changes);
   }
 }
