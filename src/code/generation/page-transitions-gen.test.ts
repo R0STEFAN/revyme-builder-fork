@@ -79,6 +79,10 @@ describe('page-transitions-gen: generated source files', () => {
     expect(PAGE_TRANSITIONS_SOURCE).toContain('data-revyme-pt-stage');
     expect(PAGE_TRANSITIONS_SOURCE).toContain('revyme-pt-enter');
     expect(PAGE_TRANSITIONS_SOURCE).toContain('revyme-pt-exit');
+    expect(PAGE_TRANSITIONS_SOURCE).toContain('ResizeObserver');
+    expect(PAGE_TRANSITIONS_SOURCE).toContain('isEnterReady');
+    expect(PAGE_TRANSITIONS_SOURCE).toContain('preloadAnchorImages');
+    expect(PAGE_TRANSITIONS_SOURCE).toContain('imageSrcset');
     expect(PAGE_TRANSITIONS_SOURCE).toContain('addEventListener(\'click\', onClick, true)'); // capture phase
   });
   it('the runtime helpers module is valid TS with @rt-v7 marker', () => {

@@ -204,13 +204,21 @@ import { usePathname, useRouter } from 'next/navigation';
 import { PAGE_EFFECTS } from './page-effects';
 import { resolvePageEffect, buildViewTransitionCSS, resolveTiming } from './page-effects-runtime';
 
-export function PageTransitions({ children }: { children: React.ReactNode }) {
+function PageTransitionsPathnameSync({ onPathname }: { onPathname: (p: string) => void }) {
   const pathname = usePathname();
+  React.useLayoutEffect(() => {
+    onPathname(pathname || '/');
+  }, [pathname, onPathname]);
+  return null;
+}
+
+export function PageTransitions({ children }: { children: React.ReactNode }) {
+  const [pathname, setPathname] = React.useState('');
   const router = useRouter();
   const stageRef = React.useRef<HTMLDivElement | null>(null);
   const exitContainerRef = React.useRef<HTMLDivElement | null>(null);
   const activeAnimationRef = React.useRef<Animation | null>(null);
-  const prevPathnameRef = React.useRef(pathname);
+  const prevPathnameRef = React.useRef<string | null>(null);
   const pendingEffectRef = React.useRef<any>(null);
 
   // Expose router to window for overlays and global intent prefetching
@@ -243,8 +251,38 @@ export function PageTransitions({ children }: { children: React.ReactNode }) {
     return (a.getAttribute('data-prefetch') as any) || 'auto';
   }
 
+  const preloadedImgsRef = React.useRef<Set<string>>(new Set());
+
+  function preloadAnchorImages(a: HTMLAnchorElement | null) {
+    if (!a || typeof document === 'undefined' || !document.head) return;
+    const imgs = a.querySelectorAll('img');
+    for (let i = 0; i < imgs.length; i++) {
+      const img = imgs[i];
+      const srcset = img.getAttribute('srcset') || '';
+      const src = img.getAttribute('src') || img.currentSrc || '';
+      if (!srcset && (!src || src.startsWith('data:'))) continue;
+      const key = srcset ? 'srcset:' + srcset : 'src:' + src;
+      if (preloadedImgsRef.current.has(key)) continue;
+      preloadedImgsRef.current.add(key);
+      try {
+        const link = document.createElement('link');
+        link.rel = 'preload';
+        link.as = 'image';
+        (link as any).fetchPriority = 'low';
+        if (srcset) {
+          link.imageSrcset = srcset;
+          link.imageSizes = '100vw';
+        } else {
+          link.href = src;
+        }
+        document.head.appendChild(link);
+      } catch {}
+    }
+  }
+
   // Centralized intent prefetching for desktop (hover with dwell debounce) and mobile (touch down)
   React.useEffect(() => {
+    if (typeof window !== 'undefined' && (window as any).__revyme_prefetch_installed) return;
     let hoverTimer: any = null;
 
     function getValidAnchor(target: EventTarget | null): { a: HTMLAnchorElement; href: string; mode: string } | null {
@@ -266,6 +304,8 @@ export function PageTransitions({ children }: { children: React.ReactNode }) {
       if (hoverTimer) clearTimeout(hoverTimer);
       hoverTimer = setTimeout(() => {
         try { (router.prefetch as any)(item.href, { kind: 'full' }); } catch {}
+        preloadAnchorImages(item.a);
+        (window as any).__revymePreloadForHref?.(item.href);
       }, 35);
     }
 
@@ -280,12 +320,16 @@ export function PageTransitions({ children }: { children: React.ReactNode }) {
       const item = getValidAnchor(e.target);
       if (!item) return;
       try { (router.prefetch as any)(item.href, { kind: 'full' }); } catch {}
+      preloadAnchorImages(item.a);
+      (window as any).__revymePreloadForHref?.(item.href);
     }
 
     function onFocusIn(e: FocusEvent) {
       const item = getValidAnchor(e.target);
       if (!item) return;
       try { (router.prefetch as any)(item.href, { kind: 'full' }); } catch {}
+      preloadAnchorImages(item.a);
+      (window as any).__revymePreloadForHref?.(item.href);
     }
 
     document.addEventListener('pointerover', onPointerOver, { capture: true, passive: true });
@@ -305,6 +349,7 @@ export function PageTransitions({ children }: { children: React.ReactNode }) {
   // Viewport prefetching observer: eagerly prefetches links whose effective mode is 'viewport' on current screen width
   React.useEffect(() => {
     if (typeof window === 'undefined' || !('IntersectionObserver' in window)) return;
+    if ((window as any).__revyme_prefetch_installed) return;
     const prefetched = new Set<string>();
 
     const observer = new IntersectionObserver((entries) => {
@@ -317,6 +362,8 @@ export function PageTransitions({ children }: { children: React.ReactNode }) {
         if (href && !prefetched.has(href)) {
           prefetched.add(href);
           try { (router.prefetch as any)(href, { kind: 'full' }); } catch {}
+          preloadAnchorImages(a);
+          (window as any).__revymePreloadForHref?.(href);
         }
       }
     }, { rootMargin: '200px 0px' });
@@ -348,6 +395,11 @@ export function PageTransitions({ children }: { children: React.ReactNode }) {
   }, [router, pathname]);
 
   React.useLayoutEffect(() => {
+    if (!pathname) return;
+    if (prevPathnameRef.current === null) {
+      prevPathnameRef.current = pathname;
+      return;
+    }
     if (prevPathnameRef.current === pathname) return;
     const eff = pendingEffectRef.current;
     pendingEffectRef.current = null;
@@ -375,67 +427,64 @@ export function PageTransitions({ children }: { children: React.ReactNode }) {
     ) * 1000;
 
     const startHeight = parseFloat(stage.style.height) || stage.offsetHeight;
-    const targetHeight = enterEl ? enterEl.offsetHeight : startHeight;
-
     const timing = resolveTiming(eff.enter?.transition || eff.exit?.transition || { duration: 0.4 });
     const animDuration = (timing.duration != null ? timing.duration : 0.4) * 1000;
     const animDelay = (timing.delay || 0) * 1000;
 
-    // Smoothly animate stage height so Footer glides seamlessly instead of snapping
-    if (enterEl && targetHeight > 0 && Math.abs(startHeight - targetHeight) > 1 && typeof stage.animate === 'function') {
+    let cancelled = false;
+    let started = false;
+    let rafId = 0;
+    let timer: any = null;
+    let waitTimeout: any = null;
+    let resizeObs: ResizeObserver | null = null;
+    let mutObs: MutationObserver | null = null;
+    let currentEndMs = 0;
+
+    const animateHeightTo = (targetH: number, dur: number, delay: number) => {
+      if (targetH <= 0) return;
+      const fromH = parseFloat(stage.style.height) || stage.offsetHeight || startHeight;
+      if (Math.abs(fromH - targetH) <= 1) return;
+      if (typeof stage.animate !== 'function') {
+        stage.style.height = targetH + 'px';
+        return;
+      }
+      const computedH = parseFloat(getComputedStyle(stage).height) || fromH;
       try {
         if (activeAnimationRef.current) {
           activeAnimationRef.current.cancel();
           activeAnimationRef.current = null;
         }
-        const anim = stage.animate(
-          [
-            { height: startHeight + 'px' },
-            { height: targetHeight + 'px' }
-          ],
+        stage.style.height = computedH + 'px';
+        activeAnimationRef.current = stage.animate(
+          [{ height: computedH + 'px' }, { height: targetH + 'px' }],
           {
-            duration: animDuration,
-            delay: animDelay,
+            duration: Math.max(120, dur),
+            delay,
             easing: timing.easing || 'cubic-bezier(0.42, 0, 0.58, 1)',
-            fill: 'forwards'
+            fill: 'forwards',
           }
         );
-        activeAnimationRef.current = anim;
       } catch {
         try {
-          const anim = stage.animate(
-            [
-              { height: startHeight + 'px' },
-              { height: targetHeight + 'px' }
-            ],
+          activeAnimationRef.current = stage.animate(
+            [{ height: computedH + 'px' }, { height: targetH + 'px' }],
             {
-              duration: animDuration,
-              delay: animDelay,
+              duration: Math.max(120, dur),
+              delay,
               easing: 'ease-in-out',
-              fill: 'forwards'
+              fill: 'forwards',
             }
           );
-          activeAnimationRef.current = anim;
         } catch {
-          stage.style.height = targetHeight + 'px';
+          stage.style.height = targetH + 'px';
         }
       }
-    }
+    };
 
-    // Start transition animations via RAF so the browser paints the newly mounted page
-    // offscreen cleanly without dropping the initial frame
-    const rafId = requestAnimationFrame(() => {
-      if (enterEl) {
-        enterEl.style.visibility = '';
-        enterEl.classList.add('revyme-pt-entering');
-      }
-      if (exitEl) {
-        exitEl.classList.add('revyme-pt-exiting');
-      }
-    });
-
-    const totalDuration = Math.max(duration, animDuration + animDelay) + 50;
-    const timer = setTimeout(() => {
+    const finish = () => {
+      if (cancelled) return;
+      if (resizeObs) { resizeObs.disconnect(); resizeObs = null; }
+      if (mutObs) { mutObs.disconnect(); mutObs = null; }
       if (activeAnimationRef.current) {
         activeAnimationRef.current.cancel();
         activeAnimationRef.current = null;
@@ -450,11 +499,88 @@ export function PageTransitions({ children }: { children: React.ReactNode }) {
       if (exitEl) exitEl.classList.remove('revyme-pt-exiting');
       const styleEl = document.getElementById('revyme-vt-active');
       if (styleEl) styleEl.remove();
-    }, totalDuration);
+    };
+
+    const scheduleFinish = (waitMs: number) => {
+      const nextEnd = Date.now() + waitMs;
+      if (nextEnd <= currentEndMs && timer) return;
+      currentEndMs = nextEnd;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(finish, waitMs);
+    };
+
+    const startTransitionNow = () => {
+      if (cancelled || started) return;
+      started = true;
+      if (resizeObs) { resizeObs.disconnect(); resizeObs = null; }
+      if (mutObs) { mutObs.disconnect(); mutObs = null; }
+      if (waitTimeout) { clearTimeout(waitTimeout); waitTimeout = null; }
+
+      const initialTarget = enterEl ? enterEl.offsetHeight : startHeight;
+      animateHeightTo(initialTarget, animDuration, animDelay);
+
+      // Start transition animations via RAF so the browser paints the newly mounted page
+      // offscreen cleanly without dropping the initial frame
+      rafId = requestAnimationFrame(() => {
+        if (cancelled) return;
+        if (enterEl) {
+          enterEl.style.visibility = '';
+          enterEl.classList.add('revyme-pt-entering');
+        }
+        if (exitEl) {
+          exitEl.classList.add('revyme-pt-exiting');
+        }
+      });
+
+      const totalDuration = Math.max(duration, animDuration + animDelay) + 50;
+      scheduleFinish(totalDuration);
+
+      // Re-target height smoothly if streamed Suspense / CMS items expand enterEl during the transition
+      if (enterEl && typeof ResizeObserver !== 'undefined') {
+        let lastTarget = initialTarget;
+        resizeObs = new ResizeObserver(() => {
+          if (cancelled || !enterEl) return;
+          const nextH = enterEl.offsetHeight;
+          if (nextH > 2 && Math.abs(nextH - lastTarget) > 2) {
+            lastTarget = nextH;
+            const remaining = Math.max(180, currentEndMs - Date.now());
+            animateHeightTo(nextH, remaining, 0);
+            scheduleFinish(remaining + 40);
+          }
+        });
+        resizeObs.observe(enterEl);
+      }
+    };
+
+    const isEnterReady = () => !!enterEl && enterEl.offsetHeight > 2;
+    if (isEnterReady()) {
+      startTransitionNow();
+    } else if (enterEl) {
+      // Wait for Suspense streaming content before collapsing height to 0px and jumping footer
+      if (typeof ResizeObserver !== 'undefined') {
+        resizeObs = new ResizeObserver(() => {
+          if (isEnterReady()) startTransitionNow();
+        });
+        resizeObs.observe(enterEl);
+      }
+      if (typeof MutationObserver !== 'undefined') {
+        mutObs = new MutationObserver(() => {
+          if (isEnterReady()) startTransitionNow();
+        });
+        mutObs.observe(enterEl, { childList: true, subtree: true });
+      }
+      waitTimeout = setTimeout(() => startTransitionNow(), 1500);
+    } else {
+      startTransitionNow();
+    }
 
     return () => {
+      cancelled = true;
       cancelAnimationFrame(rafId);
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
+      if (waitTimeout) clearTimeout(waitTimeout);
+      if (resizeObs) resizeObs.disconnect();
+      if (mutObs) mutObs.disconnect();
       if (activeAnimationRef.current) {
         activeAnimationRef.current.cancel();
         activeAnimationRef.current = null;
@@ -543,16 +669,21 @@ export function PageTransitions({ children }: { children: React.ReactNode }) {
   }, [router]);
 
   return (
-    <div
-      ref={stageRef}
-      data-revyme-pt-stage=""
-      style={{ position: 'relative', width: '100%' }}
-    >
-      <div ref={exitContainerRef} aria-hidden="true" />
-      <div className="revyme-pt-enter" style={{ width: '100%' }}>
-        {children}
+    <>
+      <React.Suspense fallback={null}>
+        <PageTransitionsPathnameSync onPathname={setPathname} />
+      </React.Suspense>
+      <div
+        ref={stageRef}
+        data-revyme-pt-stage=""
+        style={{ position: 'relative', width: '100%' }}
+      >
+        <div ref={exitContainerRef} aria-hidden="true" />
+        <div className="revyme-pt-enter" style={{ width: '100%' }}>
+          {children}
+        </div>
       </div>
-    </div>
+    </>
   );
 }
 `;

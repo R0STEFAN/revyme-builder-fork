@@ -78,7 +78,9 @@ describe('Source Export Cleanliness & Remote Query Relay', () => {
       };
 
       const code = buildCmsQueryRouteHandler(apiConfigs);
-      expect(code).toContain("export const dynamic = 'force-dynamic';");
+      expect(code).not.toContain("export const dynamic = 'force-dynamic';");
+      expect(code).toContain("'use cache';");
+      expect(code).toContain("cacheTag('cms', `cms:${collection}`)");
       expect(code).toContain('export async function POST(req: Request)');
       expect(code).toContain('export async function GET(req: Request)');
       expect(code).toContain('const API_COLLECTIONS: Record<string,');

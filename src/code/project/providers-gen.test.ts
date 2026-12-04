@@ -1,6 +1,7 @@
 // Generated app/providers.tsx — locale imports follow the config; route-first
 // locale resolution ships in the template.
 import { describe, it, expect } from 'vitest';
+import ts from 'typescript';
 import { buildProvidersSource, looksGeneratedProviders, PROVIDERS_MARKER } from './providers-gen';
 import { RTL_TEXT_CSS } from '@/shared/rtl-text';
 
@@ -124,12 +125,27 @@ describe('the Providers export contract', () => {
   it('accepts explicit locale prop for publish-time SSR/hydration stability', () => {
     const src = buildProvidersSource({ defaultLocale: 'uk', locales: [{ code: 'uk', label: 'Ukrainian' }, { code: 'en', label: 'English' }] });
     expect(src).toMatch(/export function Providers\(\{\s*children,\s*locale:\s*propLocale\s*\}/);
-    expect(src).toContain('const locale = propLocale ?? (routeLocale ?? clientLocale);');
+    expect(src).toContain('const locale = propLocale ?? clientLocale;');
+    expect(src).toContain('<Suspense fallback={null}>');
   });
 
   it('configures timeZone on NextIntlClientProvider to prevent ENVIRONMENT_FALLBACK during SSR/build', () => {
     const src = buildProvidersSource({ defaultLocale: 'uk', locales: [{ code: 'uk', label: 'Ukrainian' }, { code: 'en', label: 'English' }] });
     expect(src).toContain('<NextIntlClientProvider locale={locale} messages={messages} timeZone="UTC">');
+  });
+
+  it('installs global route + 100vw image prefetch runtime in both single-locale and multi-locale Providers', () => {
+    const single = buildProvidersSource({ defaultLocale: 'en', locales: [{ code: 'en', label: 'English' }] });
+    const multi = buildProvidersSource({ defaultLocale: 'en', locales: [{ code: 'en', label: 'English' }, { code: 'uk', label: 'Ukrainian' }] });
+    for (const src of [single, multi]) {
+      expect(src).toContain('revymeInstallPrefetchRuntime');
+      expect(src).toContain('revymePreloadAnchorImages');
+      expect(src).toContain('revymePreloadForHref');
+      expect(src).toContain('revymePreloadRscImages');
+      expect(src).toContain("const sizes = img.getAttribute('sizes') || '100vw'");
+      expect(src).toContain('link.imageSizes = sz');
+      expect(src).toContain('win.__revyme_router = router');
+    }
   });
 });
 
@@ -202,5 +218,91 @@ describe('generated providers — link attributes runtime', () => {
     const handled = click(document.getElementById('m') as HTMLAnchorElement, { defaultPrevented: true }); fn(handled, nav);
     expect(pushed).toEqual([]);
     expect(plain.defaultPrevented || blank.defaultPrevented || meta.defaultPrevented).toBe(false);
+  });
+
+  it('preloads target-route viewport & #anchor images from manifest and passive _rsc payloads (v9)', async () => {
+    document.head.innerHTML = '';
+    (window as any).__revymePreloadedImgs = undefined;
+    (window as any).__revyme_fetch_wrapped = undefined;
+    (window as any).__revyme_prefetch_installed = undefined;
+
+    const src = buildProvidersSource(CFG)
+      .replace(
+        'const REVYME_ROUTE_MANIFEST: Record<string, any> = {};',
+        `const REVYME_ROUTE_MANIFEST: Record<string, any> = ${JSON.stringify({
+          '/about': {
+            images: [{ src: '/uploads/hero.jpg', srcset: '/uploads/hero-320w.webp 320w', sizes: '100vw' }],
+            anchors: {
+              team: [{ src: '/uploads/team.jpg', srcset: '/uploads/team-320w.webp 320w', sizes: '210px' }],
+            },
+          },
+          '/gallery/[category]': {
+            sizes: '210px',
+          },
+          __directus: [
+            {
+              origin: 'https://cms.example.com',
+              opt: { enabled: true, engine: 'directus', quality: 82, format: 'webp', widths: [320, 640] },
+            },
+          ],
+        })};`,
+      );
+
+    expect(src).toContain('@revyme-providers v10');
+    const start = src.indexOf('const REVYME_ROUTE_MANIFEST');
+    const end = src.indexOf('function ProvidersNavRuntime');
+    const runtimeTs = src.slice(start, end);
+    const compiled = ts.transpileModule(runtimeTs, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+    }).outputText;
+
+    const origFetch = window.fetch;
+    try {
+      const rscItems = Array.from({ length: 8 }, (_, idx) => ({
+        id: `1111111${idx}-2222-3333-4444-555555555555`,
+        filename_disk: `tattoo-${idx}.jpg`,
+      }));
+      window.fetch = (async () =>
+        new Response(JSON.stringify({ cmsDatasets: { grid: rscItems } }), {
+          status: 200,
+          headers: { 'content-type': 'text/x-component' },
+        })) as any;
+
+      const run = new Function(
+        `${compiled}\nreturn { revymePreloadForHref, revymePreloadRscImages, revymeInstallPrefetchRuntime };`,
+      )();
+
+      const cleanup = run.revymeInstallPrefetchRuntime({ prefetch: () => {} });
+
+      // 1) Cross-page #anchor link preloads only anchor section images
+      run.revymePreloadForHref('/about#team');
+      const linksAfterAnchor = Array.from(document.head.querySelectorAll('link[rel="preload"]')) as HTMLLinkElement[];
+      expect(linksAfterAnchor).toHaveLength(1);
+      expect(linksAfterAnchor[0].imageSrcset).toContain('/uploads/team-320w.webp 320w');
+      expect(linksAfterAnchor[0].imageSizes).toBe('210px');
+
+      // 2) Route without #hash preloads viewport images
+      run.revymePreloadForHref('/fr/about');
+      const linksAfterPage = Array.from(document.head.querySelectorAll('link[rel="preload"]')) as HTMLLinkElement[];
+      expect(linksAfterPage).toHaveLength(2);
+      expect(linksAfterPage[1].imageSrcset).toContain('/uploads/hero-320w.webp 320w');
+
+      // 3) Wrapped window.fetch with Next.js URL instance extracts Directus UUIDs & formats srcset + sizes (cap 6)
+      const res = await window.fetch(new URL('/gallery/women?_rsc=abc123', window.location.origin), {
+        headers: { RSC: '1', 'Next-Router-Prefetch': '1' },
+      });
+      expect(res.ok).toBe(true);
+      await new Promise((r) => setTimeout(r, 20));
+      const allLinks = Array.from(document.head.querySelectorAll('link[rel="preload"]')) as HTMLLinkElement[];
+      expect(allLinks).toHaveLength(2 + 6);
+      expect(allLinks[2].imageSizes).toBe('210px');
+      expect(allLinks[2].imageSrcset).toContain('https://cms.example.com/assets/11111110-2222-3333-4444-555555555555?width=320&quality=82&format=webp 320w');
+
+      cleanup();
+    } finally {
+      window.fetch = origFetch;
+      delete (window as any).__revyme_fetch_wrapped;
+      delete (window as any).__revyme_prefetch_installed;
+    }
   });
 });

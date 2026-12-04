@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { parse } from '@babel/parser';
 import {
+  buildNextConfig,
+  buildSourceExport,
   prepareSiteFiles,
   stripGenerateStaticParams,
   detectPageCollectionQueries,
@@ -10,7 +12,10 @@ import {
   buildCmsRevalidateRouteHandler,
   injectResponsiveImageSrcSets,
 } from '../source-export';
-import { buildCmsDetailServerWrapper } from '../cms-seo';
+import { buildCmsDetailServerWrapper, ensureDynamicRouteStaticParams } from '../cms-seo';
+import { buildProvidersSource, PROVIDERS_MARKER } from '../providers-gen';
+import { MORPHING_TEXT_COMPONENT } from '../default-code-components/MorphingText';
+import { VIDEO_TEXT_COMPONENT } from '../default-code-components/VideoText';
 import { saveApiCollection, setCmsMode, type ApiCollectionConfig } from '../cms-api-config';
 
 beforeEach(() => {
@@ -51,7 +56,7 @@ export { default, generateStaticParams } from '../[slug]/page';
 export { default } from '../[slug]/page';
 `;
 
-  it('Dynamic mode (ssg: false): strips generateStaticParams from detail page and ensures dynamicParams', () => {
+  it('Dynamic mode (ssg: false): strips generateStaticParams from detail page without legacy dynamicParams', () => {
     const apiDetailServer = buildCmsDetailServerWrapper({
       collection: 'posts',
       includeStaticParams: true,
@@ -66,9 +71,10 @@ export { default } from '../[slug]/page';
 
     const dynamicPrepared = prepareSiteFiles(files, { ssg: false });
 
-    // Confirm Dynamic contains NO generateStaticParams
+    // Confirm Dynamic contains NO generateStaticParams and NO legacy dynamicParams
     expect(dynamicPrepared['app/posts/[slug]/page.tsx']).not.toContain('generateStaticParams');
-    expect(dynamicPrepared['app/posts/[slug]/page.tsx']).toContain('export const dynamicParams = true;');
+    expect(dynamicPrepared['app/posts/[slug]/page.tsx']).not.toContain('export const dynamicParams = true;');
+    expect(dynamicPrepared['app/posts/[slug]/page.tsx']).toContain('<Suspense fallback={null}>');
 
     // Confirm locale wrapper was stripped of generateStaticParams
     expect(dynamicPrepared['app/[locale]/posts/[slug]/page.tsx']).not.toContain('generateStaticParams');
@@ -159,7 +165,7 @@ export default async function Page() {
     const stripped = stripGenerateStaticParams(code);
     expect(stripped).not.toContain('generateStaticParams');
     expect(stripped).toContain('export default async function Page');
-    expect(stripped).toContain('export const dynamicParams = true;');
+    expect(stripped).not.toContain('export const dynamicParams = true;');
   });
 
   it('Hybrid SSG mode: generates generateStaticParams for arbitrary multi-segment and non-slug dynamic routes', () => {
@@ -376,8 +382,9 @@ export default function Page() {
 
     const orchestrated = orchestrateServerFetchForQueries(serverWrapper, queries, apiConfigs);
 
-    // Checks async signature & params
-    expect(orchestrated).toContain('export default async function Page({ params }');
+    // Checks Suspense + async params resolution
+    expect(orchestrated).toContain('<Suspense fallback={null}>');
+    expect(orchestrated).toContain('async function CmsPageContent({ params }');
     expect(orchestrated).toContain('const routeParams = (params ? await params : {})');
 
     // Checks parameter evaluation & construction
@@ -386,10 +393,12 @@ export default function Page() {
     expect(orchestrated).toContain('evaluateParam("params.place", routeParams)');
     expect(orchestrated).toContain('qParams_0.set("limit", "20")');
 
-    // Checks fetch call, headers, timeout, and next revalidate
+    // Checks fetch call, headers, timeout, and use cache + cacheLife + cacheTag
     expect(orchestrated).toContain('signal: AbortSignal.timeout(10000)');
     expect(orchestrated).toContain('${process.env.CMS_API_KEY}');
-    expect(orchestrated).toContain('next: { revalidate: 3600 }');
+    expect(orchestrated).toContain("'use cache';");
+    expect(orchestrated).toContain('revalidate: 3600');
+    expect(orchestrated).toContain("cacheTag('cms', 'cms:tattoos')");
 
     // Checks datasets assignment and PageClient prop
     expect(orchestrated).toContain('cmsDatasets["gallery-grid"] = items_0;');
@@ -525,7 +534,8 @@ describe('Application-Level Timeout & Error Handling in Server Wrappers', () => 
     expect(wrapper).toContain('signal: AbortSignal.timeout(10000)');
 
     // Distinguishes 404 from 5xx
-    expect(wrapper).toContain('if (res.status === 404) notFound();');
+    expect(wrapper).toContain('if (res.status === 404) return { status: 404 as const, item: null };');
+    expect(wrapper).toContain('if (result.status === 404 || !result.item) notFound();');
     expect(wrapper).toContain('if (!res.ok) {');
     expect(wrapper).toContain('throw new Error(`Failed to fetch CMS detail for ${slug}: ${res.status} ${res.statusText}`);');
 
@@ -557,8 +567,11 @@ describe('buildCmsQueryRouteHandler caching & revalidate', () => {
       },
     });
 
-    expect(handler).toContain('next: {');
-    expect(handler).toContain('revalidate: config.revalidateTtl ?? 60');
+    expect(handler).toContain("'use cache';");
+    expect(handler).toContain('cacheLife({');
+    expect(handler).toContain('revalidate: revalidateTtl');
+    expect(handler).toContain('cacheTag(\'cms\', `cms:${collection}`)');
+    expect(handler).toContain('const ttl = config.revalidateTtl ?? 60;');
     expect(handler).toContain('"revalidateTtl": 300');
   });
 });
@@ -746,10 +759,19 @@ describe('On-demand revalidation handler generation', () => {
     };
 
     const prepared = prepareSiteFiles(files);
-    expect(prepared['app/api/revalidate/route.ts']).toBeDefined();
-    expect(prepared['app/api/revalidate/route.ts']).toContain('revalidatePath');
-    expect(prepared['app/api/revalidate/route.ts']).toContain('revalidateTag');
-    expect(prepared['app/api/revalidate/route.ts']).toContain('REVALIDATION_SECRET');
+    const route = prepared['app/api/revalidate/route.ts'];
+    expect(route).toBeDefined();
+    expect(route).toContain('revalidatePath');
+    expect(route).toContain('revalidateTag(String(tag), cacheProfile)');
+    expect(route).toContain('revalidateTag(collectionTag, cacheProfile)');
+    expect(route).toContain("const cacheProfile = immediate ? { expire: 0 } : (profile || 'max');");
+    expect(route).toContain('REVALIDATION_SECRET');
+    expect(() =>
+      parse(route, {
+        sourceType: 'module',
+        plugins: ['typescript'],
+      }),
+    ).not.toThrow();
   });
 });
 
@@ -842,6 +864,308 @@ export default function Page() {
     expect(out).toContain('data-prefetch-mobile="viewport"');
     expect(out).toContain('prefetch={false}');
     expect(out).toContain('router.prefetch');
+  });
+});
+
+describe('Next.js 16 Cache Components Export Compliance', () => {
+  it('buildNextConfig enables cacheComponents + partialPrefetching for server builds and omits them for static export', () => {
+    const serverCfg = buildNextConfig();
+    expect(serverCfg).toContain('cacheComponents: true');
+    expect(serverCfg).toContain('partialPrefetching: true');
+    expect(serverCfg).not.toContain("output: 'export'");
+
+    const staticCfg = buildNextConfig({ isStaticExport: true });
+    expect(staticCfg).toContain("output: 'export'");
+    expect(staticCfg).not.toContain('cacheComponents');
+    expect(staticCfg).not.toContain('partialPrefetching');
+  });
+
+  it('ensureDynamicRouteStaticParams skips empty generateStaticParams and Hybrid locale wrapper skips re-exporting it', () => {
+    const dynamicPage = `export default function ShopItemPage() {
+  return <div>Item</div>;
+}
+`;
+    const result = ensureDynamicRouteStaticParams({
+      routePath: 'app/shop/[itemId]/page.tsx',
+      serverCode: dynamicPage,
+      allFiles: { 'app/shop/[itemId]/page.tsx': dynamicPage },
+    });
+    expect(result).toBe(dynamicPage);
+    expect(result).not.toContain('generateStaticParams');
+
+    const prepared = prepareSiteFiles(
+      {
+        'app/shop/[itemId]/page.tsx': dynamicPage,
+        'app/[locale]/shop/[itemId]/page.tsx': `// @revyme-locale-route\nexport { default } from '../../../shop/[itemId]/page';\n`,
+      },
+      { ssg: true },
+    );
+    expect(prepared['app/shop/[itemId]/page.tsx']).not.toContain('generateStaticParams');
+    expect(prepared['app/[locale]/shop/[itemId]/page.tsx']).not.toContain('generateStaticParams');
+    expect(prepared['app/[locale]/shop/[itemId]/page.tsx']).toContain('export { default } from');
+  });
+
+  it('prepareSiteFiles auto-upgrades legacy generated app/providers.tsx to current PROVIDERS_MARKER and leaves hand-written providers alone', () => {
+    const i18nConfig = {
+      defaultLocale: 'en',
+      locales: [
+        { code: 'en', label: 'English' },
+        { code: 'uk', label: 'Ukrainian' },
+      ],
+    };
+    const oldGenerated = buildProvidersSource(i18nConfig).replace(PROVIDERS_MARKER, '@revyme-providers v6');
+    const upgraded = prepareSiteFiles({
+      'i18n/config.json': JSON.stringify(i18nConfig),
+      'app/providers.tsx': oldGenerated,
+    });
+    expect(upgraded['app/providers.tsx']).toContain(PROVIDERS_MARKER);
+    expect(upgraded['app/providers.tsx']).toContain('<Suspense fallback={null}>');
+    expect(upgraded['app/providers.tsx']).toContain("import ukMessages from '@/messages/uk.json';");
+
+    const handWritten = `'use client';
+export function Providers({ children }: { children: React.ReactNode }) {
+  return <>{children}</>;
+}
+`;
+    const untouched = prepareSiteFiles({ 'app/providers.tsx': handWritten });
+    expect(untouched['app/providers.tsx']).toBe(handWritten);
+  });
+
+  it('prepareSiteFiles and buildSourceExport refresh builder-generated API routes, image helpers, and scaffold next.config.mjs while keeping custom ones', async () => {
+    const oldAutoQueryRoute = `// AUTO-GENERATED by Revyme — stale query route\nexport const dynamic = 'force-dynamic';\nexport async function POST() { return Response.json({}); }\n`;
+    const prepared = prepareSiteFiles({
+      '_meta/cms-api-config.json': JSON.stringify({
+        mode: 'api',
+        apiCollections: {
+          posts: {
+            slug: 'posts',
+            name: 'Posts',
+            provider: 'directus',
+            url: 'https://cms.example.invalid/items/posts',
+            method: 'GET',
+            itemsKey: 'data',
+          },
+        },
+      }),
+      'lib/image-utils.ts': '// stale helper',
+      'scripts/optimize-images.mjs': '// stale optimizer',
+      'app/api/cms/query/route.ts': oldAutoQueryRoute,
+    });
+
+    expect(prepared['app/api/cms/query/route.ts']).toContain("'use cache';");
+    expect(prepared['app/api/cms/query/route.ts']).not.toContain("force-dynamic");
+    expect(prepared['lib/image-utils.ts']).toContain('getUploadSrcSet');
+    expect(prepared['scripts/optimize-images.mjs']).toContain('sharp');
+
+    const oldScaffoldConfig = `const nextConfig = {\n  // Builder-generated code is runtime-correct\n  reactStrictMode: true,\n};\nexport default nextConfig;\n`;
+    const exported = await buildSourceExport(
+      {
+        'app/page.tsx': 'export default function Page() { return <main>Hi</main>; }',
+        'next.config.mjs': oldScaffoldConfig,
+      },
+      { name: 'refresh-test', runtimeRange: 'latest' },
+    );
+    expect(exported.files['next.config.mjs']).toContain('cacheComponents: true');
+    expect(exported.files['next.config.mjs']).toContain('partialPrefetching: true');
+
+    const customConfig = `export default { images: { domains: ['example.com'] } };\n`;
+    const exportedCustom = await buildSourceExport(
+      {
+        'app/page.tsx': 'export default function Page() { return <main>Hi</main>; }',
+        'next.config.mjs': customConfig,
+      },
+      { name: 'custom-test', runtimeRange: 'latest' },
+    );
+    expect(exportedCustom.files['next.config.mjs']).toBe(customConfig);
+  });
+
+  it('prepareSiteFiles strips legacy dynamicParams/dynamic/revalidate configs and wraps legacy async Page in Suspense', () => {
+    const legacyDetailPage = `import PageClient from './page.client';
+
+export const dynamicParams = true;
+export const dynamic = 'force-dynamic';
+export const revalidate = 60;
+
+export default async function Page({ params }: { params: Promise<{ slug: string }> }) {
+  const { slug } = await params;
+  return <PageClient slug={slug} />;
+}
+`;
+    const legacyApiRoute = `export const dynamic = 'force-dynamic';
+export async function GET() { return Response.json({ ok: true }); }
+`;
+
+    for (const mode of [{ ssg: false }, { ssg: true }]) {
+      const prepared = prepareSiteFiles(
+        {
+          'app/(main)/tattoos/[slug]/page.tsx': legacyDetailPage,
+          'app/api/custom/route.ts': legacyApiRoute,
+        },
+        mode,
+      );
+      const outPage = prepared['app/(main)/tattoos/[slug]/page.tsx'];
+      expect(outPage).not.toContain('dynamicParams');
+      expect(outPage).not.toContain("dynamic = 'force-dynamic'");
+      expect(outPage).not.toContain('export const revalidate');
+      expect(outPage).toContain("import { Suspense } from 'react';");
+      expect(outPage).toContain('<Suspense fallback={null}>');
+      expect(outPage).toContain('async function __RevymePageContent');
+      expect(outPage).toContain('export default function Page(props: any)');
+
+      expect(prepared['app/api/custom/route.ts']).not.toContain("dynamic = 'force-dynamic'");
+      expect(() =>
+        parse(outPage, { sourceType: 'module', plugins: ['jsx', 'typescript'] }),
+      ).not.toThrow();
+    }
+  });
+
+  it('replaces render-time useMemo Math.random IDs in default templates and legacy components with useId()', () => {
+    expect(MORPHING_TEXT_COMPONENT).not.toContain('Math.random()');
+    expect(MORPHING_TEXT_COMPONENT).toContain('useId()');
+    expect(VIDEO_TEXT_COMPONENT).not.toContain('Math.random()');
+    expect(VIDEO_TEXT_COMPONENT).toContain('useId()');
+
+    const legacyMorphing = `'use client';
+import { useEffect, useRef, useMemo } from 'react';
+
+export default function MorphingText() {
+  const filterId = useMemo(() => 'morph-' + Math.random().toString(36).slice(2, 8), []);
+  return <svg><filter id={filterId} /></svg>;
+}
+`;
+    const prepared = prepareSiteFiles({ 'components/MorphingText.tsx': legacyMorphing });
+    const out = prepared['components/MorphingText.tsx'];
+    expect(out).not.toContain('Math.random()');
+    expect(out).toContain('useId');
+    expect(out).toContain("'morph-' + useId().replace");
+    expect(() =>
+      parse(out, { sourceType: 'module', plugins: ['jsx', 'typescript'] }),
+    ).not.toThrow();
+  });
+
+  it('isolates usePathname/useParams inside Suspense for SmoothScroll, PageTransitions, LayoutClient, and Navbar', () => {
+    const legacySmoothScroll = `'use client';
+// @generated by Revyme — Smooth Scroll controller. Do not edit. @smooth-scroll v2
+import { usePathname } from 'next/navigation';
+export function SmoothScroll() { usePathname(); return null; }
+`;
+    const legacyTransitions = `'use client';
+// @generated by Revyme — Page Effects controller. Do not edit. @rt-v10
+import { usePathname } from 'next/navigation';
+export function PageTransitions({ children }: any) { usePathname(); return <div>{children}</div>; }
+`;
+    const layoutClient = `'use client';
+import { usePathname } from 'next/navigation';
+export default function LayoutClient({ children }: { children: React.ReactNode }) {
+  const __tp = __matchTemplateRoute(usePathname());
+  return <div data-tp={__tp}>{children}</div>;
+}
+`;
+    const navbar = `'use client';
+import { useParams } from 'next/navigation';
+import { withResponsiveProps } from '@revyme/runtime';
+function Navbar({ initialVariant = 'default' }: { initialVariant?: string }) {
+  const params = useParams();
+  return <nav>{String(params?.category || initialVariant)}</nav>;
+}
+export default withResponsiveProps(Navbar);
+`;
+
+    const prepared = prepareSiteFiles({
+      'app/smooth-scroll-controller.tsx': legacySmoothScroll,
+      'app/(main)/page-transitions.tsx': legacyTransitions,
+      'app/(main)/LayoutClient.tsx': layoutClient,
+      'components/Navbar.tsx': navbar,
+    });
+
+    expect(prepared['app/smooth-scroll-controller.tsx']).toContain('<React.Suspense fallback={null}>');
+    expect(prepared['app/(main)/page-transitions.tsx']).toContain('<React.Suspense fallback={null}>');
+    expect(prepared['app/(main)/page-transitions.tsx']).toContain('PageTransitionsPathnameSync');
+
+    const outLayout = prepared['app/(main)/LayoutClient.tsx'];
+    expect(outLayout).toContain('<Suspense fallback={null}>');
+    expect(outLayout).toContain('__RevymeLayoutPathnameObserver');
+    expect(outLayout).toContain('__matchTemplateRoute(__revymePathname)');
+
+    const outNav = prepared['components/Navbar.tsx'];
+    expect(outNav).toContain('<Suspense fallback={null}>');
+    expect(outNav).toContain('__RevymeNavSuspenseInner');
+
+    for (const code of Object.values(prepared)) {
+      if (typeof code === 'string' && code.includes('export ')) {
+        expect(() => parse(code, { sourceType: 'module', plugins: ['jsx', 'typescript'] })).not.toThrow();
+      }
+    }
+  });
+
+  it('populates REVYME_ROUTE_MANIFEST in app/providers.tsx with static viewport images, #anchors, dynamic sizes, and Directus origins', () => {
+    const generatedProviders = buildProvidersSource({
+      defaultLocale: 'en',
+      locales: [{ code: 'en', label: 'English' }],
+    });
+
+    const files = {
+      'app/providers.tsx': generatedProviders,
+      '_meta/cms-api-config.json': JSON.stringify({
+        mode: 'api',
+        apiCollections: {
+          tattoos: {
+            slug: 'tattoos',
+            name: 'Tattoos',
+            provider: 'directus',
+            method: 'GET',
+            headers: {},
+            url: 'https://cms.example.com/items/tattoos',
+            imageOptimization: {
+              enabled: true,
+              engine: 'directus',
+              quality: 80,
+              format: 'webp',
+              widths: [320, 640],
+            },
+          },
+        },
+      }),
+      'app/(main)/page.client.tsx': `'use client';
+export default function HomePage() {
+  return (
+    <main>
+      <img src="/uploads/hidden.jpg" style={{ display: 'none' }} />
+      <img src="/uploads/hero1.jpg" style={{ width: '100%' }} />
+      <img src="/uploads/below.jpg" loading="lazy" style={{ width: '400px' }} />
+      <section id="portfolio">
+        <img src="/uploads/anchor1.jpg" loading="lazy" style={{ width: '210px' }} />
+      </section>
+    </main>
+  );
+}`,
+      'app/(main)/gallery/[category]/page.client.tsx': `'use client';
+export default function GalleryPage({ items }: any) {
+  return (
+    <div>
+      {items?.map((item: any) => (
+        <img key={item.id} src={\`https://cms.example.com/assets/\${item.img.id}\`} style={{ width: '210px' }} />
+      ))}
+    </div>
+  );
+}`,
+    };
+
+    const prepared = prepareSiteFiles(files);
+    const outProviders = prepared['app/providers.tsx'];
+    expect(outProviders).toContain('/uploads/hero1.jpg');
+    expect(outProviders).not.toContain('/uploads/hidden.jpg');
+    expect(outProviders).toContain('"portfolio":[{"src":"/uploads/anchor1.jpg"');
+    expect(outProviders).toContain('"/gallery/[category]":{"sizes":"210px"}');
+    expect(outProviders).toContain('"origin":"https://cms.example.com"');
+
+    // Hand-written providers without generated marker or placeholder remain untouched
+    const customFiles = {
+      ...files,
+      'app/providers.tsx': `'use client';\nexport function Providers({ children }: any) { return children; }`,
+    };
+    const customPrepared = prepareSiteFiles(customFiles);
+    expect(customPrepared['app/providers.tsx']).not.toContain('REVYME_ROUTE_MANIFEST');
   });
 });
 
