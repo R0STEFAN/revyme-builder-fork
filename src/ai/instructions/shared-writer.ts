@@ -31,14 +31,18 @@ const SURFACE_NOTES: Record<string, string> = {
 
 export function composeSystemInstructions(opts: {
   harness: 'in-app' | 'mcp-cli';
+  /** How an mcp-cli harness reaches the MCP tools — the default is the agy
+   *  CLI's `call_mcp_tool`; OpenCode and Vibe expose them in Code Mode. */
+  mcpCall?: string;
   surface?: string;
 }): string {
   const parts: string[] = [SHARED_WRITER_DIRECTIVE];
 
   if (opts.harness === 'mcp-cli') {
+    const call = opts.mcpCall ?? '`call_mcp_tool`';
     parts.push([
       '## Harness: mcp-cli',
-      'Execute visual and data changes through `call_mcp_tool` on the `revyme-builder` MCP server (`fragments_insert`, `fragments_replace`, `styles_set`, `text_set`, `observe_selection`, `pages_list`, `meta_guide`, `meta_tools`, `codeFiles_read`). Note: MCP tool names use underscores (`_`) instead of dots (`.`).',
+      `Execute visual and data changes through ${call} on the \`revyme-builder\` MCP server (\`fragments_insert\`, \`fragments_replace\`, \`styles_set\`, \`text_set\`, \`observe_selection\`, \`pages_list\`, \`meta_guide\`, \`meta_tools\`, \`codeFiles_read\`). Note: MCP tool names use underscores (\`_\`) instead of dots (\`.\`).`,
       'Use the 2-3 call Fast-Path for single sections/cards/buttons/screenshots (`observe_selection` / `pages_list` -> `fragments_insert` or `fragments_replace`), and resolve any `PLAN_VALIDATION_FAILED` bounce directly with `styles_set`.',
     ].join('\n'));
   } else {

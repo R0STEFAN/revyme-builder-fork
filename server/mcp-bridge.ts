@@ -12,6 +12,26 @@ import {
   sanitizePathSegment,
 } from './git/worktree-manager';
 import { SHARED_WRITER_DIRECTIVE, composeSystemInstructions } from '../src/ai/instructions/index';
+import {
+  detectLocalEngines,
+  isLocalEngine,
+  mcpCallHint,
+  openCodeCatalog,
+  openCodeRunArgs,
+  readVibeCatalog,
+  resolveCli,
+  resolveRevymeCliEntry,
+  translateAgentOutput,
+  vibeRunArgs,
+  writeOpenCodeProjectConfig,
+  writeVibeProjectConfig,
+  type AgentHarness,
+  type BridgeEvent,
+  type CliCommand,
+  type EngineModel,
+  type EngineVendor,
+  type McpServerProcess,
+} from './agent-engines';
 
 export interface TurnFileChange {
   path: string;
@@ -329,6 +349,10 @@ export interface McpBridgeOptions {
   host?: string;
   requestTimeoutMs?: number;
   spawn?: typeof spawn;
+  /** Where a local engine's CLI is (agent-engines.ts resolveCli). */
+  resolveCli?: (name: string) => CliCommand | null;
+  /** The builder's CLI entry, which serves the MCP tools (resolveRevymeCliEntry). */
+  resolveMcpCliEntry?: () => string | null;
 }
 
 export interface ActiveCanvasTab {
@@ -348,6 +372,8 @@ export class McpBridge {
   private host: string;
   private requestTimeoutMs: number;
   private spawnFn: typeof spawn;
+  private resolveCliFn: (name: string) => CliCommand | null;
+  private resolveMcpCliEntryFn: () => string | null;
 
   private static readonly MAX_HTTP_SERVER_RETRIES = 10;
   private static readonly HTTP_SERVER_RETRY_DELAY_MS = 100;
@@ -357,6 +383,8 @@ export class McpBridge {
     this.host = options?.host ?? '127.0.0.1';
     this.requestTimeoutMs = options?.requestTimeoutMs ?? 45000;
     this.spawnFn = options?.spawn ?? spawn;
+    this.resolveCliFn = options?.resolveCli ?? resolveCli;
+    this.resolveMcpCliEntryFn = options?.resolveMcpCliEntry ?? resolveRevymeCliEntry;
   }
 
   public getActiveClientCount(): number {
@@ -790,20 +818,61 @@ export class McpBridge {
 interface DiscoveredModel {
   id: string;
   label: string;
-  vendor: 'google' | 'anthropic' | 'openai';
+  vendor: EngineVendor;
   tier: 'fast' | 'standard' | 'best';
 }
 
 let cachedDynamicModels: DiscoveredModel[] | null = null;
 let lastDynamicModelFetch = 0;
 
-const SESSIONS_FILE = path.resolve(process.cwd(), 'data', 'chat-sessions.json');
+/** A local engine's model list, re-read at most once a minute. */
+const engineCatalogCache = new Map<string, { at: number; catalog: Promise<{ models: EngineModel[]; defaultModel: string }> }>();
+
+async function fetchEngineModels(engine: 'opencode' | 'vibe', spawnFn: typeof spawn, resolve: (name: string) => CliCommand | null): Promise<{ models: EngineModel[]; defaultModel: string }> {
+  const hit = engineCatalogCache.get(engine);
+  if (hit && Date.now() - hit.at < 60_000) return hit.catalog;
+  // A failure is not cached: the next open of the model select asks again.
+  const catalog = (async () => {
+    const cmd = resolve(engine);
+    if (!cmd) return { models: [], defaultModel: '' };
+    if (engine === 'vibe') return readVibeCatalog();
+    return openCodeCatalog(cmd, { spawnFn });
+  })().catch(() => ({ models: [], defaultModel: '' }));
+  const entry = { at: Date.now(), catalog };
+  engineCatalogCache.set(engine, entry);
+  // A failure is not remembered: the next open of the model select asks again.
+  catalog.catch(() => { if (engineCatalogCache.get(engine) === entry) engineCatalogCache.delete(engine); });
+  return catalog;
+}
+
+/** The MCP server process an agent's worktree is pointed at: the builder's
+ *  own CLI, told which project and branch this turn edits. */
+function revymeMcpServer(projectId: string, branchId: string, entry: string): McpServerProcess {
+  return {
+    command: [process.execPath, entry, 'mcp'],
+    environment: {
+      REVYME_PROJECT_ID: projectId,
+      REVYME_API_URL: 'http://localhost:3333',
+      REVYME_MCP_BRIDGE_URL: 'http://127.0.0.1:8082',
+      REVYME_BRANCH_ID: branchId,
+    },
+  };
+}
+
+const SESSIONS_FILE_NAME = 'chat-sessions.json';
+
+/** Where the chat → engine-session pairs are kept: with the rest of the
+ *  data, wherever that is this run. */
+function chatSessionsFile(): string {
+  return path.resolve(process.env.REVYME_DATA_DIR || path.resolve(process.cwd(), 'data'), SESSIONS_FILE_NAME);
+}
 
 function loadChatSessions(): Map<string, string> {
   const map = new Map<string, string>();
   try {
-    if (fs.existsSync(SESSIONS_FILE)) {
-      const data = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf-8'));
+    const file = chatSessionsFile();
+    if (fs.existsSync(file)) {
+      const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
       for (const [k, v] of Object.entries(data)) {
         if (typeof v === 'string') map.set(k, v);
       }
@@ -818,11 +887,17 @@ function saveChatSessions(map: Map<string, string>): void {
     for (const [k, v] of map.entries()) {
       obj[k] = v;
     }
-    writeJsonAtomicSync(SESSIONS_FILE, obj);
+    writeJsonAtomicSync(chatSessionsFile(), obj);
   } catch { /* ignore */ }
 }
 
 const chatSessionMap = loadChatSessions();
+
+/** A local engine's sessions are kept apart from the credits CLI's: the same
+ *  chat has one session per engine it ran on. */
+function engineChatKey(engine: string, chatId: string): string {
+  return `${engine}:${chatId}`;
+}
 
 function resolveAgentBinary(preferred: string): string {
   if (preferred === 'agy' || preferred === 'revyme' || !preferred) {
@@ -897,11 +972,12 @@ function refreshModelsInBackground(): void {
   void fetchDynamicModels();
 }
 
-      // Return available engines for AI agent
+      // Return available engines for AI agent. The local CLIs (OpenCode,
+      // Mistral Vibe) are listed when they are installed.
       if (pathname === '/api/agent/engines') {
         res.setHeader('Content-Type', 'application/json');
         res.statusCode = 200;
-        res.end(JSON.stringify({ engines: ['revyme', 'agy', 'claude-cli', 'codex'] }));
+        res.end(JSON.stringify({ engines: ['revyme', ...detectLocalEngines(this.resolveCliFn), 'agy', 'claude-cli', 'codex'] }));
         return;
       }
 
@@ -909,9 +985,16 @@ function refreshModelsInBackground(): void {
       if (pathname === '/api/freeform/models' || pathname === '/api/agent/models') {
         res.setHeader('Content-Type', 'application/json');
         res.statusCode = 200;
-        const dynamicModels = await fetchDynamicModels();
-
         const agent = (url.searchParams.get('agent') || '').toLowerCase();
+
+        // A local engine lists its own models — never the credit catalog.
+        if (isLocalEngine(agent)) {
+          const catalog = await fetchEngineModels(agent, this.spawnFn, this.resolveCliFn);
+          res.end(JSON.stringify(catalog));
+          return;
+        }
+
+        const dynamicModels = await fetchDynamicModels();
 
         const fallbackModels: DiscoveredModel[] = [
           { id: 'gemini-3.8-flash-low', label: 'Gemini 3.8 Flash (Low)', vendor: 'google', tier: 'fast' },
@@ -943,6 +1026,10 @@ function refreshModelsInBackground(): void {
       if (method === 'DELETE' && pathname.startsWith('/api/agent/session/')) {
         const targetChatId = decodeURIComponent(pathname.replace('/api/agent/session/', ''));
         chatSessionMap.delete(targetChatId);
+        // …and the ones it has per local engine.
+        for (const key of chatSessionMap.keys()) {
+          if (key.endsWith(`:${targetChatId}`)) chatSessionMap.delete(key);
+        }
         saveChatSessions(chatSessionMap);
         res.statusCode = 200;
         res.setHeader('Content-Type', 'application/json');
@@ -970,11 +1057,20 @@ function refreshModelsInBackground(): void {
             parsed = {};
           }
 
-          const model = parsed.model || 'google/gemini-3.8-flash';
-          const reasoning = parsed.reasoning || 'low';
           const provider = parsed.provider || 'revyme';
+          const localEngine = isLocalEngine(provider) ? provider : null;
+          const harness: AgentHarness = localEngine ?? 'agy';
+          // A local engine with no model asked for runs on its own default.
+          const model = parsed.model || (localEngine ? '' : 'google/gemini-3.8-flash');
+          const reasoning = parsed.reasoning || 'low';
           const chatId = parsed.chatId || 'default';
-          const existingSessionId = chatSessionMap.get(chatId) || parsed.conversationId;
+          // Each engine has its own sessions: a Vibe or OpenCode session id is
+          // meaningless to the credits CLI, and theirs to it. A local engine
+          // resumes only what IT left with this chat — never the id the chat
+          // carries from another engine.
+          const existingSessionId = localEngine
+            ? chatSessionMap.get(engineChatKey(localEngine, chatId))
+            : (chatSessionMap.get(chatId) || parsed.conversationId);
           const rawWebsiteId = parsed.websiteId || '';
           const rawBranchId = typeof parsed.branchId === 'string' && parsed.branchId.trim()
             ? parsed.branchId.trim()
@@ -1053,9 +1149,10 @@ function refreshModelsInBackground(): void {
             }
           } catch { /* ignore */ }
 
-          const cliSystemDirective = composeSystemInstructions({ harness: 'mcp-cli' });
+          // How THIS engine's model reaches the MCP server (agent-engines.ts).
+          const mcp = mcpCallHint(harness);
 
-          const revymeSystemPreamble = `${cliSystemDirective}
+          const revymeSystemPreamble = `${composeSystemInstructions({ harness: 'mcp-cli', mcpCall: mcp.directive })}
 
 You are the Revyme Website Builder AI Assistant.
 You are embedded directly inside Revyme Website Builder — a visual, code-first website builder where real Next.js and React code is the document.
@@ -1067,13 +1164,13 @@ You are embedded directly inside Revyme Website Builder — a visual, code-first
 - API URL: http://localhost:3333
 ${projectSummaryText ? `${projectSummaryText}\n` : ''}
 [Available MCP Server: revyme-builder]
-You have direct access to 280+ operations on the "revyme-builder" Model Context Protocol (MCP) server via call_mcp_tool (use underscore "_" tool names in call_mcp_tool, matching the server tool list):
+${mcp.intro}
 - fragments_insert: PRIMARY TOOL to insert semantic UI subtrees, sections, or elements in 1 atomic operation (with automatic data-ids, inline style auto-healing, native ul/ol/li lists, and sequential flex order).
   Arguments: { parentId?: string, targetId?: string, where?: 'before' | 'after' | 'prepend' | 'append' | 'inside', fragment: string, targetFile?: string }
-  (e.g. to add a button after an element: call_mcp_tool({ ServerName: 'revyme-builder', ToolName: 'fragments_insert', Arguments: { targetId: 'heading-1', where: 'after', fragment: '<button style={{ padding: "10px 18px", backgroundColor: "#2563eb", color: "#ffffff", borderRadius: "8px", border: "none" }}>Action</button>' } }))
+  (e.g. to add a button after an element: ${mcp.example('fragments_insert', { targetId: 'heading-1', where: 'after', fragment: '<button style={{ padding: "10px 18px", backgroundColor: "#2563eb", color: "#ffffff", borderRadius: "8px", border: "none" }}>Action</button>' })})
 - fragments_replace: Atomically replace an existing node in place (preserving sibling order and stripping old styles/hooks). Arguments: { targetId: string, fragment: string, targetFile?: string }
 - styles_set: Set or update CSS styles on an element. Arguments: { nodeId: string, styles: Record<string, string>, viewport?: string }
-  (e.g. to set color or background: call_mcp_tool({ ServerName: 'revyme-builder', ToolName: 'styles_set', Arguments: { nodeId: '...', styles: { color: 'blue' } } }))
+  (e.g. to set color or background: ${mcp.example('styles_set', { nodeId: '...', styles: { color: 'blue' } })})
 - text_set: Update element text content. Arguments: { nodeId: string, text: string }
 - meta_guide: Task-scope routing (taskScope: 'quick-ui-insert' | 'small-style-or-text-edit' | 'full-page-pipeline' | 'cms-and-dynamic-data' | 'motion-and-interactions' | 'read-only-audit') for concise workflow instructions.
 - components_extract: Turn an element into a reusable Design Component in components/. Arguments: { nodeId: string, name: string }
@@ -1093,7 +1190,7 @@ You have direct access to 280+ operations on the "revyme-builder" Model Context 
 [Operating Rules]
 1. FAST-PATH FOR SECTIONS / CARDS / BUTTONS / SCREENSHOTS: If the user asks for a single section, card, button, list, or screenshot UI block without asking for design tokens or reusable components, complete it in 2-3 MCP calls (observe_selection / pages_list -> fragments_insert or fragments_replace). Do NOT configure tokens, typography presets, viewports, or Design Components unnecessarily. Always write inline camelCase style={{ ... }} objects (native ul/ol/li lists and px/rem/em/%/clamp() units are supported and auto-healed).
 2. Never run bash/terminal search commands or read files from .agents/skills/ — call meta_guide({ taskScope }) or meta_tools if you need additional tool schemas.
-3. Directly execute visual changes, insertions, styling, and component/variant updates using the "revyme-builder" MCP server via call_mcp_tool.
+3. Directly execute visual changes, insertions, styling, and component/variant updates using the "revyme-builder" MCP server via ${mcp.mention}.
 4. Keep changes precise, high quality, and aligned with modern visual design standards.
 5. STRICT INVARIANT: Never run bash / PowerShell terminal commands (like run_command) to inspect, edit, or search files in data/projects/ or the repository. Never create scripts to bypass the system.
 6. NEVER USE codeFiles_submit FOR CANVAS PAGES: Direct creation or modification of canvas pages (page.client.tsx, LayoutClient.tsx) or design components via codeFiles_submit is strictly forbidden (throws CANVAS_PAGE_SUBMISSION_DISALLOWED / DESIGN_COMPONENT_SUBMISSION_DISALLOWED). Use fragments_insert, fragments_replace, sections_insert, nodes_create, styles_set, components_extract, or components_create instead.
@@ -1106,29 +1203,44 @@ User request:
             ? `${SHARED_WRITER_DIRECTIVE}
 
 [Revyme Context: Project ID: ${effectiveProjectId} | Chat: ${chatId}]
-[Revyme instruction: Directly execute visual changes via call_mcp_tool (fragments_insert, fragments_replace, styles_set, components_extract, text_set, meta_guide). For single sections/cards/buttons/screenshots use the 2-3 call Fast-Path via fragments_insert or fragments_replace without creating tokens or components. Never use run_command or terminal scripts. If PLAN_VALIDATION_FAILED occurs, resolve offending node styles directly using styles_set.]
+[Revyme instruction: Directly execute visual changes through the revyme-builder MCP server (${mcp.mention}): fragments_insert, fragments_replace, styles_set, components_extract, text_set, meta_guide. For single sections/cards/buttons/screenshots use the 2-3 call Fast-Path via fragments_insert or fragments_replace without creating tokens or components. Never use run_command or terminal scripts. If PLAN_VALIDATION_FAILED occurs, resolve offending node styles directly using styles_set.]
 ${contextBlock ? `\n[Editor Context]\n${contextBlock}\n` : ''}
 ${userPrompt}`
             : `${revymeSystemPreamble}${userPrompt}`;
-          const bin = resolveAgentBinary(provider);
-          const cleanModel = model.replace(/^(google|anthropic|openai)\//, '');
-          const args = [
-            '-p',
-            effectivePrompt,
-            '--output-format',
-            'stream-json',
-            '--dangerously-skip-permissions',
-          ];
-          if (cleanModel) {
-            args.push('--model', cleanModel);
-          }
-          // Do not pass --effort to models that already have pinned effort or reject it
-          const isFixedEffort = cleanModel.includes('-low') || cleanModel.includes('-medium') || cleanModel.includes('-high') || cleanModel.startsWith('claude-') || cleanModel.startsWith('gpt-oss-');
-          if (reasoning && !isFixedEffort) {
-            args.push('--effort', reasoning);
-          }
-          if (existingSessionId) {
-            args.push('--conversation', existingSessionId);
+
+          // What to run. A local engine's CLI is spawned directly (its npm
+          // shim resolved to the real executable); when it cannot be found the
+          // turn says so before anything is spawned.
+          const localCmd = localEngine ? this.resolveCliFn(localEngine) : null;
+          let bin: string;
+          let args: string[];
+          if (localEngine === 'opencode') {
+            bin = localCmd?.command ?? 'opencode';
+            args = [...(localCmd?.args ?? []), ...openCodeRunArgs({ prompt: effectivePrompt, model, sessionId: existingSessionId }, `Revyme · ${snapshotBranchKey}`)];
+          } else if (localEngine === 'vibe') {
+            bin = localCmd?.command ?? 'vibe';
+            args = [...(localCmd?.args ?? []), ...vibeRunArgs({ prompt: effectivePrompt, model, sessionId: existingSessionId })];
+          } else {
+            bin = resolveAgentBinary(provider);
+            const cleanModel = model.replace(/^(google|anthropic|openai)\//, '');
+            args = [
+              '-p',
+              effectivePrompt,
+              '--output-format',
+              'stream-json',
+              '--dangerously-skip-permissions',
+            ];
+            if (cleanModel) {
+              args.push('--model', cleanModel);
+            }
+            // Do not pass --effort to models that already have pinned effort or reject it
+            const isFixedEffort = cleanModel.includes('-low') || cleanModel.includes('-medium') || cleanModel.includes('-high') || cleanModel.startsWith('claude-') || cleanModel.startsWith('gpt-oss-');
+            if (reasoning && !isFixedEffort) {
+              args.push('--effort', reasoning);
+            }
+            if (existingSessionId) {
+              args.push('--conversation', existingSessionId);
+            }
           }
 
           const beforeFiles = snapshotProjectFiles(effectiveProjectId, snapshotBranchKey);
@@ -1164,16 +1276,66 @@ ${userPrompt}`
             delete childEnv.GIT_CONFIG_PARAMETERS;
             delete childEnv.GIT_CONFIG_GLOBAL;
             delete childEnv.GIT_CONFIG_SYSTEM;
+
+            // A local engine reaches the canvas through an MCP server its own
+            // config points at, written into the worktree it runs in.
+            if (localEngine) {
+              if (!localCmd) {
+                sendEvent({ type: 'error', message: `The ${localEngine} CLI is not on PATH — install it, then reopen the model select.` });
+                sendEvent({ type: 'done' });
+                res.end();
+                return;
+              }
+              const mcpCliEntry = this.resolveMcpCliEntryFn();
+              if (!mcpCliEntry) {
+                sendEvent({ type: 'error', message: 'The Revyme MCP CLI is not built (packages/cli: `npm run build`) — the agent could not reach the canvas.' });
+                sendEvent({ type: 'done' });
+                res.end();
+                return;
+              }
+              const server = revymeMcpServer(effectiveProjectId, snapshotBranchKey, mcpCliEntry);
+              if (localEngine === 'opencode') writeOpenCodeProjectConfig(worktreeDir, server);
+              else writeVibeProjectConfig(worktreeDir, server);
+            }
+
             childProcess = this.spawnFn(bin, args, {
               cwd: worktreeDir,
               env: childEnv,
             });
+            // OpenCode reads a piped stdin to the end before it starts a run;
+            // the bridge never writes to it, so say it is over.
+            if (localEngine) childProcess.stdin?.end();
           } catch (spawnErr: any) {
             sendEvent({ type: 'error', message: `Could not launch agent binary (${bin}): ${spawnErr.message}` });
             sendEvent({ type: 'done' });
             res.end();
             return;
           }
+
+          /** A tool call the stream already announced: an engine may repeat
+           *  a call's line when it settles. */
+          const seenToolCalls = new Set<string>();
+          let replied = false;
+          const emit = (events: BridgeEvent[]) => {
+            for (const ev of events) {
+              if (ev.type === 'conversation_id') {
+                // Remembered per chat, so the next turn resumes it — and said
+                // once: every line of some engines' output carries it.
+                const sessionKey = localEngine ? engineChatKey(localEngine, chatId) : chatId;
+                if (chatSessionMap.get(sessionKey) === ev.conversationId) continue;
+                chatSessionMap.set(sessionKey, ev.conversationId);
+                saveChatSessions(chatSessionMap);
+                sendEvent(ev);
+              } else if (ev.type === 'tool_call') {
+                if (seenToolCalls.has(ev.id)) continue;
+                seenToolCalls.add(ev.id);
+                sendEvent(ev);
+              } else {
+                if (ev.type === 'text' && ev.text.trim()) replied = true;
+                sendEvent(ev);
+              }
+            }
+          };
 
           let buffer = '';
           childProcess.stdout.on('data', (chunk: Buffer | string) => {
@@ -1185,72 +1347,10 @@ ${userPrompt}`
               const trimmed = line.trim();
               if (!trimmed) continue;
               try {
-                const ev = JSON.parse(trimmed);
-                const convId = ev.conversation_id || ev.result?.conversation_id;
-                if (convId) {
-                  chatSessionMap.set(chatId, convId);
-                  saveChatSessions(chatSessionMap);
-                  sendEvent({ type: 'conversation_id', conversationId: convId });
-                }
-
-                if (ev.event === 'step_update' && ev.step_update) {
-                  const su = ev.step_update;
-                  if (su.step_type === 'agent_response' && su.text_delta) {
-                    sendEvent({ type: 'text', text: su.text_delta });
-                  } else if (su.step_type === 'thought' || su.step_type === 'reasoning' || su.thinking_delta) {
-                    sendEvent({ type: 'reasoning', text: su.thinking_delta || su.text_delta || su.content || '' });
-                  } else if (su.step_type === 'tool') {
-                    const stepId = String(su.step_index ?? Date.now());
-                    const rawTool = su.tool_name || su.tool_info?.name || 'tool';
-                    let toolName = rawTool;
-                    let toolInput: unknown = su.tool_info?.parameters || {};
-                    if (rawTool === 'call_mcp_tool' && su.tool_info?.parameters?.ToolName) {
-                      const rawToolParam = String(su.tool_info.parameters.ToolName);
-                      toolName = rawToolParam.replace(/^"|"$/g, '');
-                      const rawArgs = su.tool_info.parameters.Arguments;
-                      if (typeof rawArgs === 'string') {
-                        try {
-                          toolInput = JSON.parse(rawArgs);
-                        } catch {
-                          toolInput = {};
-                        }
-                      } else {
-                        toolInput = rawArgs || {};
-                      }
-                    }
-
-                    if (su.state === 'ACTIVE') {
-                      sendEvent({
-                        type: 'tool_call',
-                        id: stepId,
-                        name: toolName,
-                        input: toolInput,
-                        label: toolName,
-                      });
-                    } else if (su.state === 'DONE' || su.state === 'ERROR') {
-                      const rawOutput = su.tool_info?.output;
-                      const outputText = typeof rawOutput === 'string'
-                        ? rawOutput
-                        : JSON.stringify(rawOutput || su.error || '');
-                      let ok = su.state !== 'ERROR' && !su.error;
-                      if (ok && typeof rawOutput === 'string') {
-                        try {
-                          const parsedOut = JSON.parse(rawOutput);
-                          if (parsedOut && parsedOut.ok === false) ok = false;
-                        } catch { /* ignore */ }
-                      }
-                      sendEvent({
-                        type: 'tool_result',
-                        id: stepId,
-                        ok,
-                        content: outputText,
-                      });
-                    }
-                  }
-                }
+                emit(translateAgentOutput(harness, JSON.parse(trimmed)));
               } catch {
                 // Non-JSON diagnostic or plain text line
-                if (trimmed && !trimmed.startsWith('Fetching')) {
+                if (!trimmed.startsWith('Fetching')) {
                   sendEvent({ type: 'text', text: trimmed + '\n' });
                 }
               }
@@ -1274,13 +1374,15 @@ ${userPrompt}`
             if (res.writableEnded) return;
             if (buffer.trim()) {
               try {
-                const ev = JSON.parse(buffer.trim());
-                if (ev.event === 'step_update' && ev.step_update?.text_delta) {
-                  sendEvent({ type: 'text', text: ev.step_update.text_delta });
-                }
+                emit(translateAgentOutput(harness, JSON.parse(buffer.trim())));
               } catch {
                 sendEvent({ type: 'text', text: buffer.trim() });
               }
+            }
+            // An engine that died before answering says so itself — its
+            // stderr only reached the chat as a notice.
+            if (code !== 0 && !replied) {
+              sendEvent({ type: 'error', message: `${localEngine ?? 'The agent'} exited with code ${code} before answering.` });
             }
             const afterFiles = snapshotProjectFiles(effectiveProjectId, snapshotBranchKey);
             const changes = diffTurnChanges(beforeFiles, afterFiles);

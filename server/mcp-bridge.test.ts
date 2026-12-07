@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { McpBridge, diffTurnChanges } from './mcp-bridge';
+import type { CliCommand } from './agent-engines';
 import { saveProject } from './storage';
 import { SHARED_WRITER_DIRECTIVE } from '../src/ai/instructions/index';
 
@@ -1006,6 +1007,228 @@ export default function Page() {
       expect(toolCall?.name).toBe('fragments_insert');
       expect(toolCall?.input).toEqual({ targetId: 'p-1', fragment: '<button />' });
       expect(toolResult?.ok).toBe(false);
+    });
+
+    describe('local engines (OpenCode, Mistral Vibe)', () => {
+      let tempDataDir: string;
+      let prevDataDir: string | undefined;
+
+      beforeEach(() => {
+        prevDataDir = process.env.REVYME_DATA_DIR;
+        tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'revyme-mcp-bridge-engine-'));
+        process.env.REVYME_DATA_DIR = tempDataDir;
+      });
+
+      afterEach(() => {
+        if (prevDataDir === undefined) delete process.env.REVYME_DATA_DIR;
+        else process.env.REVYME_DATA_DIR = prevDataDir;
+        fs.rmSync(tempDataDir, { recursive: true, force: true });
+      });
+
+      /** The CLI the builder serves MCP from — absent on a machine that has
+       *  not built it, so the test points the bridge at one it wrote. */
+      function fakeCliEntry() {
+        const entry = path.join(tempDataDir, 'cli', 'main.js');
+        fs.mkdirSync(path.dirname(entry), { recursive: true });
+        fs.writeFileSync(entry, '');
+        return entry;
+      }
+
+      const engines = (names: string[]) => (name: string) => (names.includes(name) ? { command: `C:\\cli\\${name}.exe`, args: [] } : null);
+
+      async function runTurn(spawnFn: any, resolve: (name: string) => CliCommand | null, body: Record<string, unknown>) {
+        const turnBridge = new McpBridge({ requestTimeoutMs: 1000, spawn: spawnFn, resolveCli: resolve, resolveMcpCliEntry: fakeCliEntry });
+        const middleware = turnBridge.middleware();
+        const { req, res, bodyData } = createMockReqRes({ method: 'POST', url: '/api/agent/turn', body });
+        const ended = new Promise<void>((resolve) => {
+          const origEnd = res.end;
+          res.end = function (chunk?: string) {
+            origEnd.call(this, chunk);
+            resolve();
+          };
+        });
+        middleware(req, res, vi.fn());
+        req.emit('data', Buffer.from(bodyData));
+        req.emit('end');
+        await ended;
+        return parseSseFrames(res.writtenData);
+      }
+
+      it('lists the engines whose CLI is installed, next to the credits service', () => {
+        const turnBridge = new McpBridge({ requestTimeoutMs: 1000, resolveCli: engines(['opencode']) });
+        const { req, res } = createMockReqRes({ method: 'GET', url: '/api/agent/engines' });
+        turnBridge.middleware()(req, res, vi.fn());
+        expect(JSON.parse(res.writtenData.join('')).engines).toEqual(['revyme', 'opencode', 'agy', 'claude-cli', 'codex']);
+      });
+
+      it('OpenCode: runs `opencode run --format json` on the chosen model, in a worktree whose config points at the MCP server', async () => {
+        const projectId = 'proj-opencode';
+        saveProject(projectId, { files: { 'app/page.client.tsx': `<div data-id="root" />` } }, 'OpenCode Test');
+        let call: { bin: string; args: string[]; opts: any } | undefined;
+        const mockSpawn = vi.fn((bin: string, args: string[], opts: any) => {
+          call = { bin, args, opts };
+          const cp = new EventEmitter() as any;
+          cp.stdout = new EventEmitter();
+          cp.stderr = new EventEmitter();
+          cp.killed = false;
+          cp.kill = vi.fn();
+          queueMicrotask(() => {
+            const line = (ev: unknown) => `${JSON.stringify(ev)}\n`;
+            cp.stdout.emit('data', Buffer.from(
+              line({ type: 'step_start', sessionID: 'ses_oc_1', part: { type: 'step-start' } })
+              + line({ type: 'text', sessionID: 'ses_oc_1', part: { type: 'text', text: 'Hero updated.' } })
+              + line({ type: 'tool_use', sessionID: 'ses_oc_1', part: { type: 'tool', id: 'call_1', tool: 'execute', state: { status: 'completed', input: { code: 'tools["revyme-builder"].styles_set({nodeId:"hero"})' }, output: '{"ok":true}' } } }),
+            ));
+            cp.emit('close', 0);
+          });
+          return cp;
+        });
+
+        const events = await runTurn(
+          mockSpawn as any,
+          engines(['opencode']),
+          { websiteId: projectId, chatId: 'chat-oc', provider: 'opencode', model: 'mistral/zai-glm-5-4', messages: [{ role: 'user', content: 'Make the hero blue' }] },
+        );
+
+        expect(call!.bin).toBe('C:\\cli\\opencode.exe');
+        expect(call!.args.slice(0, 6)).toEqual(['run', '--format', 'json', '--auto', '--model', 'mistral/zai-glm-5-4']);
+        // The message is last and is the whole prompt, with the engine's own form of an MCP call in it.
+        const prompt = call!.args[call!.args.length - 1];
+        expect(prompt).toContain('Make the hero blue');
+        expect(prompt).toContain('tools["revyme-builder"].fragments_insert(');
+        expect(prompt).not.toContain('call_mcp_tool');
+        expect(call!.args).not.toContain('--effort');
+
+        // The worktree the agent runs in is pointed at this project's MCP server.
+        const config = JSON.parse(fs.readFileSync(path.join(call!.opts.cwd, '.opencode', 'opencode.json'), 'utf8'));
+        expect(config.mcp.servers['revyme-builder'].command[0]).toBe(process.execPath);
+        expect(config.mcp.servers['revyme-builder'].environment).toMatchObject({ REVYME_PROJECT_ID: projectId, REVYME_BRANCH_ID: 'main' });
+
+        expect(events.filter((e) => e.type === 'text').map((e) => e.text)).toEqual(['Hero updated.']);
+        const tool = events.find((e) => e.type === 'tool_call');
+        expect(tool?.name).toBe('revyme-builder.styles_set');
+        expect(events.find((e) => e.type === 'tool_result')).toMatchObject({ id: 'call_1', ok: true });
+        // The session is remembered for the chat, and said once.
+        expect(events.filter((e) => e.type === 'conversation_id')).toEqual([{ type: 'conversation_id', conversationId: 'ses_oc_1' }]);
+        expect(events[events.length - 1].type).toBe('done');
+      });
+
+      it('Vibe: runs `vibe --prompt --output streaming` with the model asked for, and reads its history entries', async () => {
+        const projectId = 'proj-vibe';
+        saveProject(projectId, { files: { 'app/page.client.tsx': `<div data-id="root" />` } }, 'Vibe Test');
+        let call: { bin: string; args: string[]; opts: any } | undefined;
+        const mockSpawn = vi.fn((bin: string, args: string[], opts: any) => {
+          call = { bin, args, opts };
+          const cp = new EventEmitter() as any;
+          cp.stdout = new EventEmitter();
+          cp.stderr = new EventEmitter();
+          cp.killed = false;
+          cp.kill = vi.fn();
+          queueMicrotask(() => {
+            const entry = { sessionId: 'vibe-s-1', generationStatus: 'completed', outcome: { type: 'committed' } };
+            cp.stdout.emit('data', Buffer.from(
+              `${JSON.stringify({ ...entry, type: 'message', role: 'user', content: [{ type: 'text', text: 'Hi' }] })}\n`
+              + `${JSON.stringify({ ...entry, type: 'reasoning', text: 'Thinking.' })}\n`,
+            ));
+            cp.emit('close', 0);
+          });
+          return cp;
+        });
+
+        const events = await runTurn(
+          mockSpawn as any,
+          engines(['vibe']),
+          { websiteId: projectId, chatId: 'chat-vibe', provider: 'vibe', model: 'mistral-large-4-0', messages: [{ role: 'user', content: 'Say hi' }] },
+        );
+
+        expect(call!.bin).toBe('C:\\cli\\vibe.exe');
+        expect(call!.args.slice(0, 6)).toEqual(['--prompt', expect.stringContaining('Say hi'), '--output', 'streaming', '--auto-approve', '--trust']);
+        expect(call!.args[call!.args.indexOf('--model') + 1]).toBe('mistral-large-4-0');
+        const prompt = call!.args[call!.args.indexOf('--prompt') + 1];
+        expect(prompt).toContain('Say hi');
+        expect(prompt).toContain('tools.mcp_revyme_builder.fragments_insert(');
+        expect(prompt).not.toContain('call_mcp_tool');
+        expect(fs.readFileSync(path.join(call!.opts.cwd, '.vibe', 'config.toml'), 'utf8')).toContain('name = "revyme-builder"');
+        // The prompt is not echoed back as the reply.
+        expect(events.filter((e) => e.type === 'text')).toEqual([]);
+        expect(events.find((e) => e.type === 'reasoning' && e.text === 'Thinking.')).toBeTruthy();
+        expect(events.filter((e) => e.type === 'conversation_id')).toEqual([{ type: 'conversation_id', conversationId: 'vibe-s-1' }]);
+      });
+
+      it('the second turn of a chat resumes the session ITS engine left — never an id the chat carries from another engine', async () => {
+        const projectId = 'proj-resume';
+        saveProject(projectId, { files: { 'app/page.client.tsx': `<div data-id="root" />` } }, 'Resume Test');
+        const calls: string[][] = [];
+        const mockSpawn = vi.fn((_bin: string, a: string[]) => {
+          calls.push(a);
+          const cp = new EventEmitter() as any;
+          cp.stdout = new EventEmitter();
+          cp.stderr = new EventEmitter();
+          cp.killed = false;
+          cp.kill = vi.fn();
+          queueMicrotask(() => {
+            cp.stdout.emit('data', Buffer.from(`${JSON.stringify({ type: 'step_start', sessionID: 'ses_mine', part: { type: 'step-start' } })}\n`));
+            cp.emit('close', 0);
+          });
+          return cp;
+        });
+        const chatId = `chat-resume-${Date.now()}`;
+        // The chat still carries a session id from a turn on another engine.
+        const first = await runTurn(mockSpawn as any, engines(['opencode']), {
+          websiteId: projectId, chatId, provider: 'opencode', model: 'mistral/x', conversationId: 'foreign-session', messages: [{ role: 'user', content: 'Again' }],
+        });
+        expect(calls[0]).not.toContain('--session');
+        expect(first.find((e) => e.type === 'conversation_id')?.conversationId).toBe('ses_mine');
+        // The same chat on Vibe has no session of its own yet.
+        const vibe = vi.fn((_bin: string, a: string[]) => {
+          calls.push(a);
+          const cp = new EventEmitter() as any;
+          cp.stdout = new EventEmitter();
+          cp.stderr = new EventEmitter();
+          cp.killed = false;
+          cp.kill = vi.fn();
+          queueMicrotask(() => { cp.emit('close', 0); });
+          return cp;
+        });
+        await runTurn(vibe as any, engines(['opencode', 'vibe']), {
+          websiteId: projectId, chatId, provider: 'vibe', model: 'mistral-large-4-0', messages: [{ role: 'user', content: 'Again' }],
+        });
+        expect(calls[1]).not.toContain('--resume');
+        expect(calls[1]).toContain('--model'); // a new session takes the model
+        // Back on OpenCode: its own session resumes.
+        await runTurn(mockSpawn as any, engines(['opencode']), {
+          websiteId: projectId, chatId, provider: 'opencode', model: 'mistral/x', messages: [{ role: 'user', content: 'Again' }],
+        });
+        expect(calls[2][calls[2].indexOf('--session') + 1]).toBe('ses_mine');
+        // A piped stdin is closed: OpenCode reads one to the end before it starts.
+        expect(mockSpawn.mock.results.every((r) => (r.value as any).stdin === undefined)).toBe(true);
+      });
+
+      it('an engine that dies before answering reports it; one whose CLI is missing says so without spawning', async () => {
+        const projectId = 'proj-died';
+        saveProject(projectId, { files: { 'app/page.client.tsx': `<div data-id="root" />` } }, 'Died Test');
+        const dying = vi.fn(() => {
+          const cp = new EventEmitter() as any;
+          cp.stdout = new EventEmitter();
+          cp.stderr = new EventEmitter();
+          cp.killed = false;
+          cp.kill = vi.fn();
+          queueMicrotask(() => { cp.emit('close', 2); });
+          return cp;
+        });
+        const died = await runTurn(dying as any, engines(['vibe']), {
+          websiteId: projectId, chatId: 'chat-died', provider: 'vibe', messages: [{ role: 'user', content: 'Hi' }],
+        });
+        expect(died.find((e) => e.type === 'error')).toMatchObject({ message: 'vibe exited with code 2 before answering.' });
+        expect(died[died.length - 1].type).toBe('done');
+
+        const missing = vi.fn();
+        const notInstalled = await runTurn(missing as any, engines([]), {
+          websiteId: projectId, chatId: 'chat-missing', provider: 'opencode', messages: [{ role: 'user', content: 'Hi' }],
+        });
+        expect(missing).not.toHaveBeenCalled();
+        expect(notInstalled.find((e) => e.type === 'error')?.message).toContain('opencode CLI is not on PATH');
+      });
     });
   });
 
