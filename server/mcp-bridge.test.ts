@@ -1008,4 +1008,33 @@ export default function Page() {
       expect(toolResult?.ok).toBe(false);
     });
   });
+
+  describe('notifyDashboards', () => {
+    it('broadcasts JSON-RPC 2.0 SSE events only to role=dashboard clients and never throws on broken writes', () => {
+      const dash1 = createMockReqRes({ method: 'GET', url: '/bridge/events?role=dashboard' });
+      const dashBroken = createMockReqRes({ method: 'GET', url: '/bridge/events?role=dashboard' });
+      const canvas = createMockReqRes({ method: 'GET', url: '/bridge/events?role=canvas&websiteId=site-1' });
+
+      bridge.handleEventsStream(dash1.req, dash1.res);
+      bridge.handleEventsStream(dashBroken.req, dashBroken.res);
+      bridge.handleEventsStream(canvas.req, canvas.res);
+
+      dashBroken.res.write = () => {
+        throw new Error('stream destroyed');
+      };
+
+      const sent = bridge.notifyDashboards('workspaceSynced', { synced: true, projectsCount: 3 });
+      expect(sent).toBe(1);
+
+      expect(dash1.res.writtenData).toHaveLength(2);
+      expect(dash1.res.writtenData[1]).toBe(
+        `data: ${JSON.stringify({ jsonrpc: '2.0', method: 'workspaceSynced', params: { synced: true, projectsCount: 3 } })}\n\n`
+      );
+      expect(canvas.res.writtenData).toHaveLength(1);
+
+      dash1.res.emit('close');
+      dashBroken.res.emit('close');
+      canvas.res.emit('close');
+    });
+  });
 });

@@ -537,6 +537,32 @@ export class McpBridge {
     return this.sendToEditors('projectSnapshotChanged', params, timeoutMs);
   }
 
+  /**
+   * Fire-and-forget broadcast of a JSON-RPC 2.0 notification `{ jsonrpc: '2.0', method, params }`
+   * to all connected `role === 'dashboard'` SSE clients. Never throws.
+   */
+  public notifyDashboards(method: string, params?: any): number {
+    let payload: string;
+    try {
+      payload = JSON.stringify({ jsonrpc: '2.0', method, params });
+    } catch {
+      return 0;
+    }
+
+    let delivered = 0;
+    for (const client of this.sseClients) {
+      const meta = this.clientMeta.get(client);
+      if (meta?.role !== 'dashboard') continue;
+      try {
+        client.write(`data: ${payload}\n\n`);
+        delivered++;
+      } catch {
+        // Fire-and-forget: ignore closed or broken client streams
+      }
+    }
+    return delivered;
+  }
+
   private async sendRevisionMatchedObservationToEditor(
     method: string,
     params: any,

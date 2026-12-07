@@ -4,10 +4,13 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { selfHostApiPlugin } from './api-plugin';
 import { LocalServerManager, type LocalServerStatus } from './local-server';
 import { getProject, saveProject, saveUpload, saveUploadExact } from './storage';
-import { getProjectDir } from './folder-storage';
+import { getProjectDir, listWorkspaceFolders, saveWorkspaceFolder } from './folder-storage';
+import * as githubAuth from './git/github-auth';
+import * as githubRepos from './git/github-repos';
 
 function createMockManager(overrides: Partial<Record<keyof LocalServerManager, any>> = {}) {
   const defaultStatus: LocalServerStatus = {
@@ -1192,7 +1195,7 @@ describe('selfHostApiPlugin - Local Server REST API', () => {
       expect(missingRes.status).toBe(404);
     });
 
-    it('does not swallow /api/projects/:id/git/* sub-routes via projectRouteMatch', async () => {
+    it('routes /api/projects/:id/git/status before projectRouteMatch and leaves unknown sub-routes unhandled', async () => {
       saveProject(
         'proj-git-route',
         { format: 'revyme-v1', files: { 'app/page.tsx': 'v1' } },
@@ -1200,11 +1203,19 @@ describe('selfHostApiPlugin - Local Server REST API', () => {
         testDataDir
       );
 
-      const res = await dispatch({
+      const statusRes = await dispatch({
         method: 'GET',
         url: '/api/projects/proj-git-route/git/status',
       });
-      expect(res.passedThrough).toBe(true);
+      expect(statusRes.passedThrough).toBe(false);
+      expect(statusRes.status).toBe(200);
+      expect(statusRes.body).toMatchObject({ ok: true, initialized: false, branch: 'main' });
+
+      const unknownRes = await dispatch({
+        method: 'GET',
+        url: '/api/projects/proj-git-route/unknown-subroute',
+      });
+      expect(unknownRes.passedThrough).toBe(true);
     });
 
     it('passes ?projectId= to upload and thumbnail routes for folder-scoped assets', async () => {
@@ -1266,6 +1277,484 @@ describe('selfHostApiPlugin - Local Server REST API', () => {
       expect(del2.body.deleted).toEqual(['proj-watch-del-2']);
       expect(fs.existsSync(getProjectDir('proj-watch-del-2', testDataDir))).toBe(false);
     });
+  });
+
+  describe('Git, GitHub, and Workspace Sync API routes', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('handles GET /api/git/environment and POST /api/git/identity with validation and 404 mapping', async () => {
+      const envRes = await dispatch({ method: 'GET', url: '/api/git/environment' });
+      expect(envRes.status).toBe(200);
+      expect(envRes.body.ok).toBe(true);
+      expect(envRes.body.gitInstalled).toBe(true);
+
+      const badEmail = await dispatch({
+        method: 'POST',
+        url: '/api/git/identity',
+        body: { name: 'Alice', email: 'not-an-email' },
+      });
+      expect(badEmail.status).toBe(400);
+      expect(badEmail.body.ok).toBe(false);
+
+      const missingProj = await dispatch({
+        method: 'POST',
+        url: '/api/git/identity',
+        body: { name: 'Alice', email: 'alice@example.com', projectId: 'missing-proj' },
+      });
+      expect(missingProj.status).toBe(404);
+      expect(missingProj.body).toMatchObject({ ok: false, code: 'PROJECT_NOT_FOUND' });
+
+      saveProject('proj-id-set', { format: 'revyme-v1', files: { 'app/page.tsx': 'v1' } }, 'Identity Site', testDataDir);
+      await dispatch({ method: 'POST', url: '/api/projects/proj-id-set/git/init' });
+
+      const setLocal = await dispatch({
+        method: 'POST',
+        url: '/api/git/identity',
+        body: { name: 'Alice Dev', email: 'alice@example.com', projectId: 'proj-id-set' },
+      });
+      expect(setLocal.status).toBe(200);
+      expect(setLocal.body).toMatchObject({ ok: true, scope: 'local' });
+
+      const gitName = execFileSync('git', ['config', '--local', '--get', 'user.name'], {
+        cwd: getProjectDir('proj-id-set', testDataDir),
+        encoding: 'utf8',
+      }).trim();
+      expect(gitName).toBe('Alice Dev');
+    });
+
+    it('handles GitHub accounts, auth sessions, repos, owners, and clone-github routes', async () => {
+      vi.spyOn(githubAuth, 'listGitHubAccounts').mockResolvedValue([
+        { login: 'alice', active: true, host: 'github.com', scopes: ['repo'] },
+      ]);
+      vi.spyOn(githubAuth.githubAuthSessions, 'startLoginSession').mockResolvedValue({
+        id: 'sess-123',
+        status: 'pending',
+        deviceCode: 'ABCD-1234',
+        verificationUrl: 'https://github.com/login/device',
+        account: null,
+        error: null,
+        createdAt: 1700000000000,
+      });
+      vi.spyOn(githubAuth.githubAuthSessions, 'getSession').mockImplementation((sid) =>
+        sid === 'sess-123'
+          ? {
+              id: 'sess-123',
+              status: 'authenticated',
+              deviceCode: 'ABCD-1234',
+              verificationUrl: 'https://github.com/login/device',
+              account: 'alice',
+              error: null,
+              createdAt: 1700000000000,
+            }
+          : null
+      );
+      vi.spyOn(githubAuth.githubAuthSessions, 'cancelSession').mockImplementation((sid) =>
+        sid === 'sess-123'
+          ? {
+              id: 'sess-123',
+              status: 'cancelled',
+              deviceCode: 'ABCD-1234',
+              verificationUrl: 'https://github.com/login/device',
+              account: null,
+              error: null,
+              createdAt: 1700000000000,
+            }
+          : null
+      );
+      const listReposSpy = vi.spyOn(githubRepos, 'listGitHubRepositories').mockResolvedValue([
+        {
+          name: 'demo',
+          nameWithOwner: 'alice/demo',
+          owner: 'alice',
+          url: 'https://github.com/alice/demo',
+          isPrivate: true,
+          defaultBranch: 'main',
+          updatedAt: '2026-12-01T00:00:00Z',
+        },
+      ]);
+      const listOwnersSpy = vi.spyOn(githubRepos, 'listGitHubOwners').mockResolvedValue([
+        { login: 'alice', type: 'user' },
+      ]);
+      vi.spyOn(githubRepos, 'cloneGitHubRepoAsProject').mockImplementation(async (params) => {
+        const saved = saveProject(
+          'proj-cloned-1',
+          { format: 'revyme-v1', files: { 'app/page.tsx': 'cloned' } },
+          params.projectName || 'Cloned',
+          testDataDir,
+          params.folderId ?? null
+        );
+        return {
+          projectId: saved.id,
+          projectDir: getProjectDir(saved.id, testDataDir),
+          repoUrl: 'https://github.com/alice/demo.git',
+          branch: 'main',
+          project: saved,
+        };
+      });
+
+      const accRes = await dispatch({ method: 'GET', url: '/api/github/accounts' });
+      expect(accRes.status).toBe(200);
+      expect(accRes.body.accounts).toHaveLength(1);
+
+      const startRes = await dispatch({ method: 'POST', url: '/api/github/auth/start', body: {} });
+      expect(startRes.status).toBe(200);
+      expect(startRes.body.session.deviceCode).toBe('ABCD-1234');
+
+      const statusRes = await dispatch({ method: 'GET', url: '/api/github/auth/status/sess-123' });
+      expect(statusRes.status).toBe(200);
+      expect(statusRes.body.session.status).toBe('authenticated');
+
+      const missingSess = await dispatch({ method: 'GET', url: '/api/github/auth/status/unknown' });
+      expect(missingSess.status).toBe(404);
+
+      const cancelRes = await dispatch({ method: 'POST', url: '/api/github/auth/cancel/sess-123' });
+      expect(cancelRes.status).toBe(200);
+      expect(cancelRes.body.session.status).toBe('cancelled');
+
+      const reposRes = await dispatch({
+        method: 'GET',
+        url: '/api/github/repos?account=alice&query=demo&limit=10',
+      });
+      expect(reposRes.status).toBe(200);
+      expect(listReposSpy).toHaveBeenCalledWith({ account: 'alice', query: 'demo', limit: 10 });
+      expect(reposRes.body.repos).toHaveLength(1);
+
+      const badLimitRes = await dispatch({ method: 'GET', url: '/api/github/repos?limit=abc' });
+      expect(badLimitRes.status).toBe(400);
+
+      const ownersRes = await dispatch({ method: 'GET', url: '/api/github/owners?account=alice' });
+      expect(ownersRes.status).toBe(200);
+      expect(listOwnersSpy).toHaveBeenCalledWith({ account: 'alice' });
+
+      const cloneRes = await dispatch({
+        method: 'POST',
+        url: '/api/projects/clone-github',
+        body: { repo: 'alice/demo', projectName: 'Demo Clone', account: 'alice' },
+      });
+      expect(cloneRes.status).toBe(201);
+      expect(cloneRes.body.ok).toBe(true);
+      expect(cloneRes.body.projectId).toBe('proj-cloned-1');
+
+      const publishSpy = vi.spyOn(githubRepos, 'createAndPublishGitHubRepo').mockResolvedValue({
+        projectId: 'proj-cloned-1',
+        owner: 'alice',
+        name: 'demo-clone',
+        repoUrl: 'https://github.com/alice/demo-clone.git',
+        branch: 'main',
+        pushed: true,
+      });
+      const connectSpy = vi.spyOn(githubRepos, 'connectExistingGitHubRepo').mockResolvedValue({
+        projectId: 'proj-cloned-1',
+        owner: 'alice',
+        name: 'demo-clone',
+        repoUrl: 'https://github.com/alice/demo-clone.git',
+        remoteUrl: 'https://github.com/alice/demo-clone.git',
+        branch: 'main',
+        fetched: true,
+      });
+
+      const badPublish = await dispatch({
+        method: 'POST',
+        url: '/api/projects/proj-cloned-1/git/publish-github',
+        body: {},
+      });
+      expect(badPublish.status).toBe(400);
+
+      const pubRes = await dispatch({
+        method: 'POST',
+        url: '/api/projects/proj-cloned-1/git/publish-github',
+        body: { name: 'demo-clone', owner: 'alice', visibility: 'private', account: 'alice' },
+      });
+      expect(pubRes.status).toBe(201);
+      expect(pubRes.body).toMatchObject({ ok: true, pushed: true, name: 'demo-clone' });
+      expect(publishSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ projectId: 'proj-cloned-1', name: 'demo-clone', visibility: 'private' })
+      );
+
+      const connRes = await dispatch({
+        method: 'POST',
+        url: '/api/projects/proj-cloned-1/git/connect-github',
+        body: { repo: 'alice/demo-clone', account: 'alice' },
+      });
+      expect(connRes.status).toBe(200);
+      expect(connRes.body).toMatchObject({ ok: true, fetched: true, owner: 'alice' });
+      expect(connectSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ projectId: 'proj-cloned-1', repo: 'alice/demo-clone' })
+      );
+    });
+
+    it('handles project git branches, checkout, commit, history, diff, restore, and editor notifications', async () => {
+      const notifyProjectSnapshotChanged = vi.fn().mockResolvedValue([]);
+      const notifyDashboards = vi.fn().mockReturnValue(0);
+      const bridge = {
+        middleware: () => (_req: any, _res: any, next: () => void) => next(),
+        notifyProjectSnapshotChanged,
+        notifyDashboards,
+      };
+      const plugin = selfHostApiPlugin({
+        bridge: bridge as any,
+        manager: mockManager,
+        autoStartMcpHttp: false,
+        enableWatcher: true,
+      });
+      const gitDispatch = createDispatcher(plugin);
+
+      saveProject(
+        'proj-git-flow',
+        { format: 'revyme-v1', files: { 'app/page.tsx': 'export default () => <div>v1</div>;\n' } },
+        'Git Flow',
+        testDataDir
+      );
+
+      const initRes = await gitDispatch({ method: 'POST', url: '/api/projects/proj-git-flow/git/init' });
+      expect(initRes.status).toBe(200);
+      expect(initRes.body).toMatchObject({ ok: true, initialized: true, branch: 'main' });
+      const initialSha = initRes.body.sha;
+
+      const createBranchRes = await gitDispatch({
+        method: 'POST',
+        url: '/api/projects/proj-git-flow/git/branches',
+        body: { name: 'feature-hero' },
+      });
+      expect(createBranchRes.status).toBe(201);
+      expect(createBranchRes.body.branch).toBe('feature-hero');
+
+      const listBranchesRes = await gitDispatch({
+        method: 'GET',
+        url: '/api/projects/proj-git-flow/git/branches',
+      });
+      expect(listBranchesRes.status).toBe(200);
+      expect(listBranchesRes.body.branches.map((b: any) => b.name)).toEqual(
+        expect.arrayContaining(['main', 'feature-hero'])
+      );
+
+      // Edit file and commit on feature-hero
+      const pagePath = path.join(getProjectDir('proj-git-flow', testDataDir), 'app', 'page.tsx');
+      fs.writeFileSync(pagePath, 'export default () => <div>v2-hero</div>;\n', 'utf8');
+
+      const commitRes = await gitDispatch({
+        method: 'POST',
+        url: '/api/projects/proj-git-flow/git/commit',
+        body: { message: 'Hero update', paths: ['app/page.tsx'] },
+      });
+      expect(commitRes.status).toBe(200);
+      expect(commitRes.body.ok).toBe(true);
+      expect(commitRes.body.filesCommitted).toContain('app/page.tsx');
+      const v2Sha = commitRes.body.sha;
+
+      const histRes = await gitDispatch({
+        method: 'GET',
+        url: '/api/projects/proj-git-flow/git/history?limit=10&branch=feature-hero',
+      });
+      expect(histRes.status).toBe(200);
+      expect(histRes.body.commits).toHaveLength(2);
+
+      const diffRes = await gitDispatch({
+        method: 'GET',
+        url: `/api/projects/proj-git-flow/git/commits/${v2Sha}`,
+      });
+      expect(diffRes.status).toBe(200);
+      expect(diffRes.body.diff).toContain('v2-hero');
+
+      const badShaRes = await gitDispatch({
+        method: 'GET',
+        url: '/api/projects/proj-git-flow/git/commits/not-hex!',
+      });
+      expect(badShaRes.status).toBe(400);
+
+      // Restore single file back to initialSha
+      const restoreFileRes = await gitDispatch({
+        method: 'POST',
+        url: '/api/projects/proj-git-flow/git/restore-file',
+        body: { sha: initialSha, filePath: 'app/page.tsx' },
+      });
+      expect(restoreFileRes.status).toBe(200);
+      expect(restoreFileRes.body.committed).toBe(true);
+      expect(fs.readFileSync(pagePath, 'utf8')).toContain('v1');
+      expect(notifyProjectSnapshotChanged).toHaveBeenCalled();
+
+      notifyProjectSnapshotChanged.mockClear();
+      const checkoutRes = await gitDispatch({
+        method: 'POST',
+        url: '/api/projects/proj-git-flow/git/checkout',
+        body: { branch: 'main' },
+      });
+      expect(checkoutRes.status).toBe(200);
+      expect(checkoutRes.body.branch).toBe('main');
+      expect(notifyProjectSnapshotChanged).toHaveBeenCalledWith(
+        expect.objectContaining({ projectId: 'proj-git-flow', branchId: 'main' }),
+        2500
+      );
+
+      // Restore full project commit on feature-hero or main
+      const restoreCommitRes = await gitDispatch({
+        method: 'POST',
+        url: '/api/projects/proj-git-flow/git/restore-commit',
+        body: { sha: initialSha },
+      });
+      expect(restoreCommitRes.status).toBe(200);
+
+      // Delete feature-hero branch
+      notifyProjectSnapshotChanged.mockClear();
+      const delBranchRes = await gitDispatch({
+        method: 'DELETE',
+        url: '/api/projects/proj-git-flow/git/branches/feature-hero?force=true',
+      });
+      expect(delBranchRes.status).toBe(200);
+      expect(delBranchRes.body).toMatchObject({ ok: true, deleted: true, branch: 'feature-hero' });
+      expect(notifyProjectSnapshotChanged).toHaveBeenCalledWith(
+        expect.objectContaining({ projectId: 'proj-git-flow', branchId: 'main' }),
+        2500
+      );
+    }, 15_000);
+
+    it('handles remote fetch/incoming/push/pull/merge/resolve-conflicts and workspace sync routes', async () => {
+      const notifyProjectSnapshotChanged = vi.fn().mockResolvedValue([]);
+      const notifyDashboards = vi.fn().mockReturnValue(1);
+      const bridge = {
+        middleware: () => (_req: any, _res: any, next: () => void) => next(),
+        notifyProjectSnapshotChanged,
+        notifyDashboards,
+      };
+      const plugin = selfHostApiPlugin({ bridge: bridge as any, manager: mockManager, autoStartMcpHttp: false });
+      const wsDispatch = createDispatcher(plugin);
+
+      const projBareDir = fs.mkdtempSync(path.join(os.tmpdir(), 'revyme-api-proj-bare-'));
+      const wsBareDir = fs.mkdtempSync(path.join(os.tmpdir(), 'revyme-api-ws-bare-'));
+      try {
+        execFileSync('git', ['init', '--bare', '-b', 'main'], { cwd: projBareDir, stdio: 'ignore' });
+        execFileSync('git', ['init', '--bare', '-b', 'main'], { cwd: wsBareDir, stdio: 'ignore' });
+
+        saveWorkspaceFolder('API Folder', testDataDir);
+        saveProject(
+          'proj-remote-api',
+          { format: 'revyme-v1', files: { 'app/page.tsx': 'export default () => <div>base</div>;\n' } },
+          'Remote API Site',
+          testDataDir
+        );
+        await wsDispatch({ method: 'POST', url: '/api/projects/proj-remote-api/git/init' });
+
+        const projDir = getProjectDir('proj-remote-api', testDataDir);
+        execFileSync('git', ['remote', 'add', 'origin', pathToFileURL(projBareDir).href], {
+          cwd: projDir,
+          stdio: 'ignore',
+        });
+
+        const pushRes = await wsDispatch({
+          method: 'POST',
+          url: '/api/projects/proj-remote-api/git/push',
+          body: {},
+        });
+        expect(pushRes.status).toBe(200);
+        expect(pushRes.body).toMatchObject({ ok: true, pushed: true, branch: 'main' });
+
+        const fetchRes = await wsDispatch({
+          method: 'POST',
+          url: '/api/projects/proj-remote-api/git/fetch',
+        });
+        expect(fetchRes.status).toBe(200);
+        expect(fetchRes.body).toMatchObject({ ok: true, fetched: true });
+
+        const incomingRes = await wsDispatch({
+          method: 'GET',
+          url: '/api/projects/proj-remote-api/git/incoming',
+        });
+        expect(incomingRes.status).toBe(200);
+        expect(incomingRes.body.commits).toEqual([]);
+
+        // Create branch conflict scenario for merge + resolve-conflicts routes
+        await wsDispatch({
+          method: 'POST',
+          url: '/api/projects/proj-remote-api/git/branches',
+          body: { name: 'branch-a' },
+        });
+        const pagePath = path.join(projDir, 'app', 'page.tsx');
+        fs.writeFileSync(pagePath, 'export default () => <div>from-a</div>;\n', 'utf8');
+        await wsDispatch({
+          method: 'POST',
+          url: '/api/projects/proj-remote-api/git/commit',
+          body: { message: 'Commit A', paths: ['app/page.tsx'] },
+        });
+
+        await wsDispatch({
+          method: 'POST',
+          url: '/api/projects/proj-remote-api/git/checkout',
+          body: { branch: 'main' },
+        });
+        fs.writeFileSync(pagePath, 'export default () => <div>from-main</div>;\n', 'utf8');
+        await wsDispatch({
+          method: 'POST',
+          url: '/api/projects/proj-remote-api/git/commit',
+          body: { message: 'Commit Main', paths: ['app/page.tsx'] },
+        });
+
+        const mergeConflictRes = await wsDispatch({
+          method: 'POST',
+          url: '/api/projects/proj-remote-api/git/merge',
+          body: { sourceBranch: 'branch-a' },
+        });
+        expect(mergeConflictRes.status).toBe(200);
+        expect(mergeConflictRes.body.merged).toBe(false);
+        expect(mergeConflictRes.body.conflicts).toHaveLength(1);
+
+        const resolveRes = await wsDispatch({
+          method: 'POST',
+          url: '/api/projects/proj-remote-api/git/resolve-conflicts',
+          body: {
+            sourceRef: 'branch-a',
+            resolutions: [{ path: 'app/page.tsx', strategy: 'manual', content: 'export default () => <div>merged</div>;\n' }],
+          },
+        });
+        expect(resolveRes.status).toBe(200);
+        expect(resolveRes.body).toMatchObject({ ok: true, merged: true });
+        expect(fs.readFileSync(pagePath, 'utf8')).toContain('merged');
+
+        const pullRes = await wsDispatch({
+          method: 'POST',
+          url: '/api/projects/proj-remote-api/git/pull',
+          body: {},
+        });
+        expect(pullRes.status).toBe(200);
+        expect(pullRes.body.merged).toBe(true);
+
+        // Workspace sync routes
+        const wsStatusBefore = await wsDispatch({ method: 'GET', url: '/api/workspace/sync/status' });
+        expect(wsStatusBefore.status).toBe(200);
+        expect(wsStatusBefore.body).toMatchObject({ ok: true, initialized: false });
+
+        const wsBadConnect = await wsDispatch({
+          method: 'POST',
+          url: '/api/workspace/sync/connect',
+          body: {},
+        });
+        expect(wsBadConnect.status).toBe(400);
+
+        const wsConnect = await wsDispatch({
+          method: 'POST',
+          url: '/api/workspace/sync/connect',
+          body: { remoteUrlOverride: pathToFileURL(wsBareDir).href },
+        });
+        expect(wsConnect.status).toBe(200);
+        expect(wsConnect.body).toMatchObject({ ok: true, connected: true });
+
+        const wsRun = await wsDispatch({
+          method: 'POST',
+          url: '/api/workspace/sync/run',
+          body: { pushLocal: true },
+        });
+        expect(wsRun.status).toBe(200);
+        expect(wsRun.body.ok).toBe(true);
+        expect(wsRun.body.registry.synced).toBe(true);
+        expect(notifyDashboards).toHaveBeenCalledWith('workspaceSynced', expect.objectContaining({
+          registry: expect.objectContaining({ synced: true }),
+        }));
+      } finally {
+        fs.rmSync(projBareDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        fs.rmSync(wsBareDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      }
+    }, 20_000);
   });
 });
 

@@ -37,6 +37,42 @@ import {
   withProjectFileLock,
 } from './folder-storage';
 import { ProjectFolderWatcher } from './project-watcher';
+import { writeJsonAtomicSync } from './fs-atomic';
+import { checkGitEnvironment, GitCommandError, setGitIdentity, withProjectGitLock } from './git/git-tools';
+import { githubAuthSessions, listGitHubAccounts } from './git/github-auth';
+import {
+  cloneGitHubRepoAsProject,
+  connectExistingGitHubRepo,
+  createAndPublishGitHubRepo,
+  listGitHubOwners,
+  listGitHubRepositories,
+} from './git/github-repos';
+import {
+  commitProjectChanges,
+  createProjectBranch,
+  deleteProjectBranch,
+  fetchProjectRemote,
+  getIncomingCommits,
+  getProjectGitStatus,
+  initProjectGit,
+  listProjectBranches,
+  mergeProjectBranch,
+  pullProjectBranch,
+  pushProjectBranch,
+  switchProjectBranch,
+} from './git/git-operations';
+import { applyConflictResolutions } from './git/git-conflicts';
+import {
+  getCommitDiff,
+  getProjectGitHistory,
+  restoreFileFromCommit,
+  restoreProjectFromCommit,
+} from './git/git-history';
+import {
+  connectWorkspaceRegistry,
+  getWorkspaceSyncStatus,
+  syncAllProjects,
+} from './git/workspace-registry';
 
 
 
@@ -70,6 +106,121 @@ function sendJson(res: any, status: number, data: any) {
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json');
   res.end(JSON.stringify(data));
+}
+
+function makeGitRouteError(code: string, message: string, status: number): Error {
+  const err: any = new Error(message);
+  err.code = code;
+  err.status = status;
+  return err;
+}
+
+async function readJsonObjectBody(req: any): Promise<Record<string, any>> {
+  const buf = await readBodyBuffer(req);
+  const raw = buf.toString('utf-8').trim();
+  if (!raw) return {};
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw makeGitRouteError('VALIDATION_ERROR', 'Request body must be a JSON object.', 400);
+  }
+  return parsed;
+}
+
+function mapGitError(err: any): { status: number; code: string; message: string } {
+  const message = err?.message ? String(err.message) : 'Git operation failed';
+  const rawCode = typeof err?.code === 'string' ? err.code : '';
+
+  if (rawCode === 'BRANCH_MISMATCH' || rawCode === 'REVISION_CONFLICT' || err?.status === 409) {
+    return { status: 409, code: rawCode || 'CONFLICT', message };
+  }
+  if (
+    rawCode === 'PROJECT_NOT_FOUND' ||
+    rawCode === 'COMMIT_NOT_FOUND' ||
+    rawCode === 'BRANCH_NOT_FOUND' ||
+    rawCode === 'FILE_NOT_IN_COMMIT' ||
+    rawCode === 'SESSION_NOT_FOUND' ||
+    err?.status === 404
+  ) {
+    return { status: 404, code: rawCode || 'NOT_FOUND', message };
+  }
+  if (
+    rawCode.startsWith('INVALID_') ||
+    rawCode === 'VALIDATION_ERROR' ||
+    rawCode === 'GIT_NOT_INITIALIZED' ||
+    err?.status === 400 ||
+    err instanceof SyntaxError
+  ) {
+    return {
+      status: 400,
+      code: err instanceof SyntaxError ? 'INVALID_JSON' : rawCode || 'VALIDATION_ERROR',
+      message,
+    };
+  }
+
+  if (err instanceof GitCommandError) {
+    if (rawCode === 'GH_NOT_FOUND') {
+      return { status: 400, code: 'GH_NOT_FOUND', message };
+    }
+    return { status: 500, code: rawCode || 'GIT_COMMAND_FAILED', message };
+  }
+
+  if (/not found as a folder project|project .* not found/i.test(message)) {
+    return { status: 404, code: 'PROJECT_NOT_FOUND', message };
+  }
+  if (/branch .* does not exist/i.test(message)) {
+    return { status: 404, code: 'BRANCH_NOT_FOUND', message };
+  }
+  if (/already exists/i.test(message)) {
+    return { status: 409, code: 'ALREADY_EXISTS', message };
+  }
+  if (
+    /^(invalid|unsupported|embedded credentials|nothing to commit|cannot |remote "origin" is not configured|no upstream|unresolved merge|manual resolution|paths must|commit message|either "repo"|project .* does not have an initialized git|protocol |workspace sync )/i.test(
+      message,
+    )
+  ) {
+    return { status: 400, code: rawCode || 'VALIDATION_ERROR', message };
+  }
+
+  return { status: 500, code: rawCode || 'INTERNAL_ERROR', message };
+}
+
+function sendGitApiError(res: any, err: any): void {
+  const mapped = mapGitError(err);
+  sendJson(res, mapped.status, {
+    ok: false,
+    error: mapped.message,
+    code: mapped.code,
+  });
+}
+
+async function bumpProjectRevisionAfterGit(projectId: string): Promise<{ baseRevision: number; revision: number } | null> {
+  if (!isFolderProject(projectId)) return null;
+  const projectDir = getProjectDir(projectId);
+  return withProjectFileLock(projectDir, () => {
+    const statePath = path.join(projectDir, '.revyme', 'local', 'state.json');
+    let current: Record<string, any> = {};
+    if (fs.existsSync(statePath)) {
+      try {
+        current = JSON.parse(fs.readFileSync(statePath, 'utf8')) as Record<string, any>;
+      } catch {
+        current = {};
+      }
+    }
+    const baseRevision = typeof current.revision === 'number' ? current.revision : 1;
+    const revision = baseRevision + 1;
+    const nextState: Record<string, unknown> = {
+      revision,
+      updatedAt: Date.now(),
+    };
+    if (typeof current.persistenceRevision === 'number') {
+      nextState.persistenceRevision = current.persistenceRevision;
+    }
+    if (typeof current.activeBranchId === 'string') {
+      nextState.activeBranchId = current.activeBranchId;
+    }
+    writeJsonAtomicSync(statePath, nextState);
+    return { baseRevision, revision };
+  });
 }
 
 function parseMultipartFile(body: Buffer, contentType: string): { filename: string; buffer: Buffer; fields?: Record<string, string> } | null {
@@ -838,6 +989,438 @@ export function selfHostApiPlugin(options?: SelfHostApiPluginOptions): Plugin {
             return sendJson(res, 404, { error: err.message || 'Project not found', code: err.code });
           }
           return sendJson(res, 400, { error: err.message || 'Failed to apply file delta' });
+        }
+      }
+
+      const parsedReqUrl = new URL(url || '/', 'http://localhost');
+      const pathname = parsedReqUrl.pathname;
+      const searchParams = parsedReqUrl.searchParams;
+
+      const notifyProjectSnapshot = (projectId: string, bump: { baseRevision: number; revision: number } | null) => {
+        if (!bridge) return;
+        let branchId = 'main';
+        try {
+          if (isFolderProject(projectId)) {
+            branchId = readGitBranchHeader(getProjectDir(projectId)).activeBranchId;
+          }
+        } catch {
+          // fallback to main
+        }
+        const payload = {
+          projectId,
+          branchId,
+          baseRevision: bump?.baseRevision ?? 0,
+          revision: bump?.revision ?? 1,
+        };
+        if (typeof (bridge as any).notifyProjectSnapshotChanged === 'function') {
+          void (bridge as any).notifyProjectSnapshotChanged(payload, 2500).catch(() => {});
+        } else if (typeof (bridge as any).sendToEditors === 'function') {
+          void (bridge as any).sendToEditors('projectSnapshotChanged', payload, 2500).catch(() => {});
+        }
+      };
+
+      const withWatcherPausedAndNotify = async <T>(
+        projectId: string,
+        shouldNotify: (result: T) => boolean,
+        fn: () => Promise<T>,
+      ): Promise<T> => {
+        if (enableWatcher) {
+          watcher.unwatch(projectId);
+        }
+        let result: T;
+        try {
+          result = await fn();
+        } finally {
+          if (enableWatcher && isFolderProject(projectId)) {
+            watcher.watch(projectId);
+          }
+        }
+        if (shouldNotify(result)) {
+          const bump = await bumpProjectRevisionAfterGit(projectId).catch(() => null);
+          notifyProjectSnapshot(projectId, bump);
+        }
+        return result;
+      };
+
+      // ─── Git Environment & Identity routes ────────────────────────────────
+      if (pathname === '/api/git/environment' && method === 'GET') {
+        try {
+          const envStatus = await checkGitEnvironment();
+          return sendJson(res, 200, { ok: true, ...envStatus });
+        } catch (err: any) {
+          return sendGitApiError(res, err);
+        }
+      }
+
+      if (pathname === '/api/git/identity' && method === 'POST') {
+        try {
+          const body = await readJsonObjectBody(req);
+          let scopeDir: string | undefined;
+          if (body.projectId !== undefined && body.projectId !== null && body.projectId !== '') {
+            const projectId = String(body.projectId);
+            if (!isFolderProject(projectId)) {
+              throw makeGitRouteError('PROJECT_NOT_FOUND', `Project "${projectId}" not found.`, 404);
+            }
+            scopeDir = getProjectDir(projectId);
+          }
+          await setGitIdentity(body.name, body.email, scopeDir);
+          return sendJson(res, 200, {
+            ok: true,
+            name: String(body.name).trim(),
+            email: String(body.email).trim(),
+            scope: scopeDir ? 'local' : 'global',
+          });
+        } catch (err: any) {
+          return sendGitApiError(res, err);
+        }
+      }
+
+      // ─── GitHub Account, Auth & Discovery routes ──────────────────────────
+      if (pathname === '/api/github/accounts' && method === 'GET') {
+        try {
+          const accounts = await listGitHubAccounts();
+          return sendJson(res, 200, { ok: true, accounts });
+        } catch (err: any) {
+          return sendGitApiError(res, err);
+        }
+      }
+
+      if (pathname === '/api/github/auth/start' && method === 'POST') {
+        try {
+          await readJsonObjectBody(req);
+          const session = await githubAuthSessions.startLoginSession();
+          return sendJson(res, 200, { ok: true, session });
+        } catch (err: any) {
+          return sendGitApiError(res, err);
+        }
+      }
+
+      const ghAuthStatusMatch = pathname.match(/^\/api\/github\/auth\/status\/([^/]+)$/);
+      if (ghAuthStatusMatch && method === 'GET') {
+        const sessionId = decodeURIComponent(ghAuthStatusMatch[1]);
+        const session = githubAuthSessions.getSession(sessionId);
+        if (!session) {
+          return sendGitApiError(res, makeGitRouteError('SESSION_NOT_FOUND', `Auth session "${sessionId}" not found.`, 404));
+        }
+        return sendJson(res, 200, { ok: true, session });
+      }
+
+      const ghAuthCancelMatch = pathname.match(/^\/api\/github\/auth\/cancel\/([^/]+)$/);
+      if (ghAuthCancelMatch && method === 'POST') {
+        const sessionId = decodeURIComponent(ghAuthCancelMatch[1]);
+        const session = githubAuthSessions.cancelSession(sessionId);
+        if (!session) {
+          return sendGitApiError(res, makeGitRouteError('SESSION_NOT_FOUND', `Auth session "${sessionId}" not found.`, 404));
+        }
+        return sendJson(res, 200, { ok: true, session });
+      }
+
+      if (pathname === '/api/github/repos' && method === 'GET') {
+        try {
+          const account = searchParams.get('account') || undefined;
+          const query = searchParams.get('query') || undefined;
+          const rawLimit = searchParams.get('limit');
+          let limit: number | undefined;
+          if (rawLimit !== null && rawLimit !== '') {
+            const parsedLimit = Number(rawLimit);
+            if (!Number.isInteger(parsedLimit) || parsedLimit <= 0) {
+              throw makeGitRouteError('VALIDATION_ERROR', 'Query parameter "limit" must be a positive integer.', 400);
+            }
+            limit = parsedLimit;
+          }
+          const repos = await listGitHubRepositories({ account, query, limit });
+          return sendJson(res, 200, { ok: true, repos });
+        } catch (err: any) {
+          return sendGitApiError(res, err);
+        }
+      }
+
+      if (pathname === '/api/github/owners' && method === 'GET') {
+        try {
+          const account = searchParams.get('account') || undefined;
+          const owners = await listGitHubOwners({ account });
+          return sendJson(res, 200, { ok: true, owners });
+        } catch (err: any) {
+          return sendGitApiError(res, err);
+        }
+      }
+
+      // ─── POST /api/projects/clone-github ──────────────────────────────────
+      if (pathname === '/api/projects/clone-github' && method === 'POST') {
+        try {
+          const body = await readJsonObjectBody(req);
+          if (typeof body.repo !== 'string' || !body.repo.trim()) {
+            throw makeGitRouteError('VALIDATION_ERROR', 'Field "repo" is required.', 400);
+          }
+          const cloned = await cloneGitHubRepoAsProject({
+            repo: body.repo,
+            projectName: typeof body.projectName === 'string' ? body.projectName : undefined,
+            folderId: body.folderId !== undefined ? body.folderId : undefined,
+            account: typeof body.account === 'string' ? body.account : undefined,
+          });
+          if (enableWatcher) {
+            watcher.watch(cloned.projectId);
+          }
+          return sendJson(res, 201, { ok: true, ...cloned });
+        } catch (err: any) {
+          return sendGitApiError(res, err);
+        }
+      }
+
+      // ─── Workspace Sync routes ────────────────────────────────────────────
+      if (pathname === '/api/workspace/sync/status' && method === 'GET') {
+        try {
+          const status = await getWorkspaceSyncStatus();
+          return sendJson(res, 200, { ok: true, ...status });
+        } catch (err: any) {
+          return sendGitApiError(res, err);
+        }
+      }
+
+      if (pathname === '/api/workspace/sync/connect' && method === 'POST') {
+        try {
+          const body = await readJsonObjectBody(req);
+          const result = await connectWorkspaceRegistry({
+            repo: typeof body.repo === 'string' ? body.repo : undefined,
+            createName: typeof body.createName === 'string' ? body.createName : undefined,
+            owner: typeof body.owner === 'string' ? body.owner : undefined,
+            visibility: body.visibility,
+            account: typeof body.account === 'string' ? body.account : undefined,
+            remoteUrlOverride: typeof body.remoteUrlOverride === 'string' ? body.remoteUrlOverride : undefined,
+          });
+          return sendJson(res, 200, { ok: true, ...result });
+        } catch (err: any) {
+          return sendGitApiError(res, err);
+        }
+      }
+
+      if (pathname === '/api/workspace/sync/run' && method === 'POST') {
+        try {
+          const body = await readJsonObjectBody(req);
+          const result = await syncAllProjects({
+            account: typeof body.account === 'string' ? body.account : undefined,
+            pushLocal: typeof body.pushLocal === 'boolean' ? body.pushLocal : undefined,
+          });
+          for (const outcome of result.results) {
+            if (outcome.action === 'cloned' && enableWatcher && isFolderProject(outcome.projectId)) {
+              watcher.watch(outcome.projectId);
+            } else if (outcome.action === 'pulled') {
+              const bump = await bumpProjectRevisionAfterGit(outcome.projectId).catch(() => null);
+              notifyProjectSnapshot(outcome.projectId, bump);
+            }
+          }
+          (bridge as any)?.notifyDashboards?.('workspaceSynced', result);
+          return sendJson(res, 200, { ok: true, ...result });
+        } catch (err: any) {
+          return sendGitApiError(res, err);
+        }
+      }
+
+      // ─── Per-Project Git routes (MUST precede projectRouteMatch) ──────────
+      const projectGitMatch = pathname.match(/^\/api\/projects\/([^/]+)\/git\/(.+)$/);
+      if (projectGitMatch) {
+        const id = decodeURIComponent(projectGitMatch[1]);
+        const gitSubPath = projectGitMatch[2];
+
+        try {
+          if (gitSubPath === 'status' && method === 'GET') {
+            const status = await getProjectGitStatus(id);
+            return sendJson(res, 200, { ok: true, ...status });
+          }
+
+          if (gitSubPath === 'init' && method === 'POST') {
+            const result = await initProjectGit(id);
+            return sendJson(res, 200, { ok: true, ...result });
+          }
+
+          if (gitSubPath === 'branches' && method === 'GET') {
+            const branches = await listProjectBranches(id);
+            return sendJson(res, 200, { ok: true, branches });
+          }
+
+          if (gitSubPath === 'branches' && method === 'POST') {
+            const body = await readJsonObjectBody(req);
+            const result = await withWatcherPausedAndNotify(
+              id,
+              () => true,
+              () => createProjectBranch(id, body.name, body.fromBranch),
+            );
+            return sendJson(res, 201, { ok: true, ...result });
+          }
+
+          const branchDeleteMatch = gitSubPath.match(/^branches\/(.+)$/);
+          if (branchDeleteMatch && method === 'DELETE') {
+            const branchName = decodeURIComponent(branchDeleteMatch[1]);
+            const force = searchParams.get('force') === 'true' || searchParams.get('force') === '1';
+            const result = await withWatcherPausedAndNotify(
+              id,
+              () => true,
+              () => deleteProjectBranch(id, branchName, force),
+            );
+            return sendJson(res, 200, { ok: true, ...result });
+          }
+
+          if (gitSubPath === 'checkout' && method === 'POST') {
+            const body = await readJsonObjectBody(req);
+            const result = await withWatcherPausedAndNotify(
+              id,
+              () => true,
+              () => switchProjectBranch(id, body.branch),
+            );
+            return sendJson(res, 200, { ok: true, ...result });
+          }
+
+          if (gitSubPath === 'commit' && method === 'POST') {
+            const body = await readJsonObjectBody(req);
+            const result = await commitProjectChanges(id, {
+              message: body.message,
+              paths: body.paths,
+              all: body.all,
+            });
+            return sendJson(res, 200, { ok: true, ...result });
+          }
+
+          if (gitSubPath === 'fetch' && method === 'POST') {
+            const result = await fetchProjectRemote(id);
+            return sendJson(res, 200, { ok: true, ...result });
+          }
+
+          if (gitSubPath === 'incoming' && method === 'GET') {
+            const result = await getIncomingCommits(id);
+            return sendJson(res, 200, { ok: true, ...result });
+          }
+
+          if (gitSubPath === 'push' && method === 'POST') {
+            const body = await readJsonObjectBody(req);
+            const result = await pushProjectBranch(id, {
+              branch: typeof body.branch === 'string' ? body.branch : undefined,
+              forceWithLease: typeof body.forceWithLease === 'boolean' ? body.forceWithLease : undefined,
+            });
+            return sendJson(res, 200, { ok: true, ...result });
+          }
+
+          if (gitSubPath === 'pull' && method === 'POST') {
+            const body = await readJsonObjectBody(req);
+            const result = await withWatcherPausedAndNotify(
+              id,
+              (r) => Boolean(r.updated),
+              () => pullProjectBranch(id, {
+                noFastForward: typeof body.noFastForward === 'boolean' ? body.noFastForward : undefined,
+              }),
+            );
+            return sendJson(res, 200, { ok: true, ...result });
+          }
+
+          if (gitSubPath === 'merge' && method === 'POST') {
+            const body = await readJsonObjectBody(req);
+            const result = await withWatcherPausedAndNotify(
+              id,
+              (r) => Boolean(r.merged),
+              () => mergeProjectBranch(id, body.sourceBranch),
+            );
+            return sendJson(res, 200, { ok: true, ...result });
+          }
+
+          if (gitSubPath === 'resolve-conflicts' && method === 'POST') {
+            const body = await readJsonObjectBody(req);
+            if (!isFolderProject(id)) {
+              throw makeGitRouteError('PROJECT_NOT_FOUND', `Project "${id}" not found.`, 404);
+            }
+            if (typeof body.sourceRef !== 'string' || !Array.isArray(body.resolutions)) {
+              throw makeGitRouteError(
+                'VALIDATION_ERROR',
+                'Fields "sourceRef" (string) and "resolutions" (array) are required.',
+                400,
+              );
+            }
+            const result = await withWatcherPausedAndNotify(
+              id,
+              () => true,
+              () =>
+                withProjectGitLock(id, () =>
+                  applyConflictResolutions(getProjectDir(id), body.sourceRef, body.resolutions, {
+                    commitMessage: typeof body.commitMessage === 'string' ? body.commitMessage : undefined,
+                  }),
+                ),
+            );
+            return sendJson(res, 200, { ok: true, ...result });
+          }
+
+          if (gitSubPath === 'publish-github' && method === 'POST') {
+            const body = await readJsonObjectBody(req);
+            if (typeof body.name !== 'string' || !body.name.trim()) {
+              throw makeGitRouteError('VALIDATION_ERROR', 'Field "name" is required.', 400);
+            }
+            const result = await createAndPublishGitHubRepo({
+              projectId: id,
+              name: body.name,
+              owner: typeof body.owner === 'string' ? body.owner : undefined,
+              visibility: body.visibility ?? 'private',
+              description: typeof body.description === 'string' ? body.description : undefined,
+              account: typeof body.account === 'string' ? body.account : undefined,
+            });
+            return sendJson(res, 201, { ok: true, ...result });
+          }
+
+          if (gitSubPath === 'connect-github' && method === 'POST') {
+            const body = await readJsonObjectBody(req);
+            if (typeof body.repo !== 'string' || !body.repo.trim()) {
+              throw makeGitRouteError('VALIDATION_ERROR', 'Field "repo" is required.', 400);
+            }
+            const result = await connectExistingGitHubRepo({
+              projectId: id,
+              repo: body.repo,
+              account: typeof body.account === 'string' ? body.account : undefined,
+              fetchAfterConnect:
+                typeof body.fetchAfterConnect === 'boolean' ? body.fetchAfterConnect : undefined,
+            });
+            return sendJson(res, 200, { ok: true, ...result });
+          }
+
+          if (gitSubPath === 'history' && method === 'GET') {
+            const rawLimit = searchParams.get('limit');
+            let limit: number | undefined;
+            if (rawLimit !== null && rawLimit !== '') {
+              const parsedLimit = Number(rawLimit);
+              if (!Number.isInteger(parsedLimit) || parsedLimit <= 0) {
+                throw makeGitRouteError('VALIDATION_ERROR', 'Query parameter "limit" must be a positive integer.', 400);
+              }
+              limit = parsedLimit;
+            }
+            const branch = searchParams.get('branch') || undefined;
+            const filePath = searchParams.get('filePath') || undefined;
+            const commits = await getProjectGitHistory(id, { limit, branch, filePath });
+            return sendJson(res, 200, { ok: true, commits });
+          }
+
+          const commitDiffMatch = gitSubPath.match(/^commits\/([^/]+)$/);
+          if (commitDiffMatch && method === 'GET') {
+            const sha = decodeURIComponent(commitDiffMatch[1]);
+            const diff = await getCommitDiff(id, sha);
+            return sendJson(res, 200, { ok: true, ...diff });
+          }
+
+          if (gitSubPath === 'restore-file' && method === 'POST') {
+            const body = await readJsonObjectBody(req);
+            const result = await withWatcherPausedAndNotify(
+              id,
+              () => true,
+              () => restoreFileFromCommit(id, body.sha, body.filePath),
+            );
+            return sendJson(res, 200, { ok: true, ...result });
+          }
+
+          if (gitSubPath === 'restore-commit' && method === 'POST') {
+            const body = await readJsonObjectBody(req);
+            const result = await withWatcherPausedAndNotify(
+              id,
+              () => true,
+              () => restoreProjectFromCommit(id, body.sha),
+            );
+            return sendJson(res, 200, { ok: true, ...result });
+          }
+        } catch (err: any) {
+          return sendGitApiError(res, err);
         }
       }
 
