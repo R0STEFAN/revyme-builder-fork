@@ -129,6 +129,8 @@ it('refuses stale duplicate plans and never overwrites an existing target', asyn
 it('recovery reload must prefer a newer server snapshot over stale local recovery', async () => {
   const f = fixture(); resetSaveRevisionForTest(); localStorage.clear();
   vi.stubGlobal('fetch', async (_url: unknown, init?: RequestInit) => {
+    // Legacy .json fixture: the real delta route answers 400 PROJECT_NOT_FOLDER and LocalBackend falls back to PUT.
+    if (init?.method === 'PATCH') return new Response(JSON.stringify({error:'Incremental file delta save requires a folder-backed project',code:'PROJECT_NOT_FOLDER'}), {status:400});
     if (init?.method === 'PUT') {
       const body = JSON.parse(init.body as string);
       try { return new Response(JSON.stringify({success:true, project:saveProject(scope.projectId, body.data, 'Review', f.dir, undefined, undefined, body.baseRevision)})); }

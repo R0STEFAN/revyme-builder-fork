@@ -140,6 +140,8 @@ describe('Regression test suite: verified resolution of review findings R1-R10',
     resetSaveRevisionForTest();
     localStorage.clear();
     vi.stubGlobal('fetch', async (_url: unknown, init?: RequestInit) => {
+      // Legacy .json fixture: the real delta route answers 400 PROJECT_NOT_FOLDER and LocalBackend falls back to PUT.
+      if (init?.method === 'PATCH') return new Response(JSON.stringify({error:'Incremental file delta save requires a folder-backed project',code:'PROJECT_NOT_FOLDER'}), {status:400});
       if (init?.method === 'PUT') {
         const body = JSON.parse(init.body as string);
         try {
@@ -175,6 +177,8 @@ describe('Regression test suite: verified resolution of review findings R1-R10',
     resetSaveRevisionForTest();
     localStorage.clear();
     vi.stubGlobal('fetch', async (_url: unknown, init?: RequestInit) => {
+      // Legacy .json fixture: the real delta route answers 400 PROJECT_NOT_FOLDER and LocalBackend falls back to PUT.
+      if (init?.method === 'PATCH') return new Response(JSON.stringify({error:'Incremental file delta save requires a folder-backed project',code:'PROJECT_NOT_FOLDER'}), {status:400});
       if (init?.method === 'PUT') {
         const body = JSON.parse(init.body as string);
         try {
