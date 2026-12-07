@@ -5,6 +5,7 @@ import {
   tokensListOperation,
   tokensGetOperation,
   tokensSetOperation,
+  tokensBatchSetOperation,
   tokensRenameOperation,
   tokensRemoveOperation,
   tokensUsageOperation,
@@ -24,6 +25,8 @@ import {
   typographyApplyOperation,
   typographyDetachOperation,
   typographyRemoveOperation,
+  typographyBatchUpdateOperation,
+  groupTypographyPresets,
 } from '../../src/operations/typography';
 import {
   fontsCatalogOperation,
@@ -33,6 +36,9 @@ import {
   fontsPreloadOperation,
   fontsTransformNextFontOperation,
 } from '../../src/operations/fonts';
+import { defaultRegistry } from '../../src/registry';
+import { createEmptyProject } from '@/code/project/project-fs';
+import { parsePresetTokens } from '@/code/generation/preset-gen';
 
 const mockContext: OperationContext = {
   createId: (kind = 'id') => `${kind}-test-123`,
@@ -618,5 +624,204 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     snapshot = { ...snapshot, files: mutableFiles };
 
     expect(snapshot.files.get('app/globals.css')).not.toContain('Acme Variable Sans');
+  });
+});
+
+// ─── Re-theming the starter design system in one call ─────────────────────────
+describe('T08: tokens.batchSet and typography.batchUpdate (atomic re-theming)', () => {
+  /** A project as "New website" seeds it — the full responsive design system. */
+  const starterSnapshot = () => createMockSnapshot({ 'app/globals.css': createEmptyProject().get('app/globals.css')! });
+  const tokenValue = (css: string, name: string) => parsePresetTokens(css).find((token) => token.name === name)?.value;
+
+  describe('tokens.batchSet', () => {
+    it('is registered with its aliases', () => {
+      expect(defaultRegistry.get('tokens.batchSet')?.name).toBe('tokens.batchSet');
+      expect(defaultRegistry.get('tokens.batch_set')?.name).toBe('tokens.batchSet');
+      expect(defaultRegistry.get('tokens.setBatch')?.name).toBe('tokens.batchSet');
+    });
+
+    it('validates names with the tokens.set rule', () => {
+      expect(tokensBatchSetOperation.inputSchema.safeParse({ tokens: [{ name: 'spacing-Page Gutter', value: '16px' }] }).success).toBe(false);
+      expect(tokensBatchSetOperation.inputSchema.safeParse({ tokens: [{ name: 'space-page-gutter', value: '16px' }] }).success).toBe(true);
+      expect(tokensBatchSetOperation.inputSchema.safeParse({ tokens: [] }).success).toBe(false);
+    });
+
+    it('updates, creates and deletes tokens with their dark values as ONE change', async () => {
+      const snapshot = starterSnapshot();
+      const before = snapshot.files.get('app/globals.css')!;
+
+      const result = await tokensBatchSetOperation.execute(snapshot, {
+        tokens: [
+          { name: '--color-brand', value: '#0ea5e9', darkValue: '#7dd3fc' },
+          { name: 'color-warning', value: '#f59e0b', category: 'color' },
+          { name: 'space-4', value: '32px' },
+          { name: 'space-hero', value: '64px 32px' },
+          { name: 'radius-pill', value: '' },
+          { name: 'color-text-light', value: '', darkValue: '' },
+        ],
+      }, mockContext);
+
+      expect(result.changes).toHaveLength(1);
+      const css = result.changes[0].content!;
+      expect(result.changes[0].path).toBe('app/globals.css');
+
+      // Updated in :root, dark value in :root.dark.
+      expect(css).toContain('--color-brand: #0ea5e9;');
+      expect(css).not.toContain('--color-brand: #4f46e5;');
+      expect(css).toContain('--color-brand: #7dd3fc;');
+      // Created in its category group.
+      expect(css).toContain('/* Colors */');
+      expect(css.indexOf('--color-warning: #f59e0b;')).toBeGreaterThan(css.indexOf('/* Colors */'));
+      expect(css.indexOf('--color-warning: #f59e0b;')).toBeLessThan(css.indexOf('/* Typography */'));
+      expect(css).toContain('--space-hero: 64px 32px;');
+      expect(tokenValue(css, 'space-hero')).toBe('64px 32px');
+      // Deleted everywhere.
+      expect(css).not.toContain('--radius-pill:');
+      expect(css).not.toContain('--color-text-light:');
+
+      // Everything the batch did not name is untouched — the responsive levels included.
+      expect(tokenValue(css, 'space-4-md')).toBe('22px');
+      expect(tokenValue(css, 'typo-h1-size-sm')).toBe('44px');
+      expect(tokenValue(css, 'color-surface-2')).toBe('#f4f4f5');
+      expect(result.tokens).toEqual([
+        { name: 'color-brand', value: '#0ea5e9', category: 'color', darkValue: '#7dd3fc' },
+        { name: 'color-warning', value: '#f59e0b', category: 'color', darkValue: null },
+        { name: 'space-4', value: '32px', category: 'spacing', darkValue: null },
+        { name: 'space-hero', value: '64px 32px', category: 'spacing', darkValue: null },
+        { name: 'radius-pill', value: null, category: null, darkValue: null },
+        { name: 'color-text-light', value: null, category: null, darkValue: null },
+      ]);
+
+      // The snapshot is never mutated: the caller applies the one change.
+      expect(snapshot.files.get('app/globals.css')).toBe(before);
+    });
+
+    it('rejects a non-px spacing value atomically — nothing is written', async () => {
+      const snapshot = starterSnapshot();
+      const before = snapshot.files.get('app/globals.css')!;
+
+      await expect(tokensBatchSetOperation.execute(snapshot, {
+        tokens: [
+          { name: 'color-brand', value: '#0ea5e9' },
+          { name: 'space-4', value: '1.5rem' },
+        ],
+      }, mockContext)).rejects.toThrow(/INVALID_DIMENSION_TOKEN: --space-4: .*pixels/);
+
+      // The valid entry before the bad one did not leak out either.
+      expect(snapshot.files.get('app/globals.css')).toBe(before);
+      expect(before).toContain('--color-brand: #4f46e5;');
+
+      await expect(tokensBatchSetOperation.execute(snapshot, {
+        tokens: [{ name: 'radius-card', value: '50%' }],
+      }, mockContext)).rejects.toThrow(/INVALID_DIMENSION_TOKEN/);
+    });
+
+    it('rejects a duplicated name and a value that would break the sheet', async () => {
+      const snapshot = starterSnapshot();
+      await expect(tokensBatchSetOperation.execute(snapshot, {
+        tokens: [{ name: 'color-brand', value: '#0ea5e9' }, { name: '--color-brand', value: '#f00' }],
+      }, mockContext)).rejects.toThrow(/DUPLICATE_TOKEN/);
+      await expect(tokensBatchSetOperation.execute(snapshot, {
+        tokens: [{ name: 'color-brand', value: '#0ea5e9; }' }],
+      }, mockContext)).rejects.toThrow(/INVALID_TOKEN_VALUE/);
+    });
+  });
+
+  describe('typography.batchUpdate', () => {
+    it('is registered, with designSystem.update as its alias', () => {
+      expect(defaultRegistry.get('typography.batchUpdate')?.name).toBe('typography.batchUpdate');
+      expect(defaultRegistry.get('typography.batch_update')?.name).toBe('typography.batchUpdate');
+      expect(defaultRegistry.get('designSystem.update')?.name).toBe('typography.batchUpdate');
+    });
+
+    it('changes fonts, colors and the whole size scale of every preset in ONE write, keeping -md / -sm', async () => {
+      const snapshot = starterSnapshot();
+      const before = parsePresetTokens(snapshot.files.get('app/globals.css')!);
+      const sizeTokens = (tokens: ReturnType<typeof parsePresetTokens>) => tokens.filter((token) => /^typo-(?:display|h[1-6]|text-large|body|text-small)-size(?:-md|-sm)?$/.test(token.name));
+      const sizeTokensBefore = sizeTokens(before).length;
+      expect(sizeTokensBefore).toBe(30);
+
+      const result = await typographyBatchUpdateOperation.execute(snapshot, {
+        displayFont: 'Playfair Display',
+        bodyFont: 'Georgia, serif',
+        color: '#0f172a',
+        darkColor: '#f8fafc',
+        scale: 0.5,
+      }, mockContext);
+
+      expect(result.changes).toHaveLength(1);
+      const css = result.changes[0].content!;
+      const presets = new Map(groupTypographyPresets(parsePresetTokens(css)).map((preset) => [preset.name, preset]));
+
+      // display and h1–h6 take the display font; the text presets take the body font.
+      expect(presets.get('display')!.values.font).toBe("'Playfair Display', sans-serif");
+      expect(presets.get('h4')!.values.font).toBe("'Playfair Display', sans-serif");
+      expect(presets.get('body')!.values.font).toBe('Georgia, serif');
+      expect(presets.get('text-small')!.values.font).toBe('Georgia, serif');
+      // Every preset is recolored, in light and in dark.
+      for (const name of ['display', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'text-large', 'body', 'text-small']) {
+        expect(presets.get(name)!.values.color, name).toBe('#0f172a');
+        expect(css).toContain(`--typo-${name}-color: #f8fafc;`);
+      }
+      // The scale multiplies every px size level — base, tablet and mobile alike — rounded to one decimal.
+      expect(presets.get('h1')!.responsiveTiers.md?.size).toBe('30px');
+      expect(presets.get('h1')!.responsiveTiers.sm?.size).toBe('22px');
+      expect(presets.get('h1')!.values.size).toBe('38px');
+      expect(presets.get('display')!.values.size).toBe('52px');
+      expect(presets.get('text-small')!.values.size).toBe('8px');
+      // No level was deleted, none was added.
+      expect(sizeTokens(parsePresetTokens(css))).toHaveLength(sizeTokensBefore);
+      // Untouched properties keep their values.
+      expect(presets.get('h1')!.values['line-height']).toBe('1.05');
+      expect(presets.get('h1')!.values['line-height-md']).toBe('1.05');
+      expect(presets.get('body')!.values.weight).toBe('400');
+      expect(presets.get('h1')!.values['min-md']).toBe('810');
+      // The Google font is imported once, ahead of every other rule.
+      expect(css).toContain("@import url('https://fonts.googleapis.com/css2?family=Playfair+Display");
+      expect(css.indexOf('@import')).toBeLessThan(css.indexOf(':root'));
+      // The responsive block and the rest of the system are still there.
+      expect(css).toContain('@media (max-width: 1199px)');
+      expect(tokenValue(css, 'space-section-medium-md')).toBe('88px');
+
+      // Every existing preset changed — the legacy `heading` alias included.
+      expect(result.updated.map((item) => item.name)).toEqual(['display', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'text-large', 'body', 'text-small', 'heading']);
+      expect(result.updated[0].suffixes).toEqual(['font', 'color', 'size', 'size-md', 'size-sm']);
+      expect(result.unscaled).toEqual([]);
+    });
+
+    it('limits itself to the named presets and never goes below 8px', async () => {
+      const snapshot = starterSnapshot();
+
+      const result = await typographyBatchUpdateOperation.execute(snapshot, { names: ['typo-text-small', 'h6'], weight: 700 }, mockContext);
+      const css = result.changes[0].content!;
+      expect(result.updated.map((item) => item.name)).toEqual(['h6', 'text-small']);
+      expect(css).toContain('--typo-h6-weight: 700;');
+      expect(css).toContain('--typo-text-small-weight: 700;');
+      expect(css).toContain('--typo-body-weight: 400;');
+
+      const shrunk = await typographyBatchUpdateOperation.execute(snapshot, { scale: 0.1 }, mockContext);
+      const shrunkCss = shrunk.changes[0].content!;
+      expect(tokenValue(shrunkCss, 'typo-text-small-size-sm')).toBe('8px');
+      expect(tokenValue(shrunkCss, 'typo-display-size')).toBe('10.4px');
+    });
+
+    it('rejects an unknown preset, a no-op call and a bad scale without writing', async () => {
+      const snapshot = starterSnapshot();
+      await expect(typographyBatchUpdateOperation.execute(snapshot, { names: ['headline'], weight: 700 }, mockContext)).rejects.toThrow(/PRESET_NOT_FOUND: "headline"/);
+      await expect(typographyBatchUpdateOperation.execute(snapshot, { names: ['h1'] }, mockContext)).rejects.toThrow(/NO_CHANGES/);
+      expect(typographyBatchUpdateOperation.inputSchema.safeParse({ scale: 0 }).success).toBe(false);
+      expect(typographyBatchUpdateOperation.inputSchema.safeParse({ scale: -1 }).success).toBe(false);
+    });
+
+    it('leaves a size it cannot multiply alone and reports it', async () => {
+      const snapshot = starterSnapshot();
+      const fluid = snapshot.files.get('app/globals.css')!.replace('--typo-h1-size: 76px;', '--typo-h1-size: clamp(32px, 8vw, 96px);');
+      const result = await typographyBatchUpdateOperation.execute({ ...snapshot, files: new Map([['app/globals.css', fluid]]) }, { scale: 2 }, mockContext);
+
+      const css = result.changes[0].content!;
+      expect(css).toContain('--typo-h1-size: clamp(32px, 8vw, 96px);');
+      expect(tokenValue(css, 'typo-h1-size-md')).toBe('120px');
+      expect(result.unscaled).toEqual(['typo-h1-size']);
+    });
   });
 });

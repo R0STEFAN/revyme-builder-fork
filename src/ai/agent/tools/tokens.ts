@@ -13,7 +13,7 @@ import { getDefaultStore } from 'jotai';
 import type { AgentTool, AgentToolResult } from '@/ai/agent';
 import { queueToolMutation, flushTool, getToolNodes, isBranchedRun } from '@/ai/agent/workspace';
 import { projectFS, projectVersionAtom } from '@/code/project/project-fs';
-import { getPresetTokens, ensureGoogleFontImport } from '@/code/project/preset-ops';
+import { getPresetTokens, ensureGoogleFontImport, getDarkTokenValue } from '@/code/project/preset-ops';
 import { scanPresetUsage } from '@/code/stores/preset-store';
 import { refreshCanvasTokens } from '@/canvas/node-ops';
 import {
@@ -248,4 +248,196 @@ export const setFontTool: AgentTool = {
   },
 };
 
-export const TOKEN_TOOLS: AgentTool[] = [createTokenTool, removeTokenTool, setDarkTokenTool, setTypographyPresetTool, applyTypographyPresetTool, setFontTool];
+/** Re-theme the project's tokens in one call — the panel's own sequence
+ *  (update / add token, set dark value) queued for every entry and flushed
+ *  once, so it is one undo step. Everything is validated BEFORE the first
+ *  mutation is queued: a rejected entry writes nothing. */
+export const setTokensBatchTool: AgentTool = {
+  name: 'set_tokens_batch',
+  description:
+    'Set many design tokens at once — re-theme the starter palette in one call instead of one create_token per colour. Same rules as create_token (kebab-case names with their category prefix; space-/margin-/radius- values in px) and the same result: every var(--name) follows at render. ' +
+    'Pass the tokens get_design_tokens lists to change them; new names are created. An entry without dark_value keeps the dark value the token already has.',
+  inputSchema: {
+    tokens: z.array(z.object({
+      name: z.string().describe('kebab-case with category prefix, e.g. "color-brand"'),
+      value: z.string().describe('the CSS value, e.g. "#0ea5e9", "24px"'),
+      dark_value: z.string().optional().describe('value in dark mode'),
+      category: z.enum(CATEGORIES).optional().describe('defaults to what the prefix implies'),
+    })).min(1).describe('1–60 tokens'),
+  },
+  category: 'semantic',
+  async execute(args, ctx) {
+    const entries = Array.isArray(args.tokens) ? args.tokens : [];
+    if (entries.length === 0) return fail('set_tokens_batch needs at least one token in `tokens`.');
+    if (entries.length > 60) return fail('set_tokens_batch takes up to 60 tokens per call — split the batch.');
+    if (isBranchedRun(ctx)) return fail('Tokens are project-wide and are written on the active branch only — run unbranched.');
+
+    const existingTokens = getPresetTokens();
+    const seen = new Set<string>();
+    const planned: Array<{ name: string; value: string; category: PresetToken['category']; darkValue?: string }> = [];
+    for (const raw of entries) {
+      const name = String(raw.name ?? '').replace(/^--/, '').trim();
+      const value = String(raw.value ?? '').trim();
+      if (!TOKEN_NAME_RE.test(name)) return fail(`Invalid token name "${name}" — kebab-case only, prefixed with its category (color-/typo-/space-/radius-/shadow-/border-).`);
+      if (!value) return fail(`Token "${name}" needs a value (remove_token deletes a token).`);
+      if (/[;{}\n\r]/.test(value)) return fail(`Token "${name}" has an invalid value — a value is one CSS declaration value (no ";", "{" or "}").`);
+      if (seen.has(name)) return fail(`Token "${name}" appears twice in the batch.`);
+      seen.add(name);
+      const suppliedCategory = raw.category as PresetToken['category'] | undefined;
+      const validation = validateDimensionPresetTokenWrite(name, value, suppliedCategory, existingTokens);
+      if (validation.error) {
+        trace.error('agent-tool:set_tokens_batch:reject-dimension', { category: validation.category, tokenName: name, reason: validation.error });
+        return fail(`Invalid ${validation.category} preset token "${name}": ${validation.error}`);
+      }
+      const existingToken = existingTokens.find((token) => token.name === name);
+      planned.push({
+        name,
+        value,
+        category: suppliedCategory ?? existingToken?.category ?? validation.category ?? categoryFromName(name) ?? 'other',
+        ...(raw.dark_value !== undefined ? { darkValue: String(raw.dark_value).trim() } : {}),
+      });
+    }
+
+    ctx.ensureCheckpoint();
+    const existing = new Set(existingTokens.map((t) => t.name));
+    for (const { name, value, category, darkValue } of planned) {
+      if (existing.has(name)) queueToolMutation(ctx, { type: 'updatePresetToken', name, value });
+      else queueToolMutation(ctx, { type: 'addPresetToken', token: { name, value, category } });
+      if (darkValue !== undefined) queueToolMutation(ctx, { type: 'setDarkTokenValue', tokenName: name, darkValue });
+      else {
+        // `updatePresetToken` mirrors a token that has a dark value into :root.dark;
+        // without a new dark value the old one is what the caller meant to keep.
+        const keptDark = getDarkTokenValue(name);
+        if (keptDark !== null) queueToolMutation(ctx, { type: 'setDarkTokenValue', tokenName: name, darkValue: keptDark });
+      }
+    }
+    flushTool(ctx);
+    bump();
+    trace.action('agent-tool:set_tokens_batch', { count: planned.length, created: planned.filter((t) => !existing.has(t.name)).length });
+    return ok({
+      set: planned.length,
+      created: planned.filter((t) => !existing.has(t.name)).map((t) => t.name),
+      tokens: planned.map((t) => ({ name: t.name, value: t.value, ...(t.darkValue !== undefined ? { dark_value: t.darkValue } : {}) })),
+    });
+  },
+};
+
+/** The presets that read as headings — they take `display_font`, the rest take `body_font`. */
+const HEADING_LIKE_PRESET_RE = /^(?:display|h[1-6])$/;
+const MIN_SCALED_FONT_SIZE_PX = 8;
+
+/** `76px` × 0.9 → `68.4px` (one decimal, never below 8px); null when the size is not a plain px value. */
+function scaledFontSize(value: string, scale: number): string | null {
+  const match = value.trim().match(/^(\d+(?:\.\d+)?)px$/);
+  if (!match) return null;
+  return `${Math.max(MIN_SCALED_FONT_SIZE_PX, Math.round(parseFloat(match[1]) * scale * 10) / 10)}px`;
+}
+
+/** `Playfair Display` → `'Playfair Display', sans-serif`; a stack that already has its fallback is kept. */
+function fontStackValue(font: string): string {
+  const trimmed = font.trim();
+  if (trimmed.includes(',') || /^(?:serif|sans-serif|monospace|cursive|fantasy|system-ui)$/i.test(trimmed)) return trimmed;
+  const family = trimmed.replace(/^['"]|['"]$/g, '');
+  return `${/\s/.test(family) ? `'${family}'` : family}, sans-serif`;
+}
+
+export const updateTypographyBatchTool: AgentTool = {
+  name: 'update_typography_batch',
+  description:
+    'Re-theme the project\'s typography presets in one call — the fonts, the text color and/or the whole size scale — without touching their tablet/mobile levels (they are scaled along and never deleted). ' +
+    'display and h1–h6 take display_font; body, text-large, text-small and every other preset take body_font. scale multiplies every px size (base, -md, -sm): 0.9 shrinks the scale by 10 %. ' +
+    'names limits the call to those presets (default: every preset get_design_tokens lists). Nothing is created — new text styles go through set_typography_preset.',
+  inputSchema: {
+    names: z.array(z.string()).optional().describe('preset slugs, e.g. ["h1","h2"]; default: all'),
+    display_font: z.string().optional().describe('font for display and h1–h6, e.g. "Playfair Display"'),
+    body_font: z.string().optional().describe('font for body, text-large, text-small and any other preset'),
+    color: z.string().optional().describe('text color for the matched presets, e.g. "#0f172a"'),
+    dark_color: z.string().optional().describe('their dark-mode text color'),
+    scale: z.number().positive().optional().describe('size multiplier, e.g. 0.9'),
+    weight: z.number().int().min(100).max(900).optional().describe('font weight for the matched presets'),
+  },
+  category: 'semantic',
+  async execute(args, ctx) {
+    const displayFont = args.display_font !== undefined ? fontStackValue(String(args.display_font)) : undefined;
+    const bodyFont = args.body_font !== undefined ? fontStackValue(String(args.body_font)) : undefined;
+    const color = args.color !== undefined ? String(args.color).trim() : undefined;
+    const darkColor = args.dark_color !== undefined ? String(args.dark_color).trim() : undefined;
+    const scale = args.scale !== undefined ? Number(args.scale) : undefined;
+    const weight = args.weight !== undefined ? Number(args.weight) : undefined;
+    if (displayFont === '' || bodyFont === '' || color === '' || darkColor === '') return fail('update_typography_batch needs a non-empty value for each option it is given.');
+    if ([displayFont, bodyFont, color, darkColor, scale, weight].every((value) => value === undefined)) {
+      return fail('update_typography_batch needs at least one of display_font, body_font, color, dark_color, scale, weight.');
+    }
+    if (scale !== undefined && (!Number.isFinite(scale) || scale <= 0)) return fail('scale must be a positive number, e.g. 0.9.');
+    if (weight !== undefined && !Number.isInteger(weight)) return fail('weight must be an integer font weight, e.g. 600.');
+    if (isBranchedRun(ctx)) return fail('Presets are written on the active branch only — run unbranched.');
+
+    const groups = groupTypoTokens(getPresetTokens());
+    const requested = Array.isArray(args.names) ? args.names.map((name) => String(name).replace(/^--/, '').replace(/^typo-/, '').trim()) : undefined;
+    const unknown = (requested ?? []).filter((name) => !groups.some((group) => group.name === name));
+    if (unknown.length > 0) {
+      const names = groups.map((g) => g.name);
+      return fail(`No typography preset ${unknown.map((n) => `"${n}"`).join(', ')}.${names.length ? ` Presets: ${names.join(', ')}.` : ''}`);
+    }
+    const targets = requested ? groups.filter((group) => requested.includes(group.name)) : groups;
+
+    const writes: Array<{ name: string; value: string }> = [];
+    const darkWrites: Array<{ tokenName: string; darkValue: string }> = [];
+    const updated: string[] = [];
+    const unscaled: string[] = [];
+    const fonts = new Set<string>();
+    for (const group of targets) {
+      const touched: string[] = [];
+      const set = (suffix: string, value: string) => {
+        writes.push({ name: `typo-${group.name}-${suffix}`, value });
+        touched.push(suffix);
+      };
+      const font = HEADING_LIKE_PRESET_RE.test(group.name) ? displayFont : bodyFont;
+      if (font && findTypoToken(group, 'font')) {
+        set('font', font);
+        fonts.add(font);
+      }
+      if (weight !== undefined && findTypoToken(group, 'weight')) set('weight', String(weight));
+      if (color && findTypoToken(group, 'color')) set('color', color);
+      if (scale !== undefined) {
+        for (const suffix of ['size', 'size-md', 'size-sm']) {
+          const token = findTypoToken(group, suffix);
+          if (!token) continue;
+          const scaled = scaledFontSize(token.value, scale);
+          if (scaled === null) unscaled.push(token.name);
+          else set(suffix, scaled);
+        }
+      }
+      if (touched.length > 0) updated.push(group.name);
+    }
+
+    // Same order as set_typography_preset: the font import lands before the token writes are queued.
+    for (const font of fonts) ensureGoogleFontImport(font);
+    ctx.ensureCheckpoint();
+    for (const { name, value } of writes) queueToolMutation(ctx, { type: 'updatePresetToken', name, value });
+    for (const group of targets) {
+      if (!findTypoToken(group, 'color')) continue;
+      const tokenName = `typo-${group.name}-color`;
+      if (darkColor !== undefined) {
+        darkWrites.push({ tokenName, darkValue: darkColor });
+        continue;
+      }
+      // `updatePresetToken` mirrors a token that has a dark value into :root.dark as the
+      // light color; put back the one it had, which is what the caller meant to keep.
+      const keptDark = getDarkTokenValue(tokenName);
+      if (keptDark !== null && writes.some((write) => write.name === tokenName)) darkWrites.push({ tokenName, darkValue: keptDark });
+    }
+    for (const write of darkWrites) queueToolMutation(ctx, { type: 'setDarkTokenValue', ...write });
+    flushTool(ctx);
+    bump();
+    trace.action('agent-tool:update_typography_batch', { presets: updated, tokens: writes.length });
+    return ok({
+      updated: updated,
+      tokens_written: writes.length,
+      ...(unscaled.length ? { not_scaled: unscaled, note: 'these sizes are not plain px (clamp/vw) — set them with set_typography_preset' } : {}),
+      next: 'text already bound to a preset follows at render; apply_typography_preset puts one on new text',
+    });
+  },
+};
+
+export const TOKEN_TOOLS: AgentTool[] = [createTokenTool, removeTokenTool, setDarkTokenTool, setTypographyPresetTool, applyTypographyPresetTool, setFontTool, setTokensBatchTool, updateTypographyBatchTool];

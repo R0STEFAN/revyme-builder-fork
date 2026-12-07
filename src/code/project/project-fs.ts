@@ -2176,58 +2176,282 @@ a {
   text-decoration: inherit;
 }
 
-/* Design Tokens */
+/* Design Tokens — a complete, responsive design system.
+   Every value has a Desktop (base), Tablet (-md) and Mobile (-sm) level
+   where it makes sense (typography, spacing); the editor's preset pickers
+   and the agent's typography / spacing tools read and write these names. */
 :root {
   /* Colors */
-  --color-brand: #6366f1;
-  --color-brand-light: #818cf8;
   --color-surface: #ffffff;
-  --color-surface-dark: #0f0f1a;
-  --color-text: #111111;
-  --color-text-muted: #666666;
-  --color-text-light: #888888;
-  --color-accent: #6366f1;
-  --color-success: #22c55e;
-  --color-error: #ef4444;
+  --color-surface-2: #f4f4f5;
+  --color-surface-3: #e4e4e7;
+  --color-surface-dark: #18181b;
+  --color-bg: #ffffff;
+  --color-text: #18181b;
+  --color-text-muted: #52525b;
+  --color-text-light: #71717a;
+  --color-border: rgba(24, 24, 27, 0.14);
+  --color-border-strong: rgba(24, 24, 27, 0.28);
+  --color-brand: #4f46e5;
+  --color-brand-light: #6366f1;
+  --color-brand-text: #ffffff;
+  --color-accent: #4f46e5;
+  --color-success: #16a34a;
+  --color-error: #dc2626;
 
   /* Typography */
-  --typo-heading-font: 'Inter', sans-serif;
-  --typo-heading-weight: 700;
-  --typo-heading-color: #111111;
-  --typo-heading-transform: none;
-  --typo-heading-decoration: none;
-  --typo-heading-shadow: none;
-  --typo-heading-size: 56px;
-  --typo-heading-spacing: -1.5px;
-  --typo-heading-line-height: 1.1;
-  --typo-heading-min-default: 1200;
-  --typo-heading-min-md: 600;
+  --typo-display-tag: h1;
+  --typo-display-font: 'Inter', sans-serif;
+  --typo-display-weight: 600;
+  --typo-display-color: var(--color-text);
+  --typo-display-transform: none;
+  --typo-display-decoration: none;
+  --typo-display-shadow: none;
+  --typo-display-size: 104px;
+  --typo-display-size-md: 80px;
+  --typo-display-size-sm: 56px;
+  --typo-display-line-height: 1.0;
+  --typo-display-line-height-md: 1.0;
+  --typo-display-line-height-sm: 1.0;
+  --typo-display-spacing: -0.03em;
+  --typo-display-spacing-md: -0.03em;
+  --typo-display-spacing-sm: -0.03em;
+  --typo-display-min-default: 1200;
+  --typo-display-min-md: 810;
+  --typo-h1-tag: h1;
+  --typo-h1-font: 'Inter', sans-serif;
+  --typo-h1-weight: 600;
+  --typo-h1-color: var(--color-text);
+  --typo-h1-transform: none;
+  --typo-h1-decoration: none;
+  --typo-h1-shadow: none;
+  --typo-h1-size: 76px;
+  --typo-h1-size-md: 60px;
+  --typo-h1-size-sm: 44px;
+  --typo-h1-line-height: 1.05;
+  --typo-h1-line-height-md: 1.05;
+  --typo-h1-line-height-sm: 1.05;
+  --typo-h1-spacing: -0.03em;
+  --typo-h1-spacing-md: -0.03em;
+  --typo-h1-spacing-sm: -0.03em;
+  --typo-h1-min-default: 1200;
+  --typo-h1-min-md: 810;
+  --typo-h2-tag: h2;
+  --typo-h2-font: 'Inter', sans-serif;
+  --typo-h2-weight: 600;
+  --typo-h2-color: var(--color-text);
+  --typo-h2-transform: none;
+  --typo-h2-decoration: none;
+  --typo-h2-shadow: none;
+  --typo-h2-size: 56px;
+  --typo-h2-size-md: 46px;
+  --typo-h2-size-sm: 36px;
+  --typo-h2-line-height: 1.08;
+  --typo-h2-line-height-md: 1.08;
+  --typo-h2-line-height-sm: 1.08;
+  --typo-h2-spacing: -0.025em;
+  --typo-h2-spacing-md: -0.025em;
+  --typo-h2-spacing-sm: -0.025em;
+  --typo-h2-min-default: 1200;
+  --typo-h2-min-md: 810;
+  --typo-h3-tag: h3;
+  --typo-h3-font: 'Inter', sans-serif;
+  --typo-h3-weight: 600;
+  --typo-h3-color: var(--color-text);
+  --typo-h3-transform: none;
+  --typo-h3-decoration: none;
+  --typo-h3-shadow: none;
+  --typo-h3-size: 42px;
+  --typo-h3-size-md: 36px;
+  --typo-h3-size-sm: 30px;
+  --typo-h3-line-height: 1.12;
+  --typo-h3-line-height-md: 1.12;
+  --typo-h3-line-height-sm: 1.12;
+  --typo-h3-spacing: -0.02em;
+  --typo-h3-spacing-md: -0.02em;
+  --typo-h3-spacing-sm: -0.02em;
+  --typo-h3-min-default: 1200;
+  --typo-h3-min-md: 810;
+  --typo-h4-tag: h4;
+  --typo-h4-font: 'Inter', sans-serif;
+  --typo-h4-weight: 600;
+  --typo-h4-color: var(--color-text);
+  --typo-h4-transform: none;
+  --typo-h4-decoration: none;
+  --typo-h4-shadow: none;
+  --typo-h4-size: 32px;
+  --typo-h4-size-md: 28px;
+  --typo-h4-size-sm: 24px;
+  --typo-h4-line-height: 1.2;
+  --typo-h4-line-height-md: 1.2;
+  --typo-h4-line-height-sm: 1.2;
+  --typo-h4-spacing: -0.015em;
+  --typo-h4-spacing-md: -0.015em;
+  --typo-h4-spacing-sm: -0.015em;
+  --typo-h4-min-default: 1200;
+  --typo-h4-min-md: 810;
+  --typo-h5-tag: h5;
+  --typo-h5-font: 'Inter', sans-serif;
+  --typo-h5-weight: 600;
+  --typo-h5-color: var(--color-text);
+  --typo-h5-transform: none;
+  --typo-h5-decoration: none;
+  --typo-h5-shadow: none;
+  --typo-h5-size: 24px;
+  --typo-h5-size-md: 22px;
+  --typo-h5-size-sm: 20px;
+  --typo-h5-line-height: 1.25;
+  --typo-h5-line-height-md: 1.25;
+  --typo-h5-line-height-sm: 1.25;
+  --typo-h5-spacing: 0px;
+  --typo-h5-spacing-md: 0px;
+  --typo-h5-spacing-sm: 0px;
+  --typo-h5-min-default: 1200;
+  --typo-h5-min-md: 810;
+  --typo-h6-tag: h6;
+  --typo-h6-font: 'Inter', sans-serif;
+  --typo-h6-weight: 600;
+  --typo-h6-color: var(--color-text);
+  --typo-h6-transform: none;
+  --typo-h6-decoration: none;
+  --typo-h6-shadow: none;
+  --typo-h6-size: 18px;
+  --typo-h6-size-md: 17px;
+  --typo-h6-size-sm: 16px;
+  --typo-h6-line-height: 1.3;
+  --typo-h6-line-height-md: 1.3;
+  --typo-h6-line-height-sm: 1.3;
+  --typo-h6-spacing: 0px;
+  --typo-h6-spacing-md: 0px;
+  --typo-h6-spacing-sm: 0px;
+  --typo-h6-min-default: 1200;
+  --typo-h6-min-md: 810;
+  --typo-text-large-tag: p;
+  --typo-text-large-font: 'Inter', sans-serif;
+  --typo-text-large-weight: 400;
+  --typo-text-large-color: var(--color-text);
+  --typo-text-large-transform: none;
+  --typo-text-large-decoration: none;
+  --typo-text-large-shadow: none;
+  --typo-text-large-size: 20px;
+  --typo-text-large-size-md: 19px;
+  --typo-text-large-size-sm: 18px;
+  --typo-text-large-line-height: 1.45;
+  --typo-text-large-line-height-md: 1.45;
+  --typo-text-large-line-height-sm: 1.45;
+  --typo-text-large-spacing: 0px;
+  --typo-text-large-spacing-md: 0px;
+  --typo-text-large-spacing-sm: 0px;
+  --typo-text-large-min-default: 1200;
+  --typo-text-large-min-md: 810;
+  --typo-body-tag: p;
   --typo-body-font: 'Inter', sans-serif;
   --typo-body-weight: 400;
-  --typo-body-color: #333333;
+  --typo-body-color: var(--color-text);
   --typo-body-transform: none;
   --typo-body-decoration: none;
   --typo-body-shadow: none;
-  --typo-body-size: 16px;
+  --typo-body-size: 17px;
+  --typo-body-size-md: 16px;
+  --typo-body-size-sm: 16px;
+  --typo-body-line-height: 1.55;
+  --typo-body-line-height-md: 1.55;
+  --typo-body-line-height-sm: 1.55;
   --typo-body-spacing: 0px;
-  --typo-body-line-height: 1.7;
+  --typo-body-spacing-md: 0px;
+  --typo-body-spacing-sm: 0px;
   --typo-body-min-default: 1200;
-  --typo-body-min-md: 600;
+  --typo-body-min-md: 810;
+  --typo-text-small-tag: p;
+  --typo-text-small-font: 'Inter', sans-serif;
+  --typo-text-small-weight: 400;
+  --typo-text-small-color: var(--color-text);
+  --typo-text-small-transform: none;
+  --typo-text-small-decoration: none;
+  --typo-text-small-shadow: none;
+  --typo-text-small-size: 14px;
+  --typo-text-small-size-md: 14px;
+  --typo-text-small-size-sm: 13px;
+  --typo-text-small-line-height: 1.5;
+  --typo-text-small-line-height-md: 1.5;
+  --typo-text-small-line-height-sm: 1.5;
+  --typo-text-small-spacing: 0px;
+  --typo-text-small-spacing-md: 0px;
+  --typo-text-small-spacing-sm: 0px;
+  --typo-text-small-min-default: 1200;
+  --typo-text-small-min-md: 810;
+  --typo-heading-tag: h1;
+  --typo-heading-font: 'Inter', sans-serif;
+  --typo-heading-weight: 600;
+  --typo-heading-color: var(--color-text);
+  --typo-heading-transform: none;
+  --typo-heading-decoration: none;
+  --typo-heading-shadow: none;
+  --typo-heading-size: 76px;
+  --typo-heading-spacing: -0.03em;
+  --typo-heading-line-height: 1.05;
+  --typo-heading-min-default: 1200;
+  --typo-heading-min-md: 810;
 
   /* Spacing */
-  --space-section-y: 80px;
-  --space-section-x: 60px;
+  --space-1: 8px;
+  --space-1-md: 7px;
+  --space-1-sm: 6px;
+  --space-2: 12px;
+  --space-2-md: 11px;
+  --space-2-sm: 10px;
+  --space-3: 16px;
+  --space-3-md: 15px;
+  --space-3-sm: 14px;
+  --space-4: 24px;
+  --space-4-md: 22px;
+  --space-4-sm: 20px;
+  --space-5: 32px;
+  --space-5-md: 30px;
+  --space-5-sm: 28px;
+  --space-6: 40px;
+  --space-6-md: 36px;
+  --space-6-sm: 32px;
+  --space-7: 48px;
+  --space-7-md: 42px;
+  --space-7-sm: 36px;
+  --space-8: 64px;
+  --space-8-md: 52px;
+  --space-8-sm: 40px;
+  --space-gutter: 32px;
+  --space-gutter-md: 24px;
+  --space-gutter-sm: 16px;
+  --space-site-margin: 48px;
+  --space-site-margin-md: 32px;
+  --space-site-margin-sm: 16px;
+  --space-section-small: 80px;
+  --space-section-small-md: 64px;
+  --space-section-small-sm: 48px;
+  --space-section-medium: 112px;
+  --space-section-medium-md: 88px;
+  --space-section-medium-sm: 64px;
+  --space-section-large: 160px;
+  --space-section-large-md: 124px;
+  --space-section-large-sm: 88px;
+  --space-section-y: 112px;
+  --space-section-x: 48px;
   --space-card-padding: 32px;
   --space-gap: 24px;
 
   /* Radius */
+  --radius-small: 8px;
+  --radius-main: 16px;
+  --radius-pill: 9999px;
   --radius-card: 16px;
   --radius-button: 8px;
-  --radius-pill: 100px;
 
   /* Shadows */
-  --shadow-card: 0 1px 3px rgba(0,0,0,0.06);
-  --shadow-elevated: 0 4px 12px rgba(0,0,0,0.1);
+  --shadow-card: 0 1px 2px rgba(24, 24, 27, 0.06), 0 8px 24px rgba(24, 24, 27, 0.08);
+  --shadow-elevated: 0 2px 6px rgba(24, 24, 27, 0.08), 0 16px 40px rgba(24, 24, 27, 0.14);
+
+  /* Other */
+  --container-max-small: 1120px;
+  --container-max-main: 1360px;
 }
 
 /* Dark theme — applied when next-themes adds the .dark class on <html>.
@@ -2236,13 +2460,103 @@ a {
    :root → [data-content-root] but skips :root.dark so the canvas always
    shows light mode (the editor has its own theme switcher). */
 :root.dark {
-  --color-surface: #0f0f1a;
-  --color-surface-dark: #ffffff;
-  --color-text: #f5f5f5;
+  --color-surface: #111114;
+  --color-surface-2: #1c1c21;
+  --color-surface-3: #27272e;
+  --color-surface-dark: #0b0b0e;
+  --color-bg: #111114;
+  --color-text: #fafafa;
   --color-text-muted: #a1a1aa;
   --color-text-light: #71717a;
-  --shadow-card: 0 1px 3px rgba(0,0,0,0.4);
-  --shadow-elevated: 0 4px 12px rgba(0,0,0,0.6);
+  --color-border: rgba(250, 250, 250, 0.16);
+  --color-border-strong: rgba(250, 250, 250, 0.28);
+  --color-brand: #818cf8;
+  --color-brand-light: #a5b4fc;
+  --color-brand-text: #111114;
+  --color-accent: #a5b4fc;
+  --color-success: #4ade80;
+  --color-error: #f87171;
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.5), 0 8px 24px rgba(0, 0, 0, 0.45);
+  --shadow-elevated: 0 2px 6px rgba(0, 0, 0, 0.5), 0 16px 40px rgba(0, 0, 0, 0.6);
+}
+
+/* Responsive typography — the base size / line-height / letter-spacing of
+   every preset switch to their -md and -sm levels at the breakpoints the
+   presets declare (min-default 1200 → below 1200px, min-md 810 → below
+   810px). Text bound to var(--typo-<preset>-size) therefore shrinks on the
+   published site even when the element carries no breakpoint rule of its
+   own. The canvas strips @media from globals.css and rebinds the same three
+   tokens per viewport tile from the min-default / min-md tokens instead
+   (buildViewportTokensCSS), so builder and site agree. Spacing tokens get
+   no such block: they shrink through the per-element breakpoint rules the
+   spacing presets write, which is what the canvas renders. */
+@media (max-width: 1199px) {
+  :root {
+    --typo-display-size: var(--typo-display-size-md);
+    --typo-display-line-height: var(--typo-display-line-height-md);
+    --typo-display-spacing: var(--typo-display-spacing-md);
+    --typo-h1-size: var(--typo-h1-size-md);
+    --typo-h1-line-height: var(--typo-h1-line-height-md);
+    --typo-h1-spacing: var(--typo-h1-spacing-md);
+    --typo-h2-size: var(--typo-h2-size-md);
+    --typo-h2-line-height: var(--typo-h2-line-height-md);
+    --typo-h2-spacing: var(--typo-h2-spacing-md);
+    --typo-h3-size: var(--typo-h3-size-md);
+    --typo-h3-line-height: var(--typo-h3-line-height-md);
+    --typo-h3-spacing: var(--typo-h3-spacing-md);
+    --typo-h4-size: var(--typo-h4-size-md);
+    --typo-h4-line-height: var(--typo-h4-line-height-md);
+    --typo-h4-spacing: var(--typo-h4-spacing-md);
+    --typo-h5-size: var(--typo-h5-size-md);
+    --typo-h5-line-height: var(--typo-h5-line-height-md);
+    --typo-h5-spacing: var(--typo-h5-spacing-md);
+    --typo-h6-size: var(--typo-h6-size-md);
+    --typo-h6-line-height: var(--typo-h6-line-height-md);
+    --typo-h6-spacing: var(--typo-h6-spacing-md);
+    --typo-text-large-size: var(--typo-text-large-size-md);
+    --typo-text-large-line-height: var(--typo-text-large-line-height-md);
+    --typo-text-large-spacing: var(--typo-text-large-spacing-md);
+    --typo-body-size: var(--typo-body-size-md);
+    --typo-body-line-height: var(--typo-body-line-height-md);
+    --typo-body-spacing: var(--typo-body-spacing-md);
+    --typo-text-small-size: var(--typo-text-small-size-md);
+    --typo-text-small-line-height: var(--typo-text-small-line-height-md);
+    --typo-text-small-spacing: var(--typo-text-small-spacing-md);
+  }
+}
+@media (max-width: 809px) {
+  :root {
+    --typo-display-size: var(--typo-display-size-sm);
+    --typo-display-line-height: var(--typo-display-line-height-sm);
+    --typo-display-spacing: var(--typo-display-spacing-sm);
+    --typo-h1-size: var(--typo-h1-size-sm);
+    --typo-h1-line-height: var(--typo-h1-line-height-sm);
+    --typo-h1-spacing: var(--typo-h1-spacing-sm);
+    --typo-h2-size: var(--typo-h2-size-sm);
+    --typo-h2-line-height: var(--typo-h2-line-height-sm);
+    --typo-h2-spacing: var(--typo-h2-spacing-sm);
+    --typo-h3-size: var(--typo-h3-size-sm);
+    --typo-h3-line-height: var(--typo-h3-line-height-sm);
+    --typo-h3-spacing: var(--typo-h3-spacing-sm);
+    --typo-h4-size: var(--typo-h4-size-sm);
+    --typo-h4-line-height: var(--typo-h4-line-height-sm);
+    --typo-h4-spacing: var(--typo-h4-spacing-sm);
+    --typo-h5-size: var(--typo-h5-size-sm);
+    --typo-h5-line-height: var(--typo-h5-line-height-sm);
+    --typo-h5-spacing: var(--typo-h5-spacing-sm);
+    --typo-h6-size: var(--typo-h6-size-sm);
+    --typo-h6-line-height: var(--typo-h6-line-height-sm);
+    --typo-h6-spacing: var(--typo-h6-spacing-sm);
+    --typo-text-large-size: var(--typo-text-large-size-sm);
+    --typo-text-large-line-height: var(--typo-text-large-line-height-sm);
+    --typo-text-large-spacing: var(--typo-text-large-spacing-sm);
+    --typo-body-size: var(--typo-body-size-sm);
+    --typo-body-line-height: var(--typo-body-line-height-sm);
+    --typo-body-spacing: var(--typo-body-spacing-sm);
+    --typo-text-small-size: var(--typo-text-small-size-sm);
+    --typo-text-small-line-height: var(--typo-text-small-line-height-sm);
+    --typo-text-small-spacing: var(--typo-text-small-spacing-sm);
+  }
 }
 `;
 

@@ -153,6 +153,47 @@ describe('parsePresetTokens', () => {
   test('returns empty array for empty CSS', () => {
     expect(parsePresetTokens(EMPTY_CSS)).toEqual([]);
   });
+
+  // The starter globals.css re-declares the base typography tokens inside
+  // `@media { :root { … } }` (responsive typography). Every reader here must
+  // stay on the FIRST, unconditional :root block.
+  test('a :root block inside a later @media is not parsed as the token block', () => {
+    const css = `:root {
+  --typo-h1-size: 76px;
+  --color-brand: #4f46e5;
+}
+
+:root.dark {
+  --color-brand: #818cf8;
+}
+
+@media (max-width: 1199px) {
+  :root {
+    --typo-h1-size: var(--typo-h1-size-md);
+  }
+}
+@media (max-width: 809px) {
+  :root {
+    --typo-h1-size: var(--typo-h1-size-sm);
+  }
+}
+`;
+    expect(parsePresetTokens(css).map((t) => [t.name, t.value])).toEqual([
+      ['typo-h1-size', '76px'],
+      ['color-brand', '#4f46e5'],
+    ]);
+
+    // Writes land in the unconditional block; the media tiers are left alone.
+    const updated = updatePresetTokenInCSS(css, 'typo-h1-size', '80px');
+    expect(updated.match(/--typo-h1-size: 80px;/g)).toHaveLength(1);
+    expect(updated).toContain('--typo-h1-size: var(--typo-h1-size-md);');
+    expect(updated).toContain('--typo-h1-size: var(--typo-h1-size-sm);');
+    expect(updated).toContain('--color-brand: #818cf8;');
+
+    const added = addPresetTokenToCSS(updated, { name: 'color-accent', value: '#4f46e5', category: 'color' });
+    expect(added.indexOf('--color-accent: #4f46e5;')).toBeLessThan(added.indexOf(':root.dark'));
+    expect(parsePresetTokens(added)).toHaveLength(3);
+  });
 });
 
 // ─── serializePresetTokens ──────────────────────────────────────────────────

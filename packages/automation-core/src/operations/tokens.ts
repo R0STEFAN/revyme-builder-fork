@@ -14,10 +14,28 @@ import {
   removeDarkTokenFromCSS,
 } from '@/code/project/preset-ops';
 import { parseJSXToNodes } from '@/code/parsing/parser';
+import { validateDimensionPresetTokenWrite } from '@/shared/dimension-presets';
 import type { PresetToken } from '@/shared/types';
 
 const DARK_BLOCK_REGEX = /(:root\.dark\s*\{)([\s\S]*?)(\})/;
 const LEGACY_DARK_REGEX = /\[data-theme="dark"\]\s*\{([\s\S]*?)\}\s*/;
+
+/** Token names must round-trip through CSS custom properties. */
+export const TOKEN_NAME_SCHEMA = z.string().regex(/^(--)?[A-Za-z_][A-Za-z0-9_-]*$/, 'Token name must be a valid CSS custom-property identifier');
+const TOKEN_CATEGORY_SCHEMA = z.enum([
+  'color',
+  'typography',
+  'spacing',
+  'margin',
+  'radius',
+  'shadow',
+  'border',
+  'image',
+  'video',
+  'other',
+]);
+/** A value carrying a declaration or block delimiter would corrupt the sheet. */
+const CSS_VALUE_DELIMITER_RE = /[;{}\n\r]/;
 
 export function getDarkTokenValueFromCSS(css: string, tokenName: string): string | null {
   const propRegex = new RegExp(`--${tokenName}:\\s*([^;]+);`);
@@ -249,23 +267,10 @@ export const tokensSetOperation: Operation<
   environment: 'headless',
   ownerTask: 'T08',
   inputSchema: z.object({
-    name: z.string().regex(/^(--)?[A-Za-z_][A-Za-z0-9_-]*$/, 'Token name must be a valid CSS custom-property identifier'),
+    name: TOKEN_NAME_SCHEMA,
     value: z.string().optional(),
     darkValue: z.string().optional(),
-    category: z
-      .enum([
-        'color',
-        'typography',
-        'spacing',
-        'margin',
-        'radius',
-        'shadow',
-        'border',
-        'image',
-        'video',
-        'other',
-      ])
-      .optional(),
+    category: TOKEN_CATEGORY_SCHEMA.optional(),
     targetFile: z.string().optional().default('app/globals.css'),
   }),
   async execute(snapshot, input) {
@@ -565,10 +570,124 @@ export const tokensValidateOperation: Operation<
   },
 };
 
+// 8. tokens.batchSet
+// Re-theming a project used to take one tokens.set per token (15-30 calls for
+// a palette). Every entry is validated FIRST — the same name rule as
+// tokens.set, and the editor's pixel rule for spacing/margin/radius presets —
+// so a rejected batch leaves the file untouched, and the whole batch lands as
+// ONE change: light values in :root, dark values in :root.dark.
+export const tokensBatchSetOperation: Operation<
+  {
+    tokens: Array<{
+      name: string;
+      value: string;
+      darkValue?: string;
+      category?: PresetToken['category'];
+    }>;
+    targetFile?: string;
+  },
+  {
+    changes: FileChange[];
+    tokens: Array<{
+      name: string;
+      value: string | null;
+      category: string | null;
+      darkValue: string | null;
+    }>;
+  }
+> = {
+  name: 'tokens.batchSet',
+  description: 'Create, update or delete many design tokens in app/globals.css atomically (light + dark values; empty value deletes). Spacing/margin/radius values must use px.',
+  category: 'tokens',
+  kind: 'mutation',
+  permit: 'write',
+  environment: 'headless',
+  ownerTask: 'T08',
+  inputSchema: z.object({
+    tokens: z
+      .array(
+        z.object({
+          name: TOKEN_NAME_SCHEMA,
+          value: z.string(),
+          darkValue: z.string().optional(),
+          category: TOKEN_CATEGORY_SCHEMA.optional(),
+        }),
+      )
+      .min(1),
+    targetFile: z.string().optional().default('app/globals.css'),
+  }),
+  async execute(snapshot, input) {
+    const targetFile = input.targetFile || 'app/globals.css';
+    const css = snapshot.files.get(targetFile) ?? ':root {\n}\n';
+    const existingTokens = parsePresetTokens(css);
+
+    // ── Validate everything before touching the sheet ──────────────────────
+    const seen = new Set<string>();
+    const entries = input.tokens.map((entry) => {
+      const name = entry.name.replace(/^--/, '').trim();
+      const value = entry.value.trim();
+      const darkValue = entry.darkValue?.trim();
+      if (seen.has(name)) throw new Error(`DUPLICATE_TOKEN: "--${name}" appears more than once in the batch`);
+      seen.add(name);
+      if (CSS_VALUE_DELIMITER_RE.test(value) || (darkValue !== undefined && CSS_VALUE_DELIMITER_RE.test(darkValue))) {
+        throw new Error(`INVALID_TOKEN_VALUE: "--${name}" carries a ";", "{" or "}" — a value is one CSS declaration value`);
+      }
+      // Invariant 3: an empty value deletes the token, so only real values are checked.
+      if (value !== '') {
+        const validation = validateDimensionPresetTokenWrite(name, value, entry.category, existingTokens);
+        if (validation.error) {
+          throw new Error(`INVALID_DIMENSION_TOKEN: --${name}: ${validation.error}`);
+        }
+      }
+      return { name, value, darkValue, category: entry.category };
+    });
+
+    // ── Apply on one CSS string ────────────────────────────────────────────
+    let nextCss = css;
+    for (const { name, value, darkValue, category } of entries) {
+      if (value === '') {
+        nextCss = removePresetTokenFromCSS(nextCss, name);
+      } else if (existingTokens.some((token) => token.name === name)) {
+        nextCss = updatePresetTokenInCSS(nextCss, name, value);
+      } else {
+        nextCss = addPresetTokenToCSS(nextCss, { name, value, category: category ?? 'other' });
+      }
+
+      if (darkValue === '') nextCss = removeDarkTokenFromCSS(nextCss, name);
+      else if (darkValue !== undefined) nextCss = addDarkTokenValueToCSS(nextCss, name, darkValue);
+    }
+
+    const after = parsePresetTokens(nextCss);
+    const tokens = entries.map(({ name }) => {
+      const token = after.find((item) => item.name === name);
+      return {
+        name,
+        value: token?.value ?? null,
+        category: token?.category ?? null,
+        darkValue: getDarkTokenValueFromCSS(nextCss, name),
+      };
+    });
+
+    return {
+      changes: [
+        {
+          path: targetFile,
+          beforeHash: null,
+          content: nextCss,
+        },
+      ],
+      tokens,
+    };
+  },
+};
+
 // Register token operations
 defaultRegistry.register(tokensListOperation);
 defaultRegistry.register(tokensGetOperation);
 defaultRegistry.register(tokensSetOperation);
+defaultRegistry.register(tokensBatchSetOperation);
+defaultRegistry.registerAlias('tokens.batch_set', 'tokens.batchSet');
+defaultRegistry.registerAlias('tokens.setBatch', 'tokens.batchSet');
 defaultRegistry.register(tokensRenameOperation);
 defaultRegistry.register(tokensRemoveOperation);
 defaultRegistry.register(tokensUsageOperation);

@@ -6,8 +6,10 @@ import { defaultRegistry } from '../registry';
 import {
   parsePresetTokens,
   addPresetTokenToCSS,
+  updatePresetTokenInCSS,
   removePresetTokenFromCSS,
 } from '@/code/generation/preset-gen';
+import { addDarkTokenValueToCSS } from '@/code/project/preset-ops';
 import { updateNodeInCode } from '@/code/generation/generator-crud';
 import { parseJSXToNodes } from '@/code/parsing/parser';
 import { parseJSX, traverse } from '@/code/parsing/ast-utils';
@@ -661,6 +663,161 @@ export const typographyRemoveOperation: Operation<
   },
 };
 
+// 7. typography.batchUpdate
+// Re-theming the type scale used to mean one typography.set per preset, and a
+// set that forgot the tiers wiped them. This updates the tokens the matching
+// presets ALREADY have — it never removes a -md / -sm level — and lands every
+// preset as ONE change to the sheet.
+export interface TypographyBatchUpdateInput {
+  names?: string[];
+  displayFont?: string;
+  bodyFont?: string;
+  color?: string;
+  darkColor?: string;
+  scale?: number;
+  weight?: number;
+  targetFile?: string;
+}
+
+export interface TypographyBatchUpdateResult {
+  changes: FileChange[];
+  /** The presets that changed and the token suffixes written on each. */
+  updated: Array<{ name: string; suffixes: string[] }>;
+  /** Size tokens left alone by `scale` (a clamp() or vw value has no px to multiply). */
+  unscaled: string[];
+}
+
+/** The presets that read as headings — they take `displayFont`, the rest take `bodyFont`. */
+const HEADING_LIKE_RE = /^(?:display|h[1-6])$/;
+const PX_SIZE_RE = /^(\d+(?:\.\d+)?)px$/;
+const MIN_SCALED_SIZE_PX = 8;
+
+/** `Playfair Display` → `'Playfair Display', sans-serif`; a value that already
+ *  carries its fallback stack is kept as written. */
+export function normalizeFontStack(font: string): string {
+  const trimmed = font.trim();
+  if (!trimmed) return trimmed;
+  if (trimmed.includes(',') || /^(?:serif|sans-serif|monospace|cursive|fantasy|system-ui|inherit|initial)$/i.test(trimmed)) return trimmed;
+  const family = trimmed.replace(/^['"]|['"]$/g, '');
+  const quoted = /\s/.test(family) && !/^['"]/.test(family) ? `'${family}'` : family;
+  return `${quoted}, sans-serif`;
+}
+
+/** Round to one decimal and never go below the smallest readable size. */
+export function scalePxSize(value: string, scale: number): string | null {
+  const match = value.trim().match(PX_SIZE_RE);
+  if (!match) return null;
+  const scaled = Math.max(MIN_SCALED_SIZE_PX, Math.round(parseFloat(match[1]) * scale * 10) / 10);
+  return `${scaled}px`;
+}
+
+export const typographyBatchUpdateOperation: Operation<
+  TypographyBatchUpdateInput,
+  TypographyBatchUpdateResult
+> = {
+  name: 'typography.batchUpdate',
+  description: 'Re-theme existing typography presets in one atomic write: display/body fonts, text color (+ dark), a size multiplier applied to every size level (base, -md, -sm), or weight. Responsive levels are kept.',
+  category: 'typography',
+  kind: 'mutation',
+  permit: 'write',
+  environment: 'headless',
+  ownerTask: 'T08',
+  inputSchema: z.object({
+    names: z.array(z.string().min(1)).optional().describe('preset slugs to update; defaults to every existing typography preset'),
+    displayFont: z.string().min(1).optional().describe('font stack for display and h1–h6'),
+    bodyFont: z.string().min(1).optional().describe('font stack for every other preset (body, text-large, text-small, …)'),
+    color: z.string().min(1).optional().describe('text color for the matched presets'),
+    darkColor: z.string().min(1).optional().describe('dark-mode text color (written to :root.dark)'),
+    scale: z.number().positive().optional().describe('multiplies every px size level, e.g. 0.9 for a smaller scale'),
+    weight: z.number().int().min(100).max(900).optional(),
+    targetFile: z.string().optional().default('app/globals.css'),
+  }),
+  async execute(snapshot, input) {
+    const targetFile = input.targetFile || 'app/globals.css';
+    const css = snapshot.files.get(targetFile);
+    if (!css) {
+      throw new Error(`FILE_NOT_FOUND: Target file "${targetFile}" not found in project`);
+    }
+    const hasChange = input.displayFont !== undefined || input.bodyFont !== undefined || input.color !== undefined
+      || input.darkColor !== undefined || input.scale !== undefined || input.weight !== undefined;
+    if (!hasChange) {
+      throw new Error('NO_CHANGES: Pass at least one of displayFont, bodyFont, color, darkColor, scale, weight');
+    }
+
+    const presets = groupTypographyPresets(parsePresetTokens(css));
+    const requested = input.names?.map((name) => name.replace(/^--/, '').replace(/^typo-/, '').trim());
+    const unknown = (requested ?? []).filter((name) => !presets.some((preset) => preset.name === name));
+    if (unknown.length > 0) {
+      throw new Error(`PRESET_NOT_FOUND: ${unknown.map((name) => `"${name}"`).join(', ')} — existing presets: ${presets.map((preset) => preset.name).join(', ') || 'none'}`);
+    }
+    const targets = requested
+      ? presets.filter((preset) => requested.includes(preset.name))
+      : presets;
+
+    // ── Plan against the tokens each preset HAS ────────────────────────────
+    const writes: Array<{ name: string; value: string }> = [];
+    const updated: Array<{ name: string; suffixes: string[] }> = [];
+    const unscaled: string[] = [];
+    const displayFont = input.displayFont !== undefined ? normalizeFontStack(input.displayFont) : undefined;
+    const bodyFont = input.bodyFont !== undefined ? normalizeFontStack(input.bodyFont) : undefined;
+    const fonts = new Set<string>();
+
+    for (const preset of targets) {
+      const suffixes: string[] = [];
+      const write = (suffix: string, value: string) => {
+        writes.push({ name: `typo-${preset.name}-${suffix}`, value });
+        suffixes.push(suffix);
+      };
+      const has = (suffix: string) => preset.values[suffix] !== undefined;
+
+      // display / h1–h6 take displayFont, everything else bodyFont — whichever was given.
+      const font = HEADING_LIKE_RE.test(preset.name) ? displayFont : bodyFont;
+      if (font && has('font')) {
+        write('font', font);
+        fonts.add(font);
+      }
+      if (input.weight !== undefined && has('weight')) write('weight', String(input.weight));
+      if (input.color !== undefined && has('color')) write('color', input.color.trim());
+      if (input.scale !== undefined) {
+        for (const suffix of ['size', 'size-md', 'size-sm']) {
+          if (!has(suffix)) continue;
+          const scaled = scalePxSize(preset.values[suffix], input.scale);
+          if (scaled === null) unscaled.push(`typo-${preset.name}-${suffix}`);
+          else write(suffix, scaled);
+        }
+      }
+      if (suffixes.length > 0) updated.push({ name: preset.name, suffixes });
+    }
+
+    // ── One CSS string ─────────────────────────────────────────────────────
+    let nextCss = css;
+    for (const { name, value } of writes) {
+      nextCss = updatePresetTokenInCSS(nextCss, name, value);
+    }
+    if (input.darkColor !== undefined) {
+      for (const preset of targets) {
+        if (preset.values.color === undefined) continue;
+        nextCss = addDarkTokenValueToCSS(nextCss, `typo-${preset.name}-color`, input.darkColor.trim());
+      }
+    }
+    for (const font of fonts) {
+      nextCss = ensureGoogleFontImportInCSS(nextCss, font);
+    }
+
+    return {
+      changes: [
+        {
+          path: targetFile,
+          beforeHash: null,
+          content: nextCss,
+        },
+      ],
+      updated,
+      unscaled,
+    };
+  },
+};
+
 // Register typography operations
 defaultRegistry.register(typographyListOperation);
 defaultRegistry.register(typographyGetOperation);
@@ -668,3 +825,6 @@ defaultRegistry.register(typographySetOperation);
 defaultRegistry.register(typographyApplyOperation);
 defaultRegistry.register(typographyDetachOperation);
 defaultRegistry.register(typographyRemoveOperation);
+defaultRegistry.register(typographyBatchUpdateOperation);
+defaultRegistry.registerAlias('typography.batch_update', 'typography.batchUpdate');
+defaultRegistry.registerAlias('designSystem.update', 'typography.batchUpdate');

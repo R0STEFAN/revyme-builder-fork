@@ -193,6 +193,8 @@ const EFFECTS: Record<string, Effect> = {
   remove_token: { kind: 'write', verb: 'deleted', noun: 'design token' },
   set_dark_token: { kind: 'write', verb: 'edited', noun: 'design token' },
   set_typography_preset: { kind: 'write', verb: 'edited', noun: 'text style' },
+  set_tokens_batch: { kind: 'write', verb: 'edited', noun: 'design token' },
+  update_typography_batch: { kind: 'write', verb: 'edited', noun: 'text style' },
   apply_typography_preset: { kind: 'write', verb: 'edited', noun: 'text style' },
   set_font: { kind: 'write', verb: 'edited', noun: 'font' },
 
@@ -338,6 +340,8 @@ const EFFECTS: Record<string, Effect> = {
   presets_batchset: { kind: 'write', verb: 'edited', noun: 'preset' },
   'tokens.set': { kind: 'write', verb: 'edited', noun: 'design token' },
   tokens_set: { kind: 'write', verb: 'edited', noun: 'design token' },
+  'tokens.batchSet': { kind: 'write', verb: 'edited', noun: 'design token' },
+  tokens_batchset: { kind: 'write', verb: 'edited', noun: 'design token' },
   'tokens.rename': { kind: 'write', verb: 'edited', noun: 'design token' },
   tokens_rename: { kind: 'write', verb: 'edited', noun: 'design token' },
   'tokens.remove': { kind: 'write', verb: 'deleted', noun: 'design token' },
@@ -346,6 +350,8 @@ const EFFECTS: Record<string, Effect> = {
   typography_apply: { kind: 'write', verb: 'edited', noun: 'text style' },
   'typography.set': { kind: 'write', verb: 'edited', noun: 'text style' },
   typography_set: { kind: 'write', verb: 'edited', noun: 'text style' },
+  'typography.batchUpdate': { kind: 'write', verb: 'edited', noun: 'text style' },
+  'designSystem.update': { kind: 'write', verb: 'edited', noun: 'text style' },
 
   // MCP v2 motion & site effects
   'motion.set': { kind: 'write', verb: 'edited', noun: 'animation' },

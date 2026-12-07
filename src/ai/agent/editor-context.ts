@@ -15,6 +15,7 @@ import { buildComponentRegistry } from '@/code/components/component-registry';
 import { activeFilePathAtom } from '@/code/project/active-file-store';
 import { projectFS, projectVersionAtom } from '@/code/project/project-fs';
 import { getPresetTokens } from '@/code/project/preset-ops';
+import { parsePresetTokens } from '@/code/generation/preset-gen';
 import { getNodesSnapshot, selectedIdsAtom } from '@/code/stores/store';
 import { interactingViewportRenderWidthAtom, interactingViewportIdAtom, viewportsConfigAtom } from '@/code/stores/viewport-store';
 import { DEFAULT_VIEWPORT_WIDTH } from '@/shared/constants';
@@ -28,9 +29,22 @@ import { DIALECT_CARD } from '@/ai/instructions';
 /** The tree is the biggest part of the block — cap it and say so, rather than
  *  spending the whole context window on a page the model can query per node. */
 const PAGE_TREE_CAP = 6000;
-const TOKENS_CAP = 40;
+/** Character budget for the design-token summary. The grouped format
+ *  (formatDesignTokens) fits the whole starter system — colors with their dark
+ *  values, every typography preset, the spacing scale — well inside it; a
+ *  project with many more tokens loses its least design-critical groups first. */
+export const TOKENS_CAP = 2400;
 const COMPONENTS_CAP = 30;
 const TRUNCATED_TREE_SUFFIX = '\n...(truncated, call get_node for details)';
+
+/** Token name → `:root.dark` value, for the colors that differ in dark mode.
+ *  The token list carries light values only (parsePresetTokens reads :root). */
+function readDarkTokenValues(): Map<string, string> {
+  const css = projectFS.readFile('app/globals.css') ?? '';
+  const darkBlock = css.match(/:root\.dark\s*\{([\s\S]*?)\}/);
+  if (!darkBlock) return new Map();
+  return new Map(parsePresetTokens(`:root {${darkBlock[1]}}`).map((token) => [token.name, token.value]));
+}
 
 /** Build the per-turn context block. Never throws: a missing piece is simply
  *  omitted — an agent with partial context still works, one that crashed the
@@ -145,7 +159,7 @@ export function buildAgentContextBlock(surface: AgentSurface = readAgentSurface(
 
   try {
     const tokens = getPresetTokens();
-    if (tokens.length > 0) sections.push(formatDesignTokens(tokens, TOKENS_CAP));
+    if (tokens.length > 0) sections.push(formatDesignTokens(tokens, TOKENS_CAP, readDarkTokenValues()));
   } catch (err) {
     trace.error('agent-context:tokens-failed', err);
   }
