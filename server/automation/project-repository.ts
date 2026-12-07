@@ -2,7 +2,23 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { duplicateProject, saveUploadExact, deleteUpload } from '../storage';
+import {
+  getProject,
+  listProjects,
+  duplicateProject,
+  saveUploadExact,
+  deleteUpload,
+} from '../storage';
+import {
+  getProjectDir,
+  isFolderProject,
+  writeFolderProject,
+  applyFolderFileDelta,
+  withProjectFileLock,
+  readProjectLocalReceipts,
+  writeProjectLocalReceipt,
+  readDuplicateOrigin,
+} from '../folder-storage';
 import type {
   Scope,
   Snapshot,
@@ -60,180 +76,116 @@ export class LocalProjectRepository implements ProjectRepository {
     }
   }
 
-  private readProjectRecord(projectId: string): any | null {
-    const filePath = this.getProjectFilePath(projectId);
-    if (!fs.existsSync(filePath)) return null;
-    try {
-      return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    } catch {
-      return null;
+  private isUploadAssetPath(filePath: string): boolean {
+    return (
+      filePath.startsWith('public/assets/') ||
+      filePath.startsWith('public/images/') ||
+      filePath.startsWith('public/uploads/') ||
+      filePath.startsWith('public/api/uploads/')
+    );
+  }
+
+  private isFolderUploadPath(filePath: string): boolean {
+    return filePath === 'public/uploads' || filePath.startsWith('public/uploads/');
+  }
+
+  private syncUploadChanges(projectId: string, changes: Plan['changes']): void {
+    for (const change of changes) {
+      if (!this.isUploadAssetPath(change.path)) continue;
+      if (change.content === null) {
+        try {
+          deleteUpload(path.basename(change.path), this.dataDir, projectId);
+        } catch {
+          // Ignore asset delete sync errors
+        }
+        continue;
+      }
+      try {
+        const safeName = path.basename(change.path);
+        let buf: Buffer;
+        if (change.content.startsWith('data:')) {
+          const base64Data = change.content.replace(/^data:[^;]+;base64,/, '');
+          buf = Buffer.from(base64Data, 'base64');
+        } else if (change.path.endsWith('.svg') || change.path.endsWith('.json') || change.path.endsWith('.txt')) {
+          buf = Buffer.from(change.content, 'utf8');
+        } else {
+          try {
+            const isBase64 = /^[A-Za-z0-9+/=]+$/.test(change.content.trim().slice(0, 100));
+            buf = isBase64 ? Buffer.from(change.content, 'base64') : Buffer.from(change.content, 'utf8');
+          } catch {
+            buf = Buffer.from(change.content, 'utf8');
+          }
+        }
+        saveUploadExact(safeName, buf, this.dataDir, projectId);
+        try {
+          const publicApiDir = path.resolve(process.cwd(), 'public/api/uploads');
+          if (fs.existsSync(publicApiDir)) {
+            fs.writeFileSync(path.join(publicApiDir, safeName), buf);
+          }
+        } catch {
+          // Ignore public/api/uploads mirror errors
+        }
+      } catch {
+        // Ignore asset upload sync errors
+      }
     }
   }
 
-  async getSnapshot(scope: Scope): Promise<Snapshot | null> {
-    const record = this.readProjectRecord(scope.projectId);
-    if (!record) return null;
+  private isValidDuplicateOrigin(
+    targetId: string,
+    origin: any,
+    projectId: string,
+    operationId: string
+  ): boolean {
+    return Boolean(
+      origin?.sourceProjectId === projectId &&
+      origin.operationId === operationId &&
+      origin.receipt?.planHash === origin.planHash &&
+      origin.receipt?.projectId === projectId &&
+      origin.receipt?.operationId === operationId &&
+      Array.isArray(origin.receipt?.createdIds) &&
+      origin.receipt.createdIds.includes(targetId)
+    );
+  }
 
-    const revision = typeof record.revision === 'number' ? record.revision : 1;
-    const branchId = scope.branchId || 'main';
-
-    let filesMap: Record<string, string> = {};
-    if (branchId === 'main') {
-      filesMap = record.data?.files || {};
-    } else {
-      const branch = record.data?.branches?.[branchId];
-      if (!branch || !branch.files) return null;
-      // ProjectFS keeps editor metadata in main even while a work branch is
-      // active. Ignore stale metadata in older branch snapshots.
-      filesMap = {};
-      for (const [p, content] of Object.entries(branch.files)) {
-        if (!p.startsWith('_meta/') && typeof content === 'string') filesMap[p] = content;
-      }
-      for (const [p, content] of Object.entries(record.data?.files || {})) {
-        if (p.startsWith('_meta/') && typeof content === 'string') filesMap[p] = content;
-      }
-    }
-
+  private createEmptyRecord(projectId: string): any {
     return {
-      scope: { ...scope },
-      revision,
-      files: new Map(Object.entries(filesMap)),
-      config: record.data?.settings || {},
-      branches: record.data?.branches || {},
-      mainFiles: record.data?.files || {},
-      activeBranchId: record.data?.activeBranchId || 'main',
+      id: projectId,
+      name: projectId,
+      fileCount: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      revision: 1,
+      data: {
+        format: 'revyme-v2',
+        files: {},
+        branches: {},
+        settings: {},
+      },
+      receipts: {},
     };
   }
 
-  async getRevision(projectId: string, _branchId = 'main'): Promise<number> {
-    const record = this.readProjectRecord(projectId);
-    if (!record) return 1;
-    return typeof record.revision === 'number' ? record.revision : 1;
-  }
-
-  async getReceipt(projectId: string, operationId: string): Promise<Receipt | null> {
-    const cacheKey = `${projectId}:${operationId}`;
-    if (this.receiptsCache.has(cacheKey)) {
-      return this.receiptsCache.get(cacheKey)!;
-    }
-    const record = this.readProjectRecord(projectId);
-    if (record?.receipts?.[operationId]) {
-      const r = record.receipts[operationId] as Receipt;
-      this.receiptsCache.set(cacheKey, r);
-      return r;
-    }
-    try {
-      const persisted = JSON.parse(fs.readFileSync(this.getDuplicateReceiptPath(projectId, operationId), 'utf8'));
-      if (persisted.projectId === projectId && persisted.operationId === operationId) {
-        this.receiptsCache.set(cacheKey, persisted);
-        return persisted as Receipt;
-      }
-    } catch { /* an absent receipt may still be recovered from the target */ }
-    // If publication succeeded but the source receipt write was interrupted,
-    // the duplicate itself is the durable recovery record.
-    for (const file of fs.readdirSync(this.projectsDir)) {
-      if (!file.endsWith('.json')) continue;
-      try {
-        const target = JSON.parse(fs.readFileSync(path.join(this.projectsDir, file), 'utf8'));
-        const origin = target.duplicateOrigin;
-        if (origin?.sourceProjectId === projectId && origin.operationId === operationId && origin.receipt?.planHash === origin.planHash &&
-            origin.receipt?.projectId === projectId && origin.receipt?.operationId === operationId &&
-            Array.isArray(origin.receipt?.createdIds) && origin.receipt.createdIds.includes(target.id)) {
-          // Repair the independent journal so recovery survives target deletion.
-          try { this.persistDuplicateReceipt(origin.receipt); } catch { /* target still provides the receipt */ }
-          this.receiptsCache.set(cacheKey, origin.receipt);
-          return origin.receipt as Receipt;
-        }
-      } catch { /* ignore unrelated invalid records */ }
-    }
-    return null;
-  }
-
-  async applyPlan(plan: Plan): Promise<Receipt> {
-    const projectId = plan.scope.projectId;
+  private applyChangesAndActionToRecord(
+    record: any,
+    plan: Plan,
+    opts: { isFolder: boolean; hasGit: boolean }
+  ): string[] {
     const branchId = plan.scope.branchId || 'main';
-    const filePath = this.getProjectFilePath(projectId);
-
-    // 1. Check idempotency
-    const existing = await this.getReceipt(projectId, plan.operationId);
-    if (existing) {
-      if (existing.planHash === plan.planHash) {
-        // Idempotent duplicate: return existing receipt
-        return existing;
-      }
-      throw new ConflictError(
-        'OPERATION_ID_CONFLICT',
-        `Operation ID "${plan.operationId}" was already applied with a different planHash.`
-      );
-    }
-
-    // 2. Read latest record & perform CAS
-    let record = this.readProjectRecord(projectId);
-    if (!record) {
-      // Initialize project record if absent
-      record = {
-        id: projectId,
-        name: projectId,
-        fileCount: 0,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-        revision: 1,
-        data: {
-          format: 'revyme-v2',
-          files: {},
-          branches: {},
-          settings: {},
-        },
-        receipts: {},
-      };
-    }
-
-    const currentRevision = typeof record.revision === 'number' ? record.revision : 1;
-    if (plan.baseRevision !== currentRevision) {
-      throw new ConflictError(
-        'REVISION_CONFLICT',
-        `CAS rejection: plan base revision is ${plan.baseRevision}, but current project revision is ${currentRevision}.`
-      );
-    }
-
-    if (plan.projectAction?.kind === 'project.duplicate') {
-      const action = plan.projectAction;
-      // A duplicate creates a separate record; it does not change the source
-      // document revision. The receipt is also embedded in the new record.
-      const receipt: Receipt = { operationId: plan.operationId, projectId, branchId, revision: currentRevision,
-        planHash: plan.planHash, changedFiles: [], createdIds: [action.id] };
-      try {
-        const duplicate = duplicateProject(projectId, action.name, this.dataDir, { targetId: action.id, baseRevision: currentRevision,
-          folderId: action.folderId, origin: { sourceProjectId: projectId, operationId: plan.operationId, planHash: plan.planHash, receipt } });
-        if (!duplicate) throw new ConflictError('PROJECT_NOT_FOUND', `Source project "${projectId}" no longer exists.`);
-      } catch (err) {
-        if (err instanceof ConflictError) throw err;
-        const message = err instanceof Error ? err.message : String(err);
-        if (message.includes('REVISION_CONFLICT')) throw new ConflictError('REVISION_CONFLICT', message);
-        if (message.includes('PROJECT_ALREADY_EXISTS') || (err as NodeJS.ErrnoException)?.code === 'EEXIST') throw new ConflictError('PROJECT_ALREADY_EXISTS', `Project "${action.id}" already exists.`);
-        throw err;
-      }
-      // The source document is untouched. Persist the receipt independently so
-      // a concurrent editor save cannot be overwritten by an older snapshot.
-      this.persistDuplicateReceipt(receipt);
-      this.receiptsCache.set(`${projectId}:${plan.operationId}`, receipt);
-      return receipt;
-    }
-
-    // 3. Apply changes to files
     if (!record.data) record.data = { format: 'revyme-v2', files: {} };
     if (!record.data.files) record.data.files = {};
 
+    const activeBranchId = record.data.activeBranchId || 'main';
+    const isWorkingTreeBranch =
+      branchId === 'main' || (opts.isFolder && opts.hasGit && activeBranchId === branchId);
+
     let targetFiles: Record<string, string>;
-    if (branchId === 'main') {
+    if (isWorkingTreeBranch) {
       targetFiles = record.data.files;
     } else {
       if (!record.data.branches) record.data.branches = {};
-      if (!record.data.branches[branchId]) {
+      if (!record.data.branches[branchId] || !record.data.branches[branchId].files) {
         throw new ConflictError('BRANCH_NOT_FOUND', `Branch "${branchId}" does not exist.`);
-      }
-      if (!record.data.branches[branchId].files) {
-        record.data.branches[branchId].files = {};
       }
       targetFiles = record.data.branches[branchId].files;
     }
@@ -241,61 +193,19 @@ export class LocalProjectRepository implements ProjectRepository {
     const changedFiles: string[] = [];
     for (const change of plan.changes) {
       changedFiles.push(change.path);
+      if (opts.isFolder && this.isFolderUploadPath(change.path)) {
+        // Binary upload files in public/uploads/ are written via saveUploadExact / deleteUpload.
+        continue;
+      }
       const destination = change.path.startsWith('_meta/') ? record.data.files : targetFiles;
       if (change.content === null) {
         delete destination[change.path];
-        if (
-          change.path.startsWith('public/assets/') ||
-          change.path.startsWith('public/images/') ||
-          change.path.startsWith('public/uploads/') ||
-          change.path.startsWith('public/api/uploads/')
-        ) {
-          try {
-            deleteUpload(path.basename(change.path), this.dataDir);
-          } catch {
-            // Ignore asset delete sync errors
-          }
-        }
       } else {
         destination[change.path] = change.content;
-        if (
-          change.path.startsWith('public/assets/') ||
-          change.path.startsWith('public/images/') ||
-          change.path.startsWith('public/uploads/') ||
-          change.path.startsWith('public/api/uploads/')
-        ) {
-          try {
-            const safeName = path.basename(change.path);
-            let buf: Buffer;
-            if (change.content.startsWith('data:')) {
-              const base64Data = change.content.replace(/^data:[^;]+;base64,/, '');
-              buf = Buffer.from(base64Data, 'base64');
-            } else if (change.path.endsWith('.svg') || change.path.endsWith('.json') || change.path.endsWith('.txt')) {
-              buf = Buffer.from(change.content, 'utf8');
-            } else {
-              try {
-                const isBase64 = /^[A-Za-z0-9+/=]+$/.test(change.content.trim().slice(0, 100));
-                buf = isBase64 ? Buffer.from(change.content, 'base64') : Buffer.from(change.content, 'utf8');
-              } catch {
-                buf = Buffer.from(change.content, 'utf8');
-              }
-            }
-            saveUploadExact(safeName, buf, this.dataDir, projectId);
-            try {
-              const publicApiDir = path.resolve(process.cwd(), 'public/api/uploads');
-              if (fs.existsSync(publicApiDir)) {
-                fs.writeFileSync(path.join(publicApiDir, safeName), buf);
-              }
-            } catch {
-              // Ignore public/api/uploads mirror errors
-            }
-          } catch {
-            // Ignore asset upload sync errors
-          }
-        }
       }
     }
-    if (branchId !== 'main' && plan.changes.some(change => !change.path.startsWith('_meta/'))) {
+
+    if (!isWorkingTreeBranch && plan.changes.some(change => !change.path.startsWith('_meta/'))) {
       const branch = record.data.branches[branchId];
       const current = Object.entries(branch.files).filter(([p]) => !p.startsWith('_meta/'));
       const base = branch.baseSnapshot || {};
@@ -307,14 +217,21 @@ export class LocalProjectRepository implements ProjectRepository {
     // Branch metadata and the receipt share the same CAS and durable write as
     // file changes. The validator has checked the action against this revision.
     const action = plan.projectAction;
-    if (action) {
+    if (action && action.kind !== 'project.duplicate') {
       record.data.branches ||= {};
       if (action.kind === 'branch.create') {
         const source = action.from === 'main' ? record.data.files : record.data.branches[action.from].files;
         const files = Object.fromEntries(Object.entries(source).filter(([p]) => !p.startsWith('_meta/')));
         const order = Object.values(record.data.branches).reduce<number>((max, branch: any) => Math.max(max, (branch.order ?? -1) + 1), 0);
-        record.data.branches[action.id] = { files, baseSnapshot: { ...files }, status: 'clean', parentId: action.from,
-          order, createdAt: action.createdAt, lastEditedAt: null };
+        record.data.branches[action.id] = {
+          files,
+          baseSnapshot: { ...files },
+          status: 'clean',
+          parentId: action.from,
+          order,
+          createdAt: action.createdAt,
+          lastEditedAt: null,
+        };
         record.data.activeBranchId = action.id;
       } else if (action.kind === 'branch.switch') {
         record.data.activeBranchId = action.id;
@@ -348,7 +265,147 @@ export class LocalProjectRepository implements ProjectRepository {
       record.data.mainBranchId = 'main';
     }
 
-    // 4. Increment revision & record receipt
+    return changedFiles;
+  }
+
+  async getSnapshot(scope: Scope): Promise<Snapshot | null> {
+    const record = getProject(scope.projectId, this.dataDir);
+    if (!record) return null;
+
+    const revision = typeof record.revision === 'number' ? record.revision : 1;
+    const branchId = scope.branchId || 'main';
+    const activeBranchId = record.data?.activeBranchId || 'main';
+    const hasGit =
+      isFolderProject(scope.projectId, this.dataDir) &&
+      fs.existsSync(path.join(getProjectDir(scope.projectId, this.dataDir), '.git'));
+
+    let filesMap: Record<string, string> = {};
+    if (branchId === 'main') {
+      filesMap = record.data?.files || {};
+    } else {
+      const branch = record.data?.branches?.[branchId];
+      if (branch && branch.files) {
+        // ProjectFS keeps editor metadata in main even while a work branch is
+        // active. Ignore stale metadata in older branch snapshots.
+        filesMap = {};
+        for (const [p, content] of Object.entries(branch.files)) {
+          if (!p.startsWith('_meta/') && typeof content === 'string') filesMap[p] = content;
+        }
+        for (const [p, content] of Object.entries(record.data?.files || {})) {
+          if (p.startsWith('_meta/') && typeof content === 'string') filesMap[p] = content;
+        }
+      } else if (hasGit && activeBranchId === branchId) {
+        filesMap = record.data?.files || {};
+      } else {
+        return null;
+      }
+    }
+
+    return {
+      scope: { ...scope },
+      revision,
+      files: new Map(Object.entries(filesMap)),
+      config: record.data?.settings || {},
+      branches: record.data?.branches || {},
+      mainFiles: record.data?.files || {},
+      activeBranchId,
+    };
+  }
+
+  async getRevision(projectId: string, _branchId = 'main'): Promise<number> {
+    const record = getProject(projectId, this.dataDir);
+    return typeof record?.revision === 'number' ? record.revision : 1;
+  }
+
+  async getReceipt(projectId: string, operationId: string): Promise<Receipt | null> {
+    const cacheKey = `${projectId}:${operationId}`;
+    if (this.receiptsCache.has(cacheKey)) {
+      return this.receiptsCache.get(cacheKey)!;
+    }
+
+    if (isFolderProject(projectId, this.dataDir)) {
+      const localReceipts = readProjectLocalReceipts(projectId, this.dataDir);
+      if (localReceipts?.[operationId]) {
+        const r = localReceipts[operationId] as Receipt;
+        this.receiptsCache.set(cacheKey, r);
+        return r;
+      }
+    } else {
+      const record = getProject(projectId, this.dataDir);
+      if (record?.receipts?.[operationId]) {
+        const r = record.receipts[operationId] as Receipt;
+        this.receiptsCache.set(cacheKey, r);
+        return r;
+      }
+    }
+
+    try {
+      const persisted = JSON.parse(fs.readFileSync(this.getDuplicateReceiptPath(projectId, operationId), 'utf8'));
+      if (persisted.projectId === projectId && persisted.operationId === operationId) {
+        this.receiptsCache.set(cacheKey, persisted);
+        return persisted as Receipt;
+      }
+    } catch { /* an absent receipt may still be recovered from the target */ }
+
+    // If publication succeeded but the source receipt write was interrupted,
+    // the duplicate itself is the durable recovery record.
+    for (const summary of listProjects(this.dataDir)) {
+      if (!isFolderProject(summary.id, this.dataDir)) continue;
+      try {
+        const origin = readDuplicateOrigin(summary.id, this.dataDir);
+        if (origin && this.isValidDuplicateOrigin(summary.id, origin, projectId, operationId)) {
+          try { this.persistDuplicateReceipt(origin.receipt); } catch { /* target still provides the receipt */ }
+          this.receiptsCache.set(cacheKey, origin.receipt);
+          return origin.receipt as Receipt;
+        }
+      } catch { /* ignore invalid folder records */ }
+    }
+
+    if (fs.existsSync(this.projectsDir)) {
+      for (const file of fs.readdirSync(this.projectsDir)) {
+        if (!file.endsWith('.json') || file.includes('.tmp.')) continue;
+        try {
+          const target = JSON.parse(fs.readFileSync(path.join(this.projectsDir, file), 'utf8'));
+          const origin = target.duplicateOrigin;
+          if (origin && this.isValidDuplicateOrigin(target.id, origin, projectId, operationId)) {
+            // Repair the independent journal so recovery survives target deletion.
+            try { this.persistDuplicateReceipt(origin.receipt); } catch { /* target still provides the receipt */ }
+            this.receiptsCache.set(cacheKey, origin.receipt);
+            return origin.receipt as Receipt;
+          }
+        } catch { /* ignore unrelated invalid records */ }
+      }
+    }
+    return null;
+  }
+
+  private assertIdempotency(existing: Receipt | null, plan: Plan): Receipt | null {
+    if (!existing) return null;
+    if (existing.planHash === plan.planHash) {
+      return existing;
+    }
+    throw new ConflictError(
+      'OPERATION_ID_CONFLICT',
+      `Operation ID "${plan.operationId}" was already applied with a different planHash.`
+    );
+  }
+
+  private applyPlanLegacy(plan: Plan, filePath: string): Receipt {
+    const projectId = plan.scope.projectId;
+    const branchId = plan.scope.branchId || 'main';
+    const record = getProject(projectId, this.dataDir) || this.createEmptyRecord(projectId);
+
+    const currentRevision = typeof record.revision === 'number' ? record.revision : 1;
+    if (plan.baseRevision !== currentRevision) {
+      throw new ConflictError(
+        'REVISION_CONFLICT',
+        `CAS rejection: plan base revision is ${plan.baseRevision}, but current project revision is ${currentRevision}.`
+      );
+    }
+
+    const changedFiles = this.applyChangesAndActionToRecord(record, plan, { isFolder: false, hasGit: false });
+    this.syncUploadChanges(projectId, plan.changes);
+
     const nextRevision = currentRevision + 1;
     record.revision = nextRevision;
     record.updatedAt = Date.now();
@@ -367,7 +424,7 @@ export class LocalProjectRepository implements ProjectRepository {
     if (!record.receipts) record.receipts = {};
     record.receipts[plan.operationId] = receipt;
 
-    // 5. Durable atomic write via temporary file
+    // Durable atomic write via temporary file
     const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
     try {
       fs.writeFileSync(tmpPath, JSON.stringify(record, null, 2), 'utf8');
@@ -380,7 +437,203 @@ export class LocalProjectRepository implements ProjectRepository {
     }
 
     this.receiptsCache.set(`${projectId}:${plan.operationId}`, receipt);
-
     return receipt;
+  }
+
+  async applyPlan(plan: Plan): Promise<Receipt> {
+    const projectId = plan.scope.projectId;
+    const branchId = plan.scope.branchId || 'main';
+
+    // 1. Check idempotency
+    const idempotent = this.assertIdempotency(await this.getReceipt(projectId, plan.operationId), plan);
+    if (idempotent) return idempotent;
+
+    // 2. Handle project.duplicate without creating or locking a missing source dir
+    if (plan.projectAction?.kind === 'project.duplicate') {
+      const action = plan.projectAction;
+      const sourceRecord = getProject(projectId, this.dataDir);
+      const currentRevision = typeof sourceRecord?.revision === 'number' ? sourceRecord.revision : 1;
+      if (plan.baseRevision !== currentRevision) {
+        throw new ConflictError(
+          'REVISION_CONFLICT',
+          `CAS rejection: plan base revision is ${plan.baseRevision}, but current project revision is ${currentRevision}.`
+        );
+      }
+      if (!sourceRecord) {
+        throw new ConflictError('PROJECT_NOT_FOUND', `Source project "${projectId}" no longer exists.`);
+      }
+      // A duplicate creates a separate record; it does not change the source
+      // document revision. The receipt is also embedded in the new record.
+      const receipt: Receipt = {
+        operationId: plan.operationId,
+        projectId,
+        branchId,
+        revision: currentRevision,
+        planHash: plan.planHash,
+        changedFiles: [],
+        createdIds: [action.id],
+      };
+      try {
+        const duplicate = duplicateProject(projectId, action.name, this.dataDir, {
+          targetId: action.id,
+          baseRevision: currentRevision,
+          folderId: action.folderId,
+          origin: {
+            sourceProjectId: projectId,
+            operationId: plan.operationId,
+            planHash: plan.planHash,
+            receipt,
+          },
+        });
+        if (!duplicate) {
+          throw new ConflictError('PROJECT_NOT_FOUND', `Source project "${projectId}" no longer exists.`);
+        }
+      } catch (err) {
+        if (err instanceof ConflictError) throw err;
+        const message = err instanceof Error ? err.message : String(err);
+        if (message.includes('REVISION_CONFLICT')) throw new ConflictError('REVISION_CONFLICT', message);
+        if (message.includes('PROJECT_ALREADY_EXISTS') || (err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+          throw new ConflictError('PROJECT_ALREADY_EXISTS', `Project "${action.id}" already exists.`);
+        }
+        throw err;
+      }
+      // The source document is untouched. Persist the receipt independently so
+      // a concurrent editor save cannot be overwritten by an older snapshot.
+      this.persistDuplicateReceipt(receipt);
+      this.receiptsCache.set(`${projectId}:${plan.operationId}`, receipt);
+      return receipt;
+    }
+
+    // 3. Preserve unmigrated legacy .json projects in place
+    const folderExists = isFolderProject(projectId, this.dataDir);
+    const legacyFilePath = this.getProjectFilePath(projectId);
+    if (!folderExists && fs.existsSync(legacyFilePath)) {
+      return this.applyPlanLegacy(plan, legacyFilePath);
+    }
+
+    // Reject stale or non-main commits on absent projects before creating lock dirs
+    if (!folderExists) {
+      if (plan.baseRevision !== 1) {
+        throw new ConflictError(
+          'REVISION_CONFLICT',
+          `CAS rejection: plan base revision is ${plan.baseRevision}, but current project revision is 1.`
+        );
+      }
+      if (branchId !== 'main') {
+        throw new ConflictError('BRANCH_NOT_FOUND', `Branch "${branchId}" does not exist.`);
+      }
+    }
+
+    // 4. Folder-backed project write protected by per-project file lock
+    const projectDir = getProjectDir(projectId, this.dataDir);
+    return withProjectFileLock(projectDir, async () => {
+      const lockedIdempotent = this.assertIdempotency(await this.getReceipt(projectId, plan.operationId), plan);
+      if (lockedIdempotent) return lockedIdempotent;
+
+      const existing = getProject(projectId, this.dataDir);
+      const existsNow = Boolean(existing && isFolderProject(projectId, this.dataDir));
+      const currentRevision = typeof existing?.revision === 'number' ? existing.revision : 1;
+
+      if (plan.baseRevision !== currentRevision) {
+        throw new ConflictError(
+          'REVISION_CONFLICT',
+          `CAS rejection: plan base revision is ${plan.baseRevision}, but current project revision is ${currentRevision}.`
+        );
+      }
+
+      const hasGit = fs.existsSync(path.join(projectDir, '.git'));
+      const activeBranchId = existing?.data?.activeBranchId || 'main';
+      const isWorkingTreeBranch =
+        branchId === 'main' || (hasGit && activeBranchId === branchId);
+
+      // Incremental delta path for pure file changes on existing folder working tree
+      if (existsNow && !plan.projectAction && isWorkingTreeBranch) {
+        const upsert: Record<string, string> = {};
+        const remove: string[] = [];
+        const changedFiles: string[] = [];
+
+        for (const change of plan.changes) {
+          changedFiles.push(change.path);
+          if (this.isFolderUploadPath(change.path)) {
+            continue;
+          }
+          if (change.content === null) {
+            remove.push(change.path);
+          } else {
+            upsert[change.path] = change.content;
+          }
+        }
+
+        let updatedRevision = currentRevision + 1;
+        try {
+          const updated = applyFolderFileDelta(
+            projectId,
+            { upsert, remove },
+            { baseRevision: plan.baseRevision },
+            this.dataDir
+          );
+          if (typeof updated.revision === 'number') {
+            updatedRevision = updated.revision;
+          }
+        } catch (err: any) {
+          if (err?.code === 'REVISION_CONFLICT') {
+            throw new ConflictError('REVISION_CONFLICT', err.message);
+          }
+          throw err;
+        }
+
+        this.syncUploadChanges(projectId, plan.changes);
+
+        const receipt: Receipt = {
+          operationId: plan.operationId,
+          projectId,
+          branchId,
+          revision: updatedRevision,
+          planHash: plan.planHash,
+          changedFiles,
+          createdIds: [...plan.createdIds],
+        };
+        writeProjectLocalReceipt(projectId, plan.operationId, receipt, this.dataDir);
+        this.receiptsCache.set(`${projectId}:${plan.operationId}`, receipt);
+        return receipt;
+      }
+
+      // Full write path: new folder project initialization, non-main revyme-v2 branch, or projectAction
+      const record = existing || this.createEmptyRecord(projectId);
+      const changedFiles = this.applyChangesAndActionToRecord(record, plan, {
+        isFolder: true,
+        hasGit,
+      });
+
+      const nextRevision = currentRevision + 1;
+      record.revision = nextRevision;
+      record.updatedAt = Date.now();
+      record.fileCount = Object.keys(record.data.files).length;
+
+      try {
+        writeFolderProject(record, this.dataDir);
+      } catch (err: any) {
+        if (err?.code === 'BRANCH_MISMATCH') {
+          throw new ConflictError('BRANCH_MISMATCH', err.message);
+        }
+        throw err;
+      }
+
+      // Run after writeFolderProject so isFolderProject() is true for brand-new projects
+      this.syncUploadChanges(projectId, plan.changes);
+
+      const receipt: Receipt = {
+        operationId: plan.operationId,
+        projectId,
+        branchId,
+        revision: nextRevision,
+        planHash: plan.planHash,
+        changedFiles,
+        createdIds: [...plan.createdIds],
+      };
+      writeProjectLocalReceipt(projectId, plan.operationId, receipt, this.dataDir);
+      this.receiptsCache.set(`${projectId}:${plan.operationId}`, receipt);
+      return receipt;
+    });
   }
 }
