@@ -24,6 +24,7 @@ import ConfirmDialog from '@/design-system/ConfirmDialog';
 import { toast } from 'sonner';
 import { trace } from '@/shared/debug-trace';
 import { parseCustomFontsFromCss, syncProjectCustomFontsFromCss } from '@/code/stores/workspace-fonts-store';
+import WorkspaceSyncBar from './WorkspaceSyncBar';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -148,6 +149,10 @@ export default function SelfHostDashboard() {
             }
             trace.action('dashboard:auto-navigate-builder', { url });
             window.location.href = url;
+          } else if (data.method === 'workspaceSynced') {
+            trace.action('dashboard:workspace-synced-sse');
+            void fetchProjects();
+            void fetchFolders();
           }
         } catch {
           // ignore keepalive/ping comments
@@ -643,6 +648,18 @@ export default function SelfHostDashboard() {
           </Button>
         </div>
       </header>
+
+      {/* ─── Multi-PC Workspace Git Sync Bar ─── */}
+      <WorkspaceSyncBar
+        onSynced={async () => {
+          await Promise.all([fetchProjects(), fetchFolders()]);
+        }}
+        onCloned={async (projectId) => {
+          await Promise.all([fetchProjects(), fetchFolders()]);
+          handleOpen(projectId);
+        }}
+        folders={folders}
+      />
 
       {/* ─── Body Layout: Folders Sidebar + Main Projects Area ─── */}
       <div className="flex-1 flex w-full">

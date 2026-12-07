@@ -1,7 +1,7 @@
 // SelfHostDashboard.test.tsx — Tests for SelfHostDashboard component and project card preview image rendering.
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, act } from '@testing-library/react';
 import SelfHostDashboard from './SelfHostDashboard';
 import * as localProjectsModule from '@/backend/local-projects';
 
@@ -160,5 +160,58 @@ describe('SelfHostDashboard', () => {
     // Click "Deselect All"
     fireEvent.click(screen.getByRole('button', { name: 'Deselect All' }));
     expect(screen.queryByText('2 projects selected')).toBeNull();
+  });
+
+  it('renders WorkspaceSyncBar and refreshes projects and folders on workspaceSynced SSE event', async () => {
+    vi.mocked(localProjectsModule.listAllProjects).mockResolvedValue([]);
+
+    let capturedOnMessage: ((e: MessageEvent) => void) | null = null;
+    const closeSpy = vi.fn();
+    const OriginalEventSource = globalThis.EventSource;
+    class MockEventSource {
+      onmessage: ((e: MessageEvent) => void) | null = null;
+      constructor() {
+        // Defer capturing until assigned
+        setTimeout(() => {
+          capturedOnMessage = this.onmessage;
+        }, 0);
+      }
+      close = closeSpy;
+    }
+    globalThis.EventSource = MockEventSource as unknown as typeof EventSource;
+
+    try {
+      render(<SelfHostDashboard />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('workspace-sync-bar')).toBeDefined();
+      });
+
+      await waitFor(() => {
+        expect(capturedOnMessage).not.toBeNull();
+      });
+
+      const initialProjectCalls = vi.mocked(localProjectsModule.listAllProjects).mock.calls.length;
+      const initialFolderCalls = vi.mocked(localProjectsModule.listAllFolders).mock.calls.length;
+
+      await act(async () => {
+        capturedOnMessage!(
+          new MessageEvent('message', {
+            data: JSON.stringify({ method: 'workspaceSynced', params: {} }),
+          }),
+        );
+      });
+
+      await waitFor(() => {
+        expect(vi.mocked(localProjectsModule.listAllProjects).mock.calls.length).toBeGreaterThan(
+          initialProjectCalls,
+        );
+        expect(vi.mocked(localProjectsModule.listAllFolders).mock.calls.length).toBeGreaterThan(
+          initialFolderCalls,
+        );
+      });
+    } finally {
+      globalThis.EventSource = OriginalEventSource;
+    }
   });
 });

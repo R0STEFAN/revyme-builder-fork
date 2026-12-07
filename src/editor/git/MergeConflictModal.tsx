@@ -22,6 +22,7 @@ export interface MergeConflictModalProps {
   sourceRef: string;
   conflicts: ConflictFileEntry[];
   onResolved?: () => void;
+  skipEditorSync?: boolean;
 }
 
 interface FileResolutionDraft {
@@ -49,6 +50,7 @@ export default function MergeConflictModal({
   sourceRef,
   conflicts,
   onResolved,
+  skipEditorSync = false,
 }: MergeConflictModalProps) {
   const [selectedPath, setSelectedPath] = useState<string>('');
   const [drafts, setDrafts] = useState<Record<string, FileResolutionDraft>>({});
@@ -104,14 +106,18 @@ export default function MergeConflictModal({
         return { path: c.path, strategy: draft.strategy };
       });
 
-      await flushBeforeGitChange();
+      if (!skipEditorSync) {
+        await flushBeforeGitChange();
+      }
       const result = await resolveProjectGitConflicts(
         projectId,
         sourceRef,
         resolutions,
         commitMessage.trim() || undefined,
       );
-      await reloadLocalProjectAfterGitChange(projectId);
+      if (!skipEditorSync) {
+        await reloadLocalProjectAfterGitChange(projectId);
+      }
       notifyProjectGitStatusChanged();
       toast.success(t('git.conflict.resolvedToast', { sha: result.commitSha.slice(0, 7) }));
       onResolved?.();
