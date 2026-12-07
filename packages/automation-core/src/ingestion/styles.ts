@@ -100,6 +100,70 @@ function formatPinValue(value: string): string {
   return value;
 }
 
+/** Properties whose numeric value is a bare number (not a length). A raw
+ *  NumericLiteral has no unit, so every other number is a px length. */
+const UNITLESS_NUMBER_KEYS = new Set([
+  'opacity',
+  'zIndex',
+  'fontWeight',
+  'lineHeight',
+  'flexGrow',
+  'flexShrink',
+  'order',
+  'gridRow',
+  'gridColumn',
+  'gridRowStart',
+  'gridRowEnd',
+  'gridColumnStart',
+  'gridColumnEnd',
+  'aspectRatio',
+  'scale',
+  'zoom',
+  'fillOpacity',
+  'strokeOpacity',
+  'strokeMiterlimit',
+  'strokeDashoffset',
+  'orphans',
+  'widows',
+  'tabSize',
+  'columnCount',
+  'animationIterationCount',
+]);
+
+/** A numeric style value as the CSS string the dialect stores: `px` for lengths,
+ *  the bare number for unitless properties and custom properties. */
+export function numericStyleToString(key: string, value: number): string {
+  const camelKey = toCamelCase(key);
+  if (UNITLESS_NUMBER_KEYS.has(camelKey) || camelKey.startsWith('--')) return String(value);
+  return `${value}px`;
+}
+
+/** Per-breakpoint style overrides of a node, keyed by the RAW breakpoint key the
+ *  author wrote (`tablet`, `md`, `810`…). Keys are resolved to viewport widths
+ *  at insert time, against the target page's viewports. */
+export type ResponsiveStyles = Record<string, Record<string, string | number>>;
+
+/** Normalize every breakpoint's overrides of a node with the same rules as the
+ *  inline `style` object (logical props expand, `transparent` becomes rgba,
+ *  numbers become px strings). Breakpoints left with nothing are dropped. */
+export function normalizeResponsiveStyles(
+  responsive: ResponsiveStyles,
+  context: UnitContext = {},
+  reporter?: IngestionReporter,
+  target = 'style'
+): Record<string, Record<string, string>> {
+  const normalized: Record<string, Record<string, string>> = {};
+  for (const [breakpoint, breakpointStyles] of Object.entries(responsive)) {
+    const entries = normalizeStyles(breakpointStyles ?? {}, context, reporter, `${target}.${breakpoint}`);
+    const out: Record<string, string> = {};
+    for (const [key, value] of Object.entries(entries)) {
+      out[key] = typeof value === 'number' ? numericStyleToString(key, value) : value;
+    }
+    if (Object.keys(out).length > 0) normalized[breakpoint] = out;
+  }
+  return normalized;
+}
+
 export function normalizeStyles(
   styles: Record<string, string | number>,
   context: UnitContext = {},

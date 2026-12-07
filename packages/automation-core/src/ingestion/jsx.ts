@@ -3,9 +3,62 @@ import { parse } from '@babel/parser';
 import type { IngestionReporter } from './report';
 import { IdManager } from './ids';
 import type { IngestedNode } from './tree';
-import { normalizeStyles } from './styles';
+import { normalizeResponsiveStyles, normalizeStyles, type ResponsiveStyles } from './styles';
 import type { UnitContext } from './units';
 import { healSvgSubtree } from './svg-heal';
+
+/** Read a Babel `ObjectExpression` of CSS properties statically: string and
+ *  numeric literals as written, a bare identifier as a `var:name` reference.
+ *  Anything else (spread, template literal, call) is dropped — it cannot be
+ *  read without running the code. */
+function extractStyleObject(expr: any): Record<string, any> {
+  const styles: Record<string, any> = {};
+  if (expr?.type !== 'ObjectExpression') return styles;
+  for (const prop of expr.properties) {
+    if (prop.type !== 'ObjectProperty' || prop.computed) continue;
+    const key = prop.key.name ?? prop.key.value;
+    if (key === undefined || key === null) continue;
+    if (prop.value.type === 'StringLiteral') {
+      styles[key] = prop.value.value;
+    } else if (prop.value.type === 'NumericLiteral') {
+      styles[key] = prop.value.value;
+    } else if (prop.value.type === 'Identifier') {
+      styles[key] = `var:${prop.value.name}`;
+    }
+  }
+  return styles;
+}
+
+/** Read the `responsive={{ <breakpoint>: { …styles } }}` attribute. Each
+ *  top-level key is a RAW breakpoint key (resolved against the page's
+ *  viewports at insert time). A breakpoint whose value is not an object is
+ *  reported and skipped; the attribute itself never reaches `props`. */
+function extractResponsiveObject(
+  value: any,
+  reporter: IngestionReporter | undefined,
+  target: string
+): { raw: ResponsiveStyles; invalid: boolean } {
+  const raw: ResponsiveStyles = {};
+  if (value?.type !== 'JSXExpressionContainer' || value.expression?.type !== 'ObjectExpression') {
+    return { raw, invalid: true };
+  }
+  for (const prop of value.expression.properties) {
+    if (prop.type !== 'ObjectProperty' || prop.computed) continue;
+    const key = prop.key.name ?? prop.key.value;
+    if (key === undefined || key === null) continue;
+    const breakpoint = String(key);
+    if (prop.value.type !== 'ObjectExpression') {
+      reporter?.recordIssue(
+        'RESPONSIVE_BREAKPOINT_NOT_OBJECT',
+        [target, breakpoint],
+        `responsive.${breakpoint} on "${target}" must be an object of styles; it was skipped.`
+      );
+      continue;
+    }
+    raw[breakpoint] = extractStyleObject(prop.value);
+  }
+  return { raw, invalid: false };
+}
 
 export function ingestJSXNodes(
   code: string,
@@ -151,6 +204,7 @@ function convertBabelJSX(
 
     let existingId: string | undefined;
     let existingName: string | undefined;
+    let rawResponsive: ResponsiveStyles | undefined;
     const styles: Record<string, any> = {};
     const props: Record<string, any> = {};
 
@@ -165,22 +219,19 @@ function convertBabelJSX(
           if (attr.value?.type === 'StringLiteral') {
             existingName = attr.value.value;
           }
-        } else if (attrName === 'style' && attr.value?.type === 'JSXExpressionContainer') {
-          const expr = attr.value.expression;
-          if (expr.type === 'ObjectExpression') {
-            for (const prop of expr.properties) {
-              if (prop.type === 'ObjectProperty') {
-                const key = prop.key.name || prop.key.value;
-                if (prop.value.type === 'StringLiteral') {
-                  styles[key] = prop.value.value;
-                } else if (prop.value.type === 'NumericLiteral') {
-                  styles[key] = prop.value.value;
-                } else if (prop.value.type === 'Identifier') {
-                  styles[key] = `var:${prop.value.name}`;
-                }
-              }
-            }
+        } else if (attrName === 'responsive') {
+          // Authoring-only directive: consumed here, never emitted as a prop.
+          const extracted = extractResponsiveObject(attr.value, reporter, existingId ?? tagName);
+          if (extracted.invalid) {
+            reporter?.recordIssue(
+              'RESPONSIVE_VALUE_NOT_OBJECT',
+              [existingId ?? tagName],
+              `responsive on "${existingId ?? tagName}" must be an object of breakpoint objects; it was skipped.`
+            );
           }
+          rawResponsive = extracted.raw;
+        } else if (attrName === 'style' && attr.value?.type === 'JSXExpressionContainer') {
+          Object.assign(styles, extractStyleObject(attr.value.expression));
         } else if (attr.value === null) {
           // Shorthand boolean prop: <button disabled /> or <TagPill active />
           props[attrName] = 'true';
@@ -235,6 +286,9 @@ function convertBabelJSX(
 
     const { id } = idManager.ensureNodeId(existingId, tagName, reporter);
     const normalizedStyles = normalizeStyles(styles, unitContext, reporter, id);
+    const normalizedResponsive = rawResponsive
+      ? normalizeResponsiveStyles(rawResponsive, unitContext, reporter, id)
+      : undefined;
 
     let textContent = '';
     const children: IngestedNode[] = [];
@@ -306,6 +360,8 @@ function convertBabelJSX(
       tag: tagName,
       name: existingName,
       styles: Object.keys(normalizedStyles).length > 0 ? normalizedStyles : undefined,
+      responsive:
+        normalizedResponsive && Object.keys(normalizedResponsive).length > 0 ? normalizedResponsive : undefined,
       props: Object.keys(props).length > 0 ? props : undefined,
       text: textContent || undefined,
       children: children.length > 0 ? children : undefined,

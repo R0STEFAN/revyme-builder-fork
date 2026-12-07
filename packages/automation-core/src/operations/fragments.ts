@@ -1,11 +1,13 @@
 // packages/automation-core/src/operations/fragments.ts
 import { z } from 'zod';
-import type { Operation, FileChange, Snapshot, OperationContext } from '../contracts';
+import type { Operation, FileChange, Snapshot, OperationContext, Issue } from '../contracts';
 import { defaultRegistry } from '../registry';
 import { parseJSXToNodes, type CanvasNode } from '@/code/parsing/parser';
 import { addNodeInCode, updateNodeInCode, removeNodeInCode, type AddNodeDef } from '@/code/generation/generator-crud';
 import { ensureNamedImport } from '@/code/generation/generator-utils';
-import { SVG_SHAPE_TAGS } from '@/shared/constants';
+import { SVG_SHAPE_TAGS, VIEWPORT_GAP } from '@/shared/constants';
+import type { ViewportConfig } from '@/shared/types';
+import { trace } from '@/shared/debug-trace';
 import { ingestJSXNodes } from '../ingestion/jsx';
 import { IdManager } from '../ingestion/ids';
 import { IngestionReporter } from '../ingestion/report';
@@ -15,9 +17,10 @@ import { BUILT_IN_COMPONENTS } from '@/code/project/project-fs';
 import { parsePresetTokens } from '@/code/generation/preset-gen';
 import { groupTypographyPresets, upsertTypographyResponsiveBlock, type TypoPreset } from './typography';
 
-import { parseCanvasConfig, updateCanvasConfigInCode } from '@/code/project/canvas-config';
+import { parseCanvasConfig, updateCanvasConfigInCode, defaultViewports, defaultPositions } from '@/code/project/canvas-config';
+import { updateContainerQueryStyle } from '@/code/generation/generator-styles';
 import { DEFAULT_VIEWPORTS } from './viewports';
-import { VIEWPORT_GAP } from '@/shared/constants';
+import { BREAKPOINT_ALIASES, resolveBreakpointWidth, resolveProjectViewports } from './styles';
 import { wireFormSubmitInCode, FORM_ROUTE_PATH, FORM_ROUTE_CONTENT } from '@/code/generation/form-gen';
 const FRAMEWORK_COMPONENTS: Record<string, { module: string; defaultSpec: string }> = {
   Link: { module: 'next/link', defaultSpec: 'Link' },
@@ -189,6 +192,163 @@ function escapeJsxPlainText(text: string): string {
     .replace(/\}/g, '&#125;');
 }
 
+/** One breakpoint's overrides of one ingested node, keyed by the RAW breakpoint key. */
+interface ResponsiveOverride {
+  nodeId: string;
+  breakpoint: string;
+  styles: Record<string, string>;
+}
+
+/** Collect the `responsive` overrides of every node in the ingested tree. */
+function collectResponsiveOverrides(nodes: IngestedNode[]): ResponsiveOverride[] {
+  const overrides: ResponsiveOverride[] = [];
+  function walk(node: IngestedNode) {
+    if (node.responsive) {
+      for (const [breakpoint, styles] of Object.entries(node.responsive)) {
+        if (!styles || Object.keys(styles).length === 0) continue;
+        const flat: Record<string, string> = {};
+        for (const [k, v] of Object.entries(styles)) flat[k] = String(v);
+        overrides.push({ nodeId: node.id, breakpoint, styles: flat });
+      }
+    }
+    if (node.children) {
+      for (const child of node.children) walk(child);
+    }
+  }
+  for (const n of nodes) walk(n);
+  return overrides;
+}
+
+/** The viewports a fragment's breakpoint keys may resolve to: the target page's
+ *  own viewports, plus the standard desktop/tablet/mobile set for any the page
+ *  does not declare yet (the insert declares them before applying overrides). */
+function responsiveBreakpointCandidates(viewports: ViewportConfig[]): ViewportConfig[] {
+  const candidates = [...viewports];
+  for (const stdVp of DEFAULT_VIEWPORTS) {
+    const declared = viewports.some(
+      (v) =>
+        v.id.toLowerCase() === stdVp.id.toLowerCase() ||
+        v.label.toLowerCase() === stdVp.name.toLowerCase() ||
+        v.width === stdVp.width ||
+        v.designWidth === stdVp.width
+    );
+    if (!declared) candidates.push({ id: stdVp.id, label: stdVp.name, width: stdVp.width, isPrimary: false, order: 0, x: 0, y: 0 });
+  }
+  return candidates;
+}
+
+/** Resolve a raw `responsive` breakpoint key to the width its band is keyed by
+ *  (the viewport's stored `width`): a viewport id or label, case-insensitive,
+ *  the `md`/`sm` aliases, or a pixel width naming the viewport's band top or
+ *  drawn start. Unlike resolveBreakpointWidth there is no default — a key that
+ *  names no viewport returns undefined so the caller can report and skip it. */
+function resolveResponsiveBreakpointWidth(
+  breakpoint: string,
+  candidates: ViewportConfig[],
+  code: string,
+  snapshot: Snapshot
+): number | undefined {
+  const trimmed = breakpoint.trim();
+  if (/^-?\d+(?:\.\d+)?(?:px)?$/i.test(trimmed)) {
+    const parsed = Number.parseFloat(trimmed);
+    const matched = candidates.find((v) => v.width === parsed || v.designWidth === parsed);
+    return matched ? matched.width : undefined;
+  }
+  const lower = trimmed.toLowerCase();
+  const canonical = BREAKPOINT_ALIASES[lower] ?? lower;
+  const known = candidates.some(
+    (v) => v.id.toLowerCase() === canonical || (v.label ?? '').toLowerCase() === canonical
+  );
+  if (!known) return undefined;
+  return resolveBreakpointWidth(canonical, code, snapshot);
+}
+
+/** Ensure the page's @canvas block declares the standard viewports (desktop,
+ *  tablet, mobile). Pages that already declare viewports are always completed;
+ *  a page with no block or an empty list is only given one when `force` is set
+ *  (a fragment that carried `responsive` overrides needs the tiles). */
+function ensureStandardViewportsInCode(code: string, force: boolean): string {
+  const canvas = parseCanvasConfig(code);
+  const hasViewports = Boolean(canvas?.viewports && canvas.viewports.length > 0);
+  if (!hasViewports && !force) return code;
+
+  let viewports: ViewportConfig[] = hasViewports ? [...canvas!.viewports] : defaultViewports({ single: true });
+  let positions = hasViewports ? { ...canvas!.positions } : defaultPositions(viewports);
+  let changed = false;
+
+  for (const stdVp of DEFAULT_VIEWPORTS) {
+    const exists = viewports.some(
+      (v) =>
+        v.id.toLowerCase() === stdVp.id.toLowerCase() ||
+        v.label.toLowerCase() === stdVp.name.toLowerCase() ||
+        v.width === stdVp.width ||
+        v.designWidth === stdVp.width
+    );
+    if (!exists) {
+      const rightmost = viewports.reduce((right, v) => {
+        const pos = positions[v.id] ?? { x: 0, y: 0 };
+        const renderedW = v.designWidth ?? v.width;
+        return Math.max(right, pos.x + renderedW);
+      }, 0);
+
+      const added = {
+        id: stdVp.id,
+        label: stdVp.name,
+        width: stdVp.width,
+        isPrimary: false,
+        order: Math.max(-1, ...viewports.map((v) => v.order ?? 0)) + 1,
+        x: rightmost + VIEWPORT_GAP,
+        y: 0,
+      };
+      viewports.push(added);
+      positions[stdVp.id] = { x: added.x, y: added.y };
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    return updateCanvasConfigInCode(code, { viewports, positions });
+  }
+  return code;
+}
+
+/** Write the fragment's `responsive` overrides as per-node @media bands. The
+ *  bands are keyed by the resolved viewport width and bounded with the page's
+ *  own viewport widths, exactly like a panel write on a replica. Keys that
+ *  name no viewport are reported and skipped. */
+function applyResponsiveOverridesInCode(
+  code: string,
+  overrides: ResponsiveOverride[],
+  snapshot: Snapshot,
+  reporter: IngestionReporter
+): string {
+  if (overrides.length === 0) return code;
+  const viewports = resolveProjectViewports(code, snapshot);
+  const viewportWidths = [...new Set(viewports.map((v) => v.width))].sort((a, b) => b - a);
+  const candidates = responsiveBreakpointCandidates(viewports);
+
+  let nextCode = code;
+  let applied = 0;
+  for (const override of overrides) {
+    const width = resolveResponsiveBreakpointWidth(override.breakpoint, candidates, code, snapshot);
+    if (width === undefined) {
+      reporter.recordIssue(
+        'UNRESOLVED_RESPONSIVE_BREAKPOINT',
+        [override.nodeId, override.breakpoint],
+        `responsive key "${override.breakpoint}" on node "${override.nodeId}" matches no viewport of the page; its styles were skipped.`
+      );
+      continue;
+    }
+    nextCode = updateContainerQueryStyle(nextCode, override.nodeId, width, override.styles, { viewportWidths });
+    applied++;
+  }
+
+  if (applied > 0) {
+    trace.action('fragments.insert:responsive-overrides', { applied, skipped: overrides.length - applied, viewportWidths });
+  }
+  return nextCode;
+}
+
 /** Convert IngestedNode to generator AddNodeDef recursively */
 function ingestedToNodeDef(
   node: IngestedNode,
@@ -358,7 +518,7 @@ export const fragmentsInsertInputSchema = z.object({
   parentId: z.string().min(1).optional().describe('Parent container data-id to insert fragment into (e.g. "root"). Optional when targetId is provided.'),
   targetId: z.string().min(1).optional().describe('Reference node data-id for relative placement (used with "where").'),
   where: z.enum(['before', 'after', 'prepend', 'append', 'inside']).optional().describe('Placement relative to targetId (or inside parentId): "before" / "after" sibling of targetId, or "prepend" / "append" / "inside" container.'),
-  fragment: z.string().min(1).describe('JSX fragment string containing HTML tags and/or Design Components. Standard CSS units (px, rem, em, %, clamp()) and native lists (ul/ol/li) are supported and auto-healed on ingestion.'),
+  fragment: z.string().min(1).describe('JSX fragment string containing HTML tags and/or Design Components. Standard CSS units (px, rem, em, %, clamp()) and native lists (ul/ol/li) are supported and auto-healed on ingestion. A `responsive={{ tablet: {…}, mobile: {…} }}` attribute on any element writes per-breakpoint style overrides (keys: viewport id/label, md/sm, or a pixel width).'),
   insertIndex: z.number().int().nonnegative().optional().describe('Zero-based child index to insert at (appends at end if omitted)'),
 });
 
@@ -369,6 +529,8 @@ export const fragmentsInsertOperation: Operation<
     insertedIds: string[];
     targetFile: string;
     changes: FileChange[];
+    /** Non-blocking ingestion issues (skipped `responsive` values or breakpoint keys). */
+    warnings: Issue[];
   }
 > = {
   name: 'fragments.insert',
@@ -452,6 +614,14 @@ export const fragmentsInsertOperation: Operation<
       throw new Error(`INVALID_FRAGMENT: Failed to parse JSX fragment. ${issues || 'No valid root JSX elements found.'}`);
     }
 
+    // A fragment that carries `responsive` overrides needs the standard tiles:
+    // declare them BEFORE the nodes are added so the bands are keyed and
+    // bounded by the widths the page ends up with.
+    const responsiveOverrides = collectResponsiveOverrides(ingestedNodes);
+    if (responsiveOverrides.length > 0) {
+      targetCode = ensureStandardViewportsInCode(targetCode, true);
+    }
+
     const changes: FileChange[] = [];
 
     // Resolve component tags used inside the fragment
@@ -507,6 +677,9 @@ export const fragmentsInsertOperation: Operation<
 
     targetCode = ensureFlowChildOrder(targetCode, resolvedParentId, needsResequence);
 
+    // Per-breakpoint overrides authored as `responsive={{ … }}` → @media bands
+    targetCode = applyResponsiveOverridesInCode(targetCode, responsiveOverrides, snapshot, reporter);
+
     // Wire submit handlers on any inserted forms and ensure the relay route exists
     const formIds = collectFormIds(ingestedNodes);
     if (formIds.length > 0) {
@@ -529,46 +702,10 @@ export const fragmentsInsertOperation: Operation<
     }
 
     // Ensure canvas declared viewports cover standard responsive breakpoints (tablet 810, mobile 390)
-    // if the page includes responsive styles/rules.
-    const canvas = parseCanvasConfig(targetCode);
-    if (canvas && canvas.viewports && canvas.viewports.length > 0) {
-      let viewports = [...canvas.viewports];
-      let positions = { ...canvas.positions };
-      let changed = false;
-
-      for (const stdVp of DEFAULT_VIEWPORTS) {
-        const exists = viewports.some(
-          (v) =>
-            v.id.toLowerCase() === stdVp.id.toLowerCase() ||
-            v.label.toLowerCase() === stdVp.name.toLowerCase() ||
-            v.width === stdVp.width ||
-            v.designWidth === stdVp.width
-        );
-        if (!exists) {
-          const rightmost = viewports.reduce((right, v) => {
-            const pos = positions[v.id] ?? { x: 0, y: 0 };
-            const renderedW = v.designWidth ?? v.width;
-            return Math.max(right, pos.x + renderedW);
-          }, 0);
-
-          const added = {
-            id: stdVp.id,
-            label: stdVp.name,
-            width: stdVp.width,
-            isPrimary: false,
-            order: Math.max(-1, ...viewports.map((v) => v.order ?? 0)) + 1,
-            x: rightmost + VIEWPORT_GAP,
-            y: 0,
-          };
-          viewports.push(added);
-          positions[stdVp.id] = { x: added.x, y: added.y };
-          changed = true;
-        }
-      }
-
-      if (changed) {
-        targetCode = updateCanvasConfigInCode(targetCode, { viewports, positions });
-      }
+    // if the page includes responsive styles/rules. Pages that already declare
+    // viewports are always completed; a `responsive` fragment forced this above.
+    if (responsiveOverrides.length === 0) {
+      targetCode = ensureStandardViewportsInCode(targetCode, false);
     }
 
     changes.unshift({
@@ -582,6 +719,9 @@ export const fragmentsInsertOperation: Operation<
       insertedIds: collectNodeIds(ingestedNodes),
       targetFile: path,
       changes,
+      // Non-blocking: an unparseable `responsive` value or a breakpoint key that
+      // names no viewport is skipped and reported here, never a plan issue.
+      warnings: reporter.getIssues(),
     };
   },
 };
@@ -606,6 +746,7 @@ export const fragmentsReplaceOperation: Operation<
     replacedId: string;
     targetFile: string;
     changes: FileChange[];
+    warnings: Issue[];
   }
 > = {
   name: 'fragments.replace',
@@ -659,6 +800,7 @@ export const fragmentsReplaceOperation: Operation<
       replacedId: input.targetId,
       targetFile: path,
       changes: updatedChanges,
+      warnings: insertResult.warnings,
     };
   },
 };

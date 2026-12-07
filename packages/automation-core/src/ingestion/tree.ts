@@ -1,7 +1,7 @@
 // packages/automation-core/src/ingestion/tree.ts
 import type { IngestionReporter } from './report';
 import { IdManager } from './ids';
-import { normalizeStyles } from './styles';
+import { normalizeResponsiveStyles, normalizeStyles, type ResponsiveStyles } from './styles';
 import type { UnitContext } from './units';
 
 export interface IngestedNode {
@@ -9,6 +9,9 @@ export interface IngestedNode {
   tag: string;
   name?: string;
   styles?: Record<string, string | number>;
+  /** Per-breakpoint style overrides keyed by the raw breakpoint key. Never
+   *  rendered as a JSX attribute — the insert path turns them into @media rules. */
+  responsive?: ResponsiveStyles;
   props?: Record<string, unknown>;
   text?: string;
   children?: IngestedNode[];
@@ -34,6 +37,7 @@ export function ingestTreeNode(
     id?: string;
     name?: string;
     styles?: Record<string, string | number>;
+    responsive?: ResponsiveStyles;
     props?: Record<string, unknown>;
     text?: string;
     children?: any[];
@@ -52,11 +56,16 @@ export function ingestTreeNode(
     ? normalizeStyles(rawNode.styles, unitContext, reporter, id)
     : undefined;
 
+  const responsive = rawNode.responsive
+    ? normalizeResponsiveStyles(rawNode.responsive, unitContext, reporter, id)
+    : undefined;
+
   const node: IngestedNode = {
     id,
     tag,
     name: rawNode.name || tag,
     styles,
+    responsive: responsive && Object.keys(responsive).length > 0 ? responsive : undefined,
     props: rawNode.props ? { ...rawNode.props } : undefined,
     text: rawNode.text,
     isTransparent: isInline,

@@ -1,12 +1,13 @@
 // packages/automation-core/test/capabilities/fragments-insert.test.ts
 import { describe, it, expect, beforeEach } from 'vitest';
 import { defaultRegistry } from '../../src/registry';
-import type { Snapshot, OperationContext, FileChange } from '../../src/contracts';
+import type { Snapshot, OperationContext, FileChange, Issue } from '../../src/contracts';
 import { prepareOperation } from '../../src/session';
 import { createPlan } from '../../src/plan';
 import { validatePlan } from '../../src/validate';
 import { parseJSXToNodes } from '@/code/parsing/parser';
 import { checkFile } from '@/code/oracle/check-file';
+import { parseCanvasConfig } from '@/code/project/canvas-config';
 import '../../src/operations/fragments';
 import '../../src/operations/nodes';
 
@@ -665,6 +666,337 @@ export default function Page() {
       issues: prepData.issues,
     });
     const validation = validatePlan(bareSnapshot, plan);
+    expect(validation).toEqual({ ok: true, issues: [] });
+  });
+
+  // ── responsive={{ tablet: {…}, mobile: {…} }} per-breakpoint overrides ──────────
+  const FLAT_VIEWPORTS_BLOCK = `/** @canvas { "viewports": [ { "id": "desktop", "label": "Desktop", "width": 1200, "height": "auto", "isPrimary": true, "order": 0 }, { "id": "tablet", "label": "Tablet", "width": 810, "height": "auto", "isPrimary": false, "order": 1 }, { "id": "mobile", "label": "Mobile", "width": 390, "height": "auto", "isPrimary": false, "order": 2 } ], "positions": { "desktop": { "x": 0, "y": 0 }, "tablet": { "x": 1360, "y": 0 }, "mobile": { "x": 2330, "y": 0 } } } */`;
+  const DESKTOP_ONLY_BLOCK = `/** @canvas { "viewports": [ { "id": "desktop", "label": "Desktop", "width": 1200, "height": "auto", "isPrimary": true, "order": 0 } ], "positions": { "desktop": { "x": 0, "y": 0 } } } */`;
+  const START_MODEL_BLOCK = `/** @canvas { "viewports": [ { "id": "desktop", "label": "Desktop", "width": 1200, "height": "auto", "isPrimary": true, "order": 0 }, { "id": "tablet", "label": "Tablet", "width": 1199, "designWidth": 810, "height": "auto", "isPrimary": false, "order": 1 }, { "id": "mobile", "label": "Mobile", "width": 809, "designWidth": 390, "height": "auto", "isPrimary": false, "order": 2 } ], "positions": { "desktop": { "x": 0, "y": 0 }, "tablet": { "x": 1360, "y": 0 }, "mobile": { "x": 2250, "y": 0 } } } */`;
+
+  function setPageCanvas(block: string | null): void {
+    const placeholder = '/* @canvas { single: true, height: \'auto\' } */';
+    const code = block === null ? INITIAL_PAGE_CODE.replace(placeholder, '') : INITIAL_PAGE_CODE.replace(placeholder, block);
+    files.set('app/page.client.tsx', code);
+  }
+
+  function styleBlockOf(code: string): string {
+    const match = /<style\b[^>]*>\s*\{[`']([\s\S]*?)[`']\}\s*<\/style>/.exec(code);
+    return match ? match[1] : '';
+  }
+
+  function viewportIdsOf(code: string): string[] {
+    return (parseCanvasConfig(code)?.viewports ?? []).map((v) => v.id);
+  }
+
+  it('writes responsive overrides as @media bands for the right data-ids on a flat 1200/810/390 page', async () => {
+    setPageCanvas(FLAT_VIEWPORTS_BLOCK);
+
+    const fragment = `
+      <section data-id="hero-sec" data-name="Hero" style={{ display: 'flex', flexDirection: 'row', gap: 'var(--space-gutter)', padding: 'var(--space-section-medium)' }}
+        responsive={{ tablet: { padding: 'var(--space-section-medium-md)' }, mobile: { flexDirection: 'column', gap: 'var(--space-4)', padding: 'var(--space-section-medium-sm)' } }}>
+        <div data-id="hero-copy" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-4)' }} responsive={{ mobile: { gap: '8px' } }}>
+          <h2 data-id="hero-title">Impact Studio</h2>
+        </div>
+      </section>
+    `;
+
+    const op = defaultRegistry.get('fragments.insert')!;
+    const result = await op.execute(snapshot, { parentId: 'root', fragment }, context);
+    applyChanges(result.changes);
+
+    const code = files.get('app/page.client.tsx')!;
+    const css = styleBlockOf(code);
+
+    expect(result.warnings).toEqual([]);
+    expect(result.insertedIds).toContain('hero-sec');
+
+    // Tablet band is keyed by the tablet viewport's width and floored just above mobile's
+    expect(css).toContain('@media (max-width: 810px) and (min-width: 390.02px) {');
+    expect(css).toContain('[data-id="hero-sec"] { padding: var(--space-section-medium-md) !important; }');
+    expect(css).not.toContain('[data-id="hero-copy"] { gap: 8px !important; }\n    }\n    @media (max-width: 810px)');
+    // Mobile is the smallest band, so it stays open
+    expect(css).toContain('@media (max-width: 390px) {');
+    expect(css).toContain('[data-id="hero-sec"] { gap: var(--space-4) !important; padding: var(--space-section-medium-sm) !important; flex-direction: column !important; }');
+    expect(css).toContain('[data-id="hero-copy"] { gap: 8px !important; }');
+    // A node without `responsive` gets no band, and the base (desktop) styles stay inline
+    expect(css).not.toContain('hero-title');
+    expect(css).not.toContain('var(--space-gutter)');
+    expect(code).toContain("padding: 'var(--space-section-medium)'");
+
+    // The directive never reaches the generated JSX
+    expect(code).not.toMatch(/<[^>]*\bresponsive=/);
+    const nodes = parseJSXToNodes(code);
+    expect(nodes.get('hero-sec')?.attrs?.responsive).toBeUndefined();
+    expect(nodes.get('hero-copy')?.attrs?.responsive).toBeUndefined();
+
+    // A page that already declares the standard viewports keeps them as they were
+    expect(viewportIdsOf(code)).toEqual(['desktop', 'tablet', 'mobile']);
+
+    const violations = checkFile(code, { kind: 'page' });
+    expect(violations.filter((v) => v.tier === 3)).toHaveLength(0);
+    expect(violations.map((v) => v.code)).not.toContain('CANVAS_VIEWPORT_BREAKPOINT_MISMATCH');
+  });
+
+  it('resolves the md/sm aliases and pixel keys to the same bands as tablet/mobile', async () => {
+    setPageCanvas(FLAT_VIEWPORTS_BLOCK);
+    const op = defaultRegistry.get('fragments.insert')!;
+
+    const body = (tabletKey: string, mobileKey: string) => `
+      <section data-id="alias-sec" style={{ padding: '40px' }}
+        responsive={{ ${tabletKey}: { padding: '24px' }, ${mobileKey}: { padding: '16px' } }}>
+        <p>Aliased</p>
+      </section>
+    `;
+    const canonical = await op.execute(snapshot, { parentId: 'root', fragment: body('tablet', 'mobile') }, context);
+    const expectedCss = styleBlockOf(canonical.changes[0].content!);
+    expect(expectedCss).toContain('@media (max-width: 810px)');
+    expect(expectedCss).toContain('@media (max-width: 390px)');
+    expect(canonical.warnings).toEqual([]);
+
+    for (const [tabletKey, mobileKey] of [
+      ['md', 'sm'],
+      ["'810'", '390'],
+      ['"810"', '"390"'],
+      ['810', '390'],
+      ['Tablet', 'MOBILE'],
+    ] as Array<[string, string]>) {
+      const result = await op.execute(snapshot, { parentId: 'root', fragment: body(tabletKey, mobileKey) }, context);
+      expect(result.warnings).toEqual([]);
+      expect(styleBlockOf(result.changes[0].content!)).toBe(expectedCss);
+    }
+  });
+
+  it('normalizes responsive overrides: logical props expand, numbers become px, transparent becomes rgba', async () => {
+    setPageCanvas(FLAT_VIEWPORTS_BLOCK);
+    const fragment = `
+      <section data-id="norm-sec" style={{ padding: '40px' }}
+        responsive={{ tablet: { paddingInline: 24, backgroundColor: 'transparent', top: 8 }, mobile: { gap: 12, opacity: 0.5, lineHeight: 1.2 } }}>
+        <p>Normalized</p>
+      </section>
+    `;
+
+    const op = defaultRegistry.get('fragments.insert')!;
+    const result = await op.execute(snapshot, { parentId: 'root', fragment }, context);
+    applyChanges(result.changes);
+    const css = styleBlockOf(files.get('app/page.client.tsx')!);
+
+    expect(result.warnings).toEqual([]);
+    expect(css).toContain('[data-id="norm-sec"] { padding-left: 24px !important; padding-right: 24px !important; background-color: rgba(0, 0, 0, 0) !important; top: 8px !important; }');
+    expect(css).toContain('[data-id="norm-sec"] { gap: 12px !important; opacity: 0.5 !important; line-height: 1.2 !important; }');
+    expect(css).not.toContain('paddingInline');
+    expect(css).not.toContain('transparent');
+    expect(css).not.toMatch(/gap: 12 !important/);
+  });
+
+  it('declares desktop, tablet and mobile on a desktop-only page when the fragment carries responsive overrides', async () => {
+    setPageCanvas(DESKTOP_ONLY_BLOCK);
+
+    const fragment = `
+      <section data-id="ladder-sec" style={{ padding: '40px' }} responsive={{ tablet: { padding: '24px' }, mobile: { padding: '16px' } }}>
+        <p>Ladder</p>
+      </section>
+    `;
+
+    const op = defaultRegistry.get('fragments.insert')!;
+    const result = await op.execute(snapshot, { parentId: 'root', fragment }, context);
+    applyChanges(result.changes);
+    const code = files.get('app/page.client.tsx')!;
+    const config = parseCanvasConfig(code)!;
+
+    expect(result.warnings).toEqual([]);
+    expect(config.viewports.map((v) => v.id)).toEqual(['desktop', 'tablet', 'mobile']);
+    expect(config.viewports.find((v) => v.id === 'desktop')).toMatchObject({ width: 1200, isPrimary: true, height: 'auto' });
+    expect(config.viewports.find((v) => v.id === 'tablet')).toMatchObject({ width: 810, isPrimary: false });
+    expect(config.viewports.find((v) => v.id === 'mobile')).toMatchObject({ width: 390, isPrimary: false });
+    for (const v of config.viewports) {
+      expect(config.positions[v.id]).toBeDefined();
+    }
+    // Bands are keyed by the widths of the tiles that were just declared
+    const css = styleBlockOf(code);
+    expect(css).toContain('@media (max-width: 810px) and (min-width: 390.02px) {');
+    expect(css).toContain('@media (max-width: 390px) {');
+
+    expect(checkFile(code, { kind: 'page' }).map((v) => v.code)).not.toContain('CANVAS_VIEWPORT_BREAKPOINT_MISMATCH');
+  });
+
+  it('adds a @canvas block with desktop, tablet and mobile to a page that has none when the fragment carries responsive overrides', async () => {
+    // The fixture's `/* @canvas { single: true } */` is not a @canvas block: the page declares no viewports.
+    setPageCanvas(null);
+    expect(parseCanvasConfig(files.get('app/page.client.tsx')!)).toBeNull();
+
+    const fragment = `
+      <section data-id="noblock-sec" style={{ padding: '40px' }} responsive={{ md: { padding: '24px' }, sm: { padding: '16px' } }}>
+        <p>No block</p>
+      </section>
+    `;
+
+    const op = defaultRegistry.get('fragments.insert')!;
+    const result = await op.execute(snapshot, { parentId: 'root', fragment }, context);
+    applyChanges(result.changes);
+    const code = files.get('app/page.client.tsx')!;
+    const config = parseCanvasConfig(code);
+
+    expect(result.warnings).toEqual([]);
+    expect(config).not.toBeNull();
+    expect(config!.viewports.map((v) => v.id)).toEqual(['desktop', 'tablet', 'mobile']);
+    expect(config!.viewports.filter((v) => v.isPrimary)).toHaveLength(1);
+    // Inserted after 'use client', ahead of the imports
+    expect(code.indexOf('/** @canvas')).toBeGreaterThan(code.indexOf("'use client'"));
+    expect(code.indexOf('/** @canvas')).toBeLessThan(code.indexOf("import React"));
+    const css = styleBlockOf(code);
+    expect(css).toContain('@media (max-width: 810px) and (min-width: 390.02px) {');
+    expect(css).toContain('@media (max-width: 390px) {');
+  });
+
+  it('leaves the viewports of a page that declares none alone when the fragment has no responsive overrides', async () => {
+    // Existing behaviour: a page WITHOUT a @canvas block (or with an empty viewport list)
+    // is never given one; a page that already declares viewports is always completed.
+    setPageCanvas(null);
+
+    const op = defaultRegistry.get('fragments.insert')!;
+    const result = await op.execute(snapshot, { parentId: 'root', fragment: '<section><p>Plain</p></section>' }, context);
+    applyChanges(result.changes);
+    const code = files.get('app/page.client.tsx')!;
+
+    expect(result.warnings).toEqual([]);
+    expect(parseCanvasConfig(code)).toBeNull();
+    expect(styleBlockOf(code)).toBe('');
+  });
+
+  it('completes a desktop-only page to desktop, tablet and mobile (existing always-ensure behaviour)', async () => {
+    setPageCanvas(DESKTOP_ONLY_BLOCK);
+
+    const op = defaultRegistry.get('fragments.insert')!;
+    const result = await op.execute(snapshot, { parentId: 'root', fragment: '<section><p>Plain</p></section>' }, context);
+    applyChanges(result.changes);
+
+    expect(viewportIdsOf(files.get('app/page.client.tsx')!)).toEqual(['desktop', 'tablet', 'mobile']);
+  });
+
+  it('keys the bands by the stored range widths on a start-model page without adding duplicate viewports', async () => {
+    setPageCanvas(START_MODEL_BLOCK);
+
+    const fragment = `
+      <section data-id="start-sec" style={{ padding: '40px' }} responsive={{ tablet: { padding: '24px' }, mobile: { padding: '16px' } }}>
+        <p>Start model</p>
+      </section>
+    `;
+
+    const op = defaultRegistry.get('fragments.insert')!;
+    const result = await op.execute(snapshot, { parentId: 'root', fragment }, context);
+    applyChanges(result.changes);
+    const code = files.get('app/page.client.tsx')!;
+    const css = styleBlockOf(code);
+
+    expect(result.warnings).toEqual([]);
+    // tablet = width 1199 (drawn at 810), mobile = width 809 (drawn at 390)
+    expect(css).toContain('@media (max-width: 1199px) and (min-width: 809.02px) {');
+    expect(css).toContain('@media (max-width: 809px) {');
+    expect(css).not.toContain('max-width: 810px');
+    expect(css).not.toContain('max-width: 390px');
+    expect(viewportIdsOf(code)).toEqual(['desktop', 'tablet', 'mobile']);
+    expect(parseCanvasConfig(code)?.viewports.find((v) => v.id === 'tablet')?.designWidth).toBe(810);
+  });
+
+  it('lets the three-level --space-* tokens pass through untouched', async () => {
+    setPageCanvas(FLAT_VIEWPORTS_BLOCK);
+
+    const fragment = `
+      <section data-id="tokens-sec" style={{ padding: 'var(--space-section-medium)', gap: 'var(--space-gutter)' }}
+        responsive={{ tablet: { padding: 'var(--space-section-medium-md)' }, mobile: { padding: 'var(--space-section-medium-sm)', gap: 'var(--space-4)' } }}>
+        <p>Tokens</p>
+      </section>
+    `;
+
+    const op = defaultRegistry.get('fragments.insert')!;
+    const result = await op.execute(snapshot, { parentId: 'root', fragment }, context);
+    applyChanges(result.changes);
+    const code = files.get('app/page.client.tsx')!;
+    const section = parseJSXToNodes(code).get('tokens-sec');
+
+    expect(section?.styles.padding).toBe('var(--space-section-medium)');
+    expect(section?.styles.gap).toBe('var(--space-gutter)');
+    expect(styleBlockOf(code)).toContain('padding: var(--space-section-medium-md) !important;');
+    expect(styleBlockOf(code)).toContain('padding: var(--space-section-medium-sm) !important; gap: var(--space-4) !important;');
+  });
+
+  it('applies responsive overrides through fragments.replace and removes the old node', async () => {
+    setPageCanvas(FLAT_VIEWPORTS_BLOCK);
+    const insertOp = defaultRegistry.get('fragments.insert')!;
+    const replaceOp = defaultRegistry.get('fragments.replace')!;
+
+    const seedRes = await insertOp.execute(
+      snapshot,
+      { parentId: 'root', fragment: '<section data-id="old-pricing" style={{ padding: \'24px\' }}><p>Old Pricing</p></section>' },
+      context
+    );
+    applyChanges(seedRes.changes);
+
+    const replaceRes = await replaceOp.execute(
+      snapshot,
+      {
+        targetId: 'old-pricing',
+        fragment: `<section data-id="new-pricing" style={{ padding: '32px' }} responsive={{ md: { padding: '24px' }, sm: { padding: '16px' } }}><h2>New Pricing</h2></section>`,
+      },
+      context
+    );
+    applyChanges(replaceRes.changes);
+
+    const code = files.get('app/page.client.tsx')!;
+    const nodes = parseJSXToNodes(code);
+    expect(replaceRes.warnings).toEqual([]);
+    expect(replaceRes.replacedId).toBe('old-pricing');
+    expect(nodes.has('old-pricing')).toBe(false);
+    expect(nodes.get('root')?.children).toContain('new-pricing');
+    expect(code).not.toContain('Old Pricing');
+    expect(code).toContain('New Pricing');
+    expect(styleBlockOf(code)).toContain('@media (max-width: 810px) and (min-width: 390.02px) {');
+    expect(styleBlockOf(code)).toContain('@media (max-width: 390px) {\n      [data-id="new-pricing"] { padding: 16px !important; }');
+    expect(styleBlockOf(code)).not.toContain('old-pricing');
+    expect(code).not.toMatch(/<[^>]*\bresponsive=/);
+  });
+
+  it('reports and skips a breakpoint key that matches no viewport, without failing the insert', async () => {
+    setPageCanvas(FLAT_VIEWPORTS_BLOCK);
+
+    const fragment = `
+      <section data-id="holo-sec" style={{ padding: '40px' }} responsive={{ hologram: { padding: '99px' }, mobile: { padding: '16px' } }}>
+        <p>Hologram</p>
+      </section>
+    `;
+
+    const op = defaultRegistry.get('fragments.insert')!;
+    const input = { parentId: 'root', fragment };
+    const result = await op.execute(snapshot, input, context);
+    applyChanges(result.changes);
+    const code = files.get('app/page.client.tsx')!;
+
+    expect(result.insertedIds).toContain('holo-sec');
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0].code).toBe('UNRESOLVED_RESPONSIVE_BREAKPOINT');
+    expect(result.warnings[0].path).toEqual(['holo-sec', 'hologram']);
+    expect(result.warnings[0].message).toContain('hologram');
+
+    const css = styleBlockOf(code);
+    expect(css).not.toContain('99px');
+    expect(css).not.toContain('hologram');
+    expect(css).toContain('@media (max-width: 390px) {');
+    expect(css).toContain('[data-id="holo-sec"] { padding: 16px !important; }');
+
+    // The skip is a warning, not a plan issue: through prepareOperation the
+    // change still validates clean and the warning stays out of the plan's issues
+    const prep = await prepareOperation(snapshot, 'fragments.insert', input, context);
+    expect(prep.ok).toBe(true);
+    const prepData = prep.data as { changes: FileChange[]; warnings: Issue[]; issues?: Issue[] };
+    expect(prepData.warnings.map((w) => w.code)).toEqual(['UNRESOLVED_RESPONSIVE_BREAKPOINT']);
+    expect(prepData.issues ?? []).toEqual([]);
+    const validation = validatePlan(snapshot, createPlan({
+      scope: snapshot.scope,
+      baseRevision: snapshot.revision,
+      operationId: 'op-unresolved-breakpoint',
+      changes: prepData.changes,
+    }));
     expect(validation).toEqual({ ok: true, issues: [] });
   });
 });

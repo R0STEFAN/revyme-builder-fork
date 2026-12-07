@@ -130,6 +130,12 @@ function matchViewportByWidth(viewports: ViewportConfig[], width: number): Viewp
   );
 }
 
+/** Shorthand breakpoint keys an agent may use in place of the viewport id. */
+export const BREAKPOINT_ALIASES: Record<string, string> = {
+  md: 'tablet',
+  sm: 'mobile',
+};
+
 export function resolveBreakpointWidth(
   bp: string | number,
   code?: string,
@@ -153,13 +159,14 @@ export function resolveBreakpointWidth(
   }
 
   const lower = trimmed.toLowerCase();
+  const canonical = BREAKPOINT_ALIASES[lower] ?? lower;
   const byName = viewports.find(
-    (vp) => vp.id.toLowerCase() === lower || (vp.label ?? '').toLowerCase() === lower,
+    (vp) => vp.id.toLowerCase() === canonical || (vp.label ?? '').toLowerCase() === canonical,
   );
   if (byName) return byName.width;
 
   const fallback = DEFAULT_PROJECT_VIEWPORTS.find(
-    (vp) => vp.id.toLowerCase() === lower || (vp.label ?? '').toLowerCase() === lower,
+    (vp) => vp.id.toLowerCase() === canonical || (vp.label ?? '').toLowerCase() === canonical,
   );
   if (fallback) return fallback.width;
 

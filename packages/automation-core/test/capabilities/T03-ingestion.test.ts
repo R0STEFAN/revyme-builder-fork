@@ -1,6 +1,7 @@
 // packages/automation-core/test/capabilities/T03-ingestion.test.ts
 import { describe, it, expect } from 'vitest';
 import { createHash } from 'node:crypto';
+import type { IngestedNode } from '../../src/ingestion/tree';
 import {
   IdManager,
   IngestionReporter,
@@ -9,6 +10,7 @@ import {
   lowerListRecipe,
   ingestTreeNode,
   ingestJSXFragment,
+  ingestJSXNodes,
   createPlan,
   validatePlan,
   createSnapshot,
@@ -197,6 +199,107 @@ describe('T03: Candidate Planner, Ingestion and Independent Validation', () => {
       expect(h1?.children?.[0].text).toBe('BREAK THE TEMPLATE ');
       expect(h1?.children?.[1].id).toBe('s1');
       expect(h1?.children?.[1].text).toBe('VELOCITY');
+    });
+
+    it('reads responsive={{ breakpoint: { … } }} into node.responsive, normalized, never into props', () => {
+      const reporter = new IngestionReporter();
+      const node = ingestJSXFragment(
+        `<section data-id="sec-1" style={{ padding: 'var(--space-section-medium)' }} responsive={{ tablet: { paddingInline: 24, backgroundColor: 'transparent' }, mobile: { flexDirection: 'column', gap: 12, opacity: 0.5 } }}><p data-id="p-1" responsive={{ sm: { gap: 4 } }}>Hi</p></section>`,
+        new IdManager(),
+        {},
+        reporter
+      );
+
+      expect(node?.id).toBe('sec-1');
+      // Keys stay RAW (md/sm/pixel keys are resolved at insert time); values get the same normalization as `style`
+      expect(node?.responsive).toEqual({
+        tablet: { paddingLeft: '24px', paddingRight: '24px', backgroundColor: 'rgba(0, 0, 0, 0)' },
+        mobile: { gap: '12px', flexDirection: 'column', opacity: '0.5' },
+      });
+      // Unitless numbers stay bare, lengths gain px
+      expect(node?.children?.[0].responsive).toEqual({ sm: { gap: '4px' } });
+      // The directive is not a prop and the inline style is untouched
+      expect(node?.props).toBeUndefined();
+      expect(node?.children?.[0].props).toBeUndefined();
+      expect(node?.styles?.padding).toBe('var(--space-section-medium)');
+      expect(reporter.getIssues()).toEqual([]);
+      expect(reporter.getNormalizations().map((n) => n.target)).toContain('sec-1.tablet.paddingInline');
+    });
+
+    it('keeps responsive overrides on nodes that ingestion turns into another tag', () => {
+      // div with direct text -> p; td -> div, then healed to p because it holds only text
+      const nodes = ingestJSXNodes(
+        `<div data-id="d-1" responsive={{ mobile: { gap: 4 } }}>Text only</div><div data-id="wrap-1"><table><tr><td data-id="c-1" responsive={{ mobile: { width: '50%' } }}>Cell</td></tr></table></div>`,
+        new IdManager(),
+        {},
+        new IngestionReporter()
+      );
+      const byId = new Map<string, IngestedNode>();
+      const index = (list: IngestedNode[]): void => {
+        for (const n of list) {
+          byId.set(n.id, n);
+          if (n.children) index(n.children);
+        }
+      };
+      index(nodes);
+
+      expect(byId.get('d-1')?.tag).toBe('p');
+      expect(byId.get('d-1')?.responsive).toEqual({ mobile: { gap: '4px' } });
+      expect(byId.get('c-1')?.tag).toBe('p');
+      expect(byId.get('c-1')?.responsive).toEqual({ mobile: { width: '50%' } });
+    });
+
+    it('drops values it cannot read statically and reports a non-object breakpoint', () => {
+      const reporter = new IngestionReporter();
+      const node = ingestJSXFragment(
+        `<div data-id="d-1" responsive={{ tablet: { ...spread }, lg: 'not-an-object', 810: { gap: 8 }, mobile: { width: \`100%\`, padding: makePadding() } }}><span>Hi</span></div>`,
+        new IdManager(),
+        {},
+        reporter
+      );
+
+      // A pixel key is a valid raw breakpoint key; spread / template / call values vanish silently
+      expect(node?.responsive).toEqual({ '810': { gap: '8px' } });
+      expect(node?.props).toBeUndefined();
+
+      expect(reporter.getIssues()).toHaveLength(1);
+      expect(reporter.getIssues()[0].code).toBe('RESPONSIVE_BREAKPOINT_NOT_OBJECT');
+      expect(reporter.getIssues()[0].path).toEqual(['d-1', 'lg']);
+    });
+
+    it('reports and skips a responsive attribute whose value is not an object literal', () => {
+      const reporter = new IngestionReporter();
+      const node = ingestJSXFragment('<div data-id="d-1" responsive={breakpoints}><span>Hi</span></div>', new IdManager(), {}, reporter);
+
+      expect(node?.responsive).toBeUndefined();
+      expect(node?.props).toBeUndefined();
+      expect(reporter.getIssues()).toHaveLength(1);
+      expect(reporter.getIssues()[0].code).toBe('RESPONSIVE_VALUE_NOT_OBJECT');
+      expect(reporter.getIssues()[0].path).toEqual(['d-1']);
+    });
+
+    it('carries rawNode.responsive through ingestTreeNode with normalization', () => {
+      const reporter = new IngestionReporter();
+      const node = ingestTreeNode(
+        {
+          id: 'tree-1',
+          tag: 'section',
+          styles: { padding: 'var(--space-section-medium)' },
+          responsive: { md: { padding: 'var(--space-section-medium-md)' }, mobile: { paddingInline: 16 } },
+          children: [{ id: 'tree-2', tag: 'p', text: 'Hi', responsive: { sm: { gap: 2 } } }],
+        },
+        new IdManager(),
+        {},
+        reporter
+      );
+
+      expect(node.responsive).toEqual({
+        md: { padding: 'var(--space-section-medium-md)' },
+        mobile: { paddingLeft: '16px', paddingRight: '16px' },
+      });
+      expect(node.children?.[0].responsive).toEqual({ sm: { gap: '2px' } });
+      expect(node.props).toBeUndefined();
+      expect(reporter.getNormalizations().map((n) => n.target)).toContain('tree-1.mobile.paddingInline');
     });
   });
 
