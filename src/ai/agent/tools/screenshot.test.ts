@@ -209,6 +209,39 @@ describe('get_screenshot', () => {
     expect(JSON.parse(texts[1].text).width).toBe(768);
   });
 
+  it('viewport: "all" captures every viewport of the page (desktop, tablet, mobile) in one call', async () => {
+    vi.mocked(waitForRender).mockResolvedValue({ status: 'ready', waitedMs: 0, withRect: 1, ready: true } as any);
+    vi.mocked(mockBridge.captureElement).mockResolvedValue('data:image/png;base64,all');
+    vi.mocked(findNodeRect).mockReturnValue({ x: 0, y: 0, width: 375, height: 812 } as DOMRect);
+
+    const result = await (getScreenshotTool as any).execute({ viewport: 'all', pixelRatio: 1, format: 'png' }, {} as any) as AgentToolResult;
+
+    const texts = result.content.filter((c) => c.type === 'text') as Extract<AgentToolResult['content'][number], { type: 'text' }>[];
+    expect(texts.map((t) => JSON.parse(t.text).viewport)).toEqual(['desktop', 'tablet', 'mobile']);
+    expect(result.content.filter((c) => c.type === 'image')).toHaveLength(3);
+    expect(mockBridge.captureElement).toHaveBeenNthCalledWith(1, 'root', 'desktop', expect.anything());
+    expect(mockBridge.captureElement).toHaveBeenNthCalledWith(3, 'root', 'mobile', expect.anything());
+  });
+
+  it('"all" inside viewports expands too, and an explicit id stays a single capture', async () => {
+    vi.mocked(waitForRender).mockResolvedValue({ status: 'ready', waitedMs: 0, withRect: 1, ready: true } as any);
+    vi.mocked(mockBridge.captureElement).mockResolvedValue('data:image/png;base64,x');
+    vi.mocked(findNodeRect).mockReturnValue({ x: 0, y: 0, width: 375, height: 812 } as DOMRect);
+
+    const all = await (getScreenshotTool as any).execute({ viewports: ['all'], pixelRatio: 1, format: 'png' }, {} as any) as AgentToolResult;
+    expect(all.content.filter((c) => c.type === 'image')).toHaveLength(3);
+
+    vi.mocked(mockBridge.captureElement).mockClear();
+    const one = await (getScreenshotTool as any).execute({ viewport: 'desktop', pixelRatio: 1, format: 'png' }, {} as any) as AgentToolResult;
+    expect(one.content.filter((c) => c.type === 'image')).toHaveLength(1);
+    expect(mockBridge.captureElement).toHaveBeenCalledTimes(1);
+  });
+
+  it('the description tells the model to capture desktop AND mobile after editing a section', () => {
+    expect(getScreenshotTool.description).toContain('desktop AND mobile');
+    expect(getScreenshotTool.description).toContain('viewport: "all"');
+  });
+
   it('viewports array partiel : un capture null → unavailable pour ce viewport seulement', async () => {
     vi.mocked(waitForRender)
       .mockResolvedValueOnce({ status: 'ready', waitedMs: 0, withRect: 1, ready: true } as any)

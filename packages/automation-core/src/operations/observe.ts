@@ -15,9 +15,16 @@ import { getScreenCornersById } from '@/canvas/resize/geometry-utils';
 import {
   collectEpochSnapshot,
   observationStatusWithEpoch,
+  UNMEASURED_CAP,
   type ObservationEpoch,
   type ObservationStatus,
 } from '@/ai/agent/tools/observation-epoch';
+import {
+  collectMediaBands,
+  foldViewportFindings,
+  responsiveCoverageHint,
+  viewportBreakpointLabel,
+} from '@/ai/agent/tools/read';
 import {
   RENDERED_STYLE_PROPS,
   collectLayoutSnapshot,
@@ -139,6 +146,75 @@ export function resolveTargetViewport(code: string, raw?: unknown): { id: string
   }
 
   return { id: 'desktop', width: widths['desktop'] ?? 1200 };
+}
+
+/** One viewport an audit or a screenshot pass can target. `width` is the
+ *  DRAWN width — the tile's `designWidth` when it declares one (a start-model
+ *  breakpoint is drawn at its start: Mobile's band ends at 809 but its tile
+ *  is 390 wide), its band width otherwise. That is the width the canvas
+ *  renders at and the layout rules must measure against. */
+export interface AuditableViewport {
+  id: string;
+  width: number;
+}
+
+/**
+ * Every viewport of the page an audit / screenshot pass runs on, in the
+ * order the canvas declares them (widest first by default). A page that
+ * declares no `@canvas` viewports gets the default ladder; a hidden tile is
+ * skipped (it keeps its styles in code but is never rendered, so it can
+ * never be measured).
+ */
+export function listAuditableViewports(code: string): AuditableViewport[] {
+  const config = parseCanvasConfig(code);
+  const declared = (config?.viewports ?? []).filter(
+    (vp) => typeof vp?.id === 'string' && vp.id.trim() !== '' && !vp.hidden,
+  );
+  const source = declared.length > 0 ? declared : DEFAULT_VIEWPORTS;
+  const out: AuditableViewport[] = [];
+  for (const vp of source) {
+    const drawn =
+      typeof vp.designWidth === 'number' && vp.designWidth > 0 ? vp.designWidth : vp.width;
+    if (typeof drawn !== 'number' || !(drawn > 0) || out.some((v) => v.id === vp.id)) continue;
+    out.push({ id: vp.id, width: drawn });
+  }
+  return out.length > 0
+    ? out
+    : DEFAULT_VIEWPORTS.map((vp) => ({ id: vp.id, width: vp.width }));
+}
+
+/**
+ * Resolve ONE named viewport for an audit: the id through the shared
+ * resolver (its contract is unchanged for the other observe.* operations),
+ * the width through the drawn-width table — a declared viewport is measured
+ * where it renders. A numeric argument also matches a drawn width (the width
+ * a breakpoint STARTS at is how an agent names it). An id the page does not
+ * declare keeps the resolver's answer: unknown → `width: null` → the audit
+ * reports it unavailable.
+ */
+function resolveAuditTarget(code: string, raw: unknown): { id: string; width: number | null } {
+  const auditable = listAuditableViewports(code);
+  const target = resolveTargetViewport(code, raw);
+  const byId = auditable.find((v) => v.id === target.id);
+  if (byId) return byId;
+  if (typeof raw === 'number' || (typeof raw === 'string' && /^\d+$/.test(raw.trim()))) {
+    const px = Number(typeof raw === 'string' ? raw.trim() : raw);
+    const byDrawn = auditable.find((v) => v.width === px);
+    if (byDrawn) return byDrawn;
+  }
+  return target;
+}
+
+/** The viewport ids an audit / screenshot argument names. `all` (alone or in
+ *  a list) expands to every viewport of the page; an empty or absent request
+ *  means the same — the default is the whole ladder. */
+function resolveViewportList(
+  requested: string[] | undefined,
+  auditable: AuditableViewport[],
+): string[] {
+  const ids = (requested ?? []).map((id) => String(id).trim()).filter((id) => id !== '');
+  if (ids.length === 0 || ids.includes('all')) return auditable.map((v) => v.id);
+  return ids;
 }
 
 type ConnectedCanvasSnapshot = {
@@ -1466,8 +1542,10 @@ export const auditThresholdsSchema = z.object({
 export const observeAuditInputSchema = z.object({
   filePath: z.string().optional().describe('Target page file path'),
   targetFile: z.string().optional().describe('Target page file path (alias)'),
-  viewport: z.union([z.string(), z.number()]).optional().describe('Target viewport ID or width in px'),
+  viewport: z.union([z.string(), z.number()]).optional().describe('Target viewport ID or width in px — audits ONLY this viewport (single-viewport result)'),
   vpId: z.union([z.string(), z.number()]).optional().describe('Target viewport ID or width in px (alias)'),
+  viewports: z.array(z.string()).optional().describe('Viewport IDs to audit, e.g. ["tablet","mobile"] ("all" = every viewport of the page)'),
+  allViewports: z.boolean().optional().describe('Audit every viewport of the page (desktop, tablet, mobile). This is the DEFAULT when no viewport is given'),
   categories: z.array(z.enum(['contrast', 'touch-targets', 'overflow', 'typography', 'empty-nodes'])).optional(),
   thresholds: auditThresholdsSchema.partial().optional(),
 });
@@ -1490,6 +1568,29 @@ export const auditFindingSchema = z.object({
   message: z.string(),
   nodeId: z.string().optional(),
   details: z.record(z.string(), z.unknown()).optional(),
+  viewports: z.array(z.string()).optional().describe('Viewport IDs this finding was reported on (multi-viewport audit)'),
+});
+
+export const viewportAuditEntrySchema = z.object({
+  viewport: z.string(),
+  viewportWidth: z.number().nullable(),
+  status: z.enum(['ready', 'pending', 'unavailable', 'error']),
+  clean: z.boolean(),
+  summary: z.string(),
+  totalFindings: z.number().int().nonnegative(),
+  errors: z.number().int().nonnegative(),
+  warnings: z.number().int().nonnegative(),
+  checked: z.number().int().nonnegative(),
+  violations: z.array(z.string()),
+  findings: z.array(auditFindingSchema),
+  findingsDropped: z.number().int().nonnegative().optional().describe('Findings of this viewport not listed (cap)'),
+  unmeasured: z.array(z.string()),
+  stats: z.object({
+    nodesAudited: z.number().int().nonnegative(),
+    contrastChecked: z.number().int().nonnegative(),
+    touchTargetsChecked: z.number().int().nonnegative(),
+    overflowChecked: z.number().int().nonnegative(),
+  }),
 });
 
 export const observeAuditOutputSchema = z.object({
@@ -1505,6 +1606,7 @@ export const observeAuditOutputSchema = z.object({
   checked: z.number().int().nonnegative(),
   violations: z.array(z.string()),
   findings: z.array(auditFindingSchema),
+  findingsDropped: z.number().int().nonnegative().optional().describe('Findings not listed in `findings` (cap) — audit one viewport to see them'),
   unmeasured: z.array(z.string()),
   stats: z.object({
     nodesAudited: z.number().int().nonnegative(),
@@ -1512,29 +1614,51 @@ export const observeAuditOutputSchema = z.object({
     touchTargetsChecked: z.number().int().nonnegative(),
     overflowChecked: z.number().int().nonnegative(),
   }),
+  viewports: z.array(viewportAuditEntrySchema).optional().describe('Per-viewport detail (multi-viewport audit); the top-level fields aggregate these'),
 });
 
 export type ObserveAuditInput = z.infer<typeof observeAuditInputSchema>;
 export type AuditFinding = z.infer<typeof auditFindingSchema>;
+export type ViewportAuditEntry = z.infer<typeof viewportAuditEntrySchema>;
 export type ObserveAuditOutput = z.infer<typeof observeAuditOutputSchema>;
 
-export const observeAuditOperation: Operation<
-  ObserveAuditInput,
-  ObserveAuditOutput
-> = {
-  name: 'observe.audit',
-  description: 'Lint rendered layout for WCAG contrast (<4.5:1), touch targets (<44px), overflows, overlaps, and empty nodes',
-  category: 'observation',
-  kind: 'observation',
-  permit: 'read',
-  environment: 'headless',
-  ownerTask: 'T24',
-  inputSchema: observeAuditInputSchema,
-  outputSchema: observeAuditOutputSchema,
-  async execute(snapshot: Snapshot, input: ObserveAuditInput, context: OperationContext) {
-    const { path: filePath, code } = getTargetPageFile(snapshot, input.filePath ?? input.targetFile);
-    const vp = resolveTargetViewport(code, input.viewport ?? input.vpId);
+/** The aggregate `findings` list is capped: the first N folded findings are
+ *  listed, the rest are counted in `findingsDropped`. Per viewport the same
+ *  cap applies to its own list. */
+export const AUDIT_FINDINGS_CAP = 40;
 
+/** What a multi-viewport pass knows about the viewport it is measuring. */
+interface AuditCoverage {
+  /** The widest viewport has nothing narrower to inherit from — no hint there. */
+  isWidest: boolean;
+}
+
+const EMPTY_AUDIT_STATS = {
+  nodesAudited: 0,
+  contrastChecked: 0,
+  touchTargetsChecked: 0,
+  overflowChecked: 0,
+};
+
+/**
+ * Audit ONE viewport — the whole single-viewport contract of observe.audit
+ * (unknown viewport, bridge unavailable / pending, the rules, the touch
+ * targets). `coverage` is given by the multi-viewport pass only: it appends
+ * the responsive-coverage hint to a layout finding on a narrower viewport
+ * whose offending node nothing overrides there. Never throws for a reason the
+ * caller should report (it returns the `unavailable` / `pending` result); an
+ * unexpected throw is caught by the multi-viewport caller and recorded as
+ * that viewport's `error`.
+ */
+async function auditOneViewport(
+  snapshot: Snapshot,
+  context: OperationContext,
+  filePath: string,
+  code: string,
+  vp: { id: string; width: number | null },
+  input: ObserveAuditInput,
+  coverage: AuditCoverage | null,
+): Promise<ObserveAuditOutput> {
     if (vp.width === null) {
       return {
         clean: false,
@@ -1550,11 +1674,12 @@ export const observeAuditOperation: Operation<
         violations: [],
         findings: [],
         unmeasured: [],
-        stats: { nodesAudited: 0, contrastChecked: 0, touchTargetsChecked: 0, overflowChecked: 0 },
+        stats: { ...EMPTY_AUDIT_STATS },
       };
     }
 
     const nodeMap = parseJSXToNodes(code);
+    const mediaBands = coverage ? collectMediaBands(code) : [];
     let epochSnap: ReturnType<typeof collectEpochSnapshot>;
     const auditSnapshotService = context.adapters?.auditSnapshotService as {
       getSnapshot?: (args: {
@@ -1600,7 +1725,7 @@ export const observeAuditOperation: Operation<
           violations: [],
           findings: [],
           unmeasured: [],
-          stats: { nodesAudited: 0, contrastChecked: 0, touchTargetsChecked: 0, overflowChecked: 0 },
+          stats: { ...EMPTY_AUDIT_STATS },
         };
       }
 
@@ -1737,6 +1862,22 @@ export const observeAuditOperation: Operation<
 
     const tile = buildViewportTile(auditNodes, vp.width);
     const designFindings = runDesignAudit(auditNodes, tile);
+    const knownIds = new Set(auditNodes.map((node) => node.id));
+    const withCoverageHint = (message: string, rule: string): string => {
+      const hint = coverage
+        ? responsiveCoverageHint({
+            message,
+            rule,
+            knownIds,
+            code,
+            bands: mediaBands,
+            viewport: { id: vp.id, width: vp.width },
+            isWidest: coverage.isWidest,
+            surface: 'mcp',
+          })
+        : null;
+      return hint ? `${message} — ${hint}` : message;
+    };
 
     const findings: AuditFinding[] = [];
     let contrastChecked = 0;
@@ -1780,7 +1921,7 @@ export const observeAuditOperation: Operation<
       findings.push({
         rule: ruleName,
         severity,
-        message: df.message,
+        message: withCoverageHint(df.message, df.rule),
       });
     }
 
@@ -1847,6 +1988,194 @@ export const observeAuditOperation: Operation<
         overflowChecked,
       },
     };
+}
+
+/**
+ * Fold the per-viewport results into the top-level fields. The FIRST viewport
+ * is the primary one: its result is what `viewport` / `viewportWidth` say,
+ * and a finding that is not on it is prefixed with the viewport label(s) it
+ * was seen on (`[mobile 390px] …`). A finding seen on several viewports is
+ * listed once with those ids in `viewports`. `clean` needs every viewport
+ * ready and no error anywhere — an audit that could not run is never clean.
+ */
+function aggregateViewportAudits(entries: ViewportAuditEntry[]): ObserveAuditOutput {
+  const primary = entries[0];
+  // Every viewport's detail is capped on its own; the drop is counted per
+  // viewport (`findingsDropped`) and for the aggregate below.
+  const viewportEntries = entries.map((entry) => {
+    const findingsDropped = Math.max(0, entry.findings.length - AUDIT_FINDINGS_CAP);
+    return {
+      ...entry,
+      violations: entry.violations.slice(0, AUDIT_FINDINGS_CAP),
+      findings: entry.findings.slice(0, AUDIT_FINDINGS_CAP),
+      ...(findingsDropped > 0 ? { findingsDropped } : {}),
+    };
+  });
+  // One viewport audited: the aggregate IS that viewport's result (no
+  // prefix, no restyled summary) — plus the `viewports` list.
+  if (entries.length === 1) {
+    const only = viewportEntries[0];
+    return { ...only, passed: only.clean, viewports: viewportEntries };
+  }
+  const folded = foldViewportFindings(
+    entries.map((entry) => ({
+      viewport: { id: entry.viewport, width: entry.viewportWidth },
+      findings: entry.findings,
+    })),
+    (finding) => `${finding.rule}\u0000${finding.severity}\u0000${finding.message}\u0000${finding.nodeId ?? ''}`,
+  );
+  const allFindings: AuditFinding[] = folded.map(({ finding, message, viewports }) => ({
+    ...finding,
+    message,
+    viewports,
+  }));
+  const findingsDropped = Math.max(0, allFindings.length - AUDIT_FINDINGS_CAP);
+  const findings = allFindings.slice(0, AUDIT_FINDINGS_CAP);
+  const sum = (pick: (entry: ViewportAuditEntry) => number) =>
+    entries.reduce((acc, entry) => acc + pick(entry), 0);
+  const errors = sum((entry) => entry.errors);
+  const warnings = sum((entry) => entry.warnings);
+  const informational = sum((entry) => entry.totalFindings - entry.errors - entry.warnings);
+  const notReady = entries.filter((entry) => entry.status !== 'ready');
+  const status: ObserveAuditOutput['status'] =
+    notReady.length === 0
+      ? 'ready'
+      : (['error', 'unavailable'] as const).find((s) => entries.some((entry) => entry.status === s)) ?? 'pending';
+  const clean = notReady.length === 0 && errors === 0;
+  const labels = entries
+    .map((entry) => viewportBreakpointLabel({ id: entry.viewport, width: entry.viewportWidth }))
+    .join(', ');
+  const notReadyNote = notReady.length === 0
+    ? ''
+    : ` ${notReady.length} viewport(s) not ready: ${notReady
+        .map((entry) => `${viewportBreakpointLabel({ id: entry.viewport, width: entry.viewportWidth })} ${entry.status} (${entry.summary})`)
+        .join('; ')}.`;
+  const findingsNote = allFindings.length === 0
+    ? 'No violations detected.'
+    : errors === 0
+      ? `No blocking violations; ${warnings} warning(s), ${informational} informational finding(s).`
+      : `Found ${allFindings.length} design audit findings (${errors} errors, ${warnings} warnings, ${informational} informational).`;
+  return {
+    clean,
+    passed: clean,
+    viewport: primary.viewport,
+    viewportWidth: primary.viewportWidth,
+    status,
+    summary: `Audited ${entries.length} viewports: ${labels}.${notReadyNote} ${findingsNote}${
+      findingsDropped > 0
+        ? ` ${findingsDropped} more finding(s) not listed - re-run with viewport: "<id>" to list one breakpoint at a time.`
+        : ''
+    }`,
+    totalFindings: sum((entry) => entry.totalFindings),
+    errors,
+    warnings,
+    checked: sum((entry) => entry.checked),
+    violations: findings.filter((f) => f.severity !== 'info').map((f) => f.message),
+    findings,
+    ...(findingsDropped > 0 ? { findingsDropped } : {}),
+    unmeasured: Array.from(new Set(entries.flatMap((entry) => entry.unmeasured))).slice(0, UNMEASURED_CAP),
+    stats: {
+      nodesAudited: sum((entry) => entry.stats.nodesAudited),
+      contrastChecked: sum((entry) => entry.stats.contrastChecked),
+      touchTargetsChecked: sum((entry) => entry.stats.touchTargetsChecked),
+      overflowChecked: sum((entry) => entry.stats.overflowChecked),
+    },
+    viewports: viewportEntries,
+  };
+}
+
+export const observeAuditOperation: Operation<
+  ObserveAuditInput,
+  ObserveAuditOutput
+> = {
+  name: 'observe.audit',
+  description: 'Lint rendered layout for WCAG contrast (<4.5:1), touch targets (<44px), overflows, overlaps, and empty nodes. By default EVERY viewport of the page is audited (desktop, tablet, mobile): findings from a viewport other than the first are prefixed with their breakpoint ([mobile 390px] ...), `viewports` lists each viewport\'s own result, and a layout finding on a narrower viewport that no @media override covers carries a "Responsive coverage" hint. Pass viewport/vpId for a single-viewport result',
+  category: 'observation',
+  kind: 'observation',
+  permit: 'read',
+  environment: 'headless',
+  ownerTask: 'T24',
+  inputSchema: observeAuditInputSchema,
+  outputSchema: observeAuditOutputSchema,
+  async execute(snapshot: Snapshot, input: ObserveAuditInput, context: OperationContext) {
+    const { path: filePath, code } = getTargetPageFile(snapshot, input.filePath ?? input.targetFile);
+
+    // A named viewport keeps the single-viewport contract verbatim.
+    const named = input.viewport ?? input.vpId;
+    if (named !== undefined && named !== null && String(named).trim() !== '' && String(named).trim().toLowerCase() !== 'all') {
+      const result = await auditOneViewport(snapshot, context, filePath, code, resolveAuditTarget(code, named), input, null);
+      context.trace('observe:audit', {
+        filePath,
+        viewport: result.viewport,
+        viewportWidth: result.viewportWidth,
+        status: result.status,
+        findings: result.totalFindings,
+        viewportCount: 1,
+      });
+      return result;
+    }
+
+    // Default / `viewports` / `allViewports`: one pass per viewport of the page.
+    const auditable = listAuditableViewports(code);
+    const targetIds = resolveViewportList(input.viewports, auditable);
+    const widestWidth = Math.max(0, ...auditable.map((v) => v.width));
+    const entries: ViewportAuditEntry[] = [];
+    for (const viewportId of targetIds) {
+      const vp = resolveAuditTarget(code, viewportId);
+      try {
+        const result = await auditOneViewport(snapshot, context, filePath, code, vp, input, {
+          isWidest: vp.width !== null && vp.width >= widestWidth,
+        });
+        entries.push({
+          viewport: result.viewport,
+          viewportWidth: result.viewportWidth,
+          status: result.status,
+          clean: result.clean,
+          summary: result.summary,
+          totalFindings: result.totalFindings,
+          errors: result.errors,
+          warnings: result.warnings,
+          checked: result.checked,
+          // The full lists: the aggregate folds them BEFORE any cap is applied.
+          violations: result.violations,
+          findings: result.findings,
+          unmeasured: result.unmeasured,
+          stats: result.stats,
+        });
+      } catch (error) {
+        // One viewport's failure (layout engine, bridge) never aborts the
+        // others: it is recorded as that viewport's own error.
+        const reason = error instanceof Error ? error.message : String(error);
+        context.trace('observe:audit:error', { filePath, viewport: vp.id, reason });
+        entries.push({
+          viewport: vp.id,
+          viewportWidth: vp.width,
+          status: 'error',
+          clean: false,
+          summary: `Audit failed: ${reason}`,
+          totalFindings: 0,
+          errors: 0,
+          warnings: 0,
+          checked: 0,
+          violations: [],
+          findings: [],
+          unmeasured: [],
+          stats: { ...EMPTY_AUDIT_STATS },
+        });
+      }
+    }
+
+    const aggregated = aggregateViewportAudits(entries);
+    context.trace('observe:audit', {
+      filePath,
+      viewport: aggregated.viewport,
+      viewportWidth: aggregated.viewportWidth,
+      status: aggregated.status,
+      findings: aggregated.totalFindings,
+      viewportCount: entries.length,
+      viewportStatuses: entries.map((entry) => `${entry.viewport}:${entry.status}`).join(','),
+    });
+    return aggregated;
   },
 };
 
@@ -1855,8 +2184,8 @@ export const observeAuditOperation: Operation<
 export const observeScreenshotInputSchema = z.object({
   filePath: z.string().optional().describe('Target page file path'),
   targetFile: z.string().optional().describe('Target page file path (alias)'),
-  viewport: z.string().optional().describe('Viewport ID to capture'),
-  viewports: z.array(z.string()).optional().describe('Optional list of multiple viewport IDs to capture in batch'),
+  viewport: z.string().optional().describe('Viewport ID to capture — captures ONLY this viewport'),
+  viewports: z.array(z.string()).optional().describe('Viewport IDs to capture in batch; "all" expands to every viewport of the page. Default (no viewport given): every viewport'),
   nodeId: z.string().optional().describe('Node data-id to screenshot (defaults to "root")'),
   format: z.enum(['png', 'jpeg', 'webp']).optional().describe('Raster image format'),
   pixelRatio: z.number().min(0.5).max(4).optional().describe('Device pixel ratio for capture resolution'),
@@ -1901,7 +2230,7 @@ export const observeScreenshotOperation: Operation<
   ObserveScreenshotOutput
 > = {
   name: 'observe.screenshot',
-  description: 'Capture rendered viewport/node screenshots via bridge/headless adapter with honest status',
+  description: 'Capture rendered viewport/node screenshots via bridge/headless adapter with honest status. By default EVERY viewport of the page is captured (desktop, tablet, mobile) so a layout that only breaks at phone width is seen; pass viewport for a single capture',
   category: 'observation',
   kind: 'observation',
   permit: 'read',
@@ -1911,9 +2240,16 @@ export const observeScreenshotOperation: Operation<
   outputSchema: observeScreenshotOutputSchema,
   async execute(snapshot: Snapshot, input: ObserveScreenshotInput, context: OperationContext) {
     const targetPage = getTargetPageFile(snapshot, input.filePath ?? input.targetFile);
-    const targetVps = input.viewports && input.viewports.length > 0
-      ? input.viewports
-      : [input.viewport ?? 'desktop'];
+    // No viewport given → the whole ladder (the default set). A named
+    // viewport stays a strict single capture — unless it is "all".
+    const requested =
+      input.viewports && input.viewports.length > 0
+        ? input.viewports
+        : input.viewport !== undefined && String(input.viewport).trim() !== ''
+          ? [input.viewport]
+          : undefined;
+    const auditable = listAuditableViewports(targetPage.code);
+    const targetVps = resolveViewportList(requested, auditable);
 
     const format = input.format ?? 'png';
     const pixelRatio = input.pixelRatio ?? 1;
@@ -1984,9 +2320,12 @@ export const observeScreenshotOperation: Operation<
       });
     }
 
+    // Never reached with an empty list (the ladder always names at least the
+    // primary viewport) — the fallback still names the page's first viewport
+    // rather than assuming "desktop".
     const primary = results[0] ?? {
-      viewport: 'desktop',
-      nodeId: 'root',
+      viewport: targetVps[0] ?? auditable[0]?.id ?? 'desktop',
+      nodeId,
       available: false,
       status: 'unavailable',
       waitedMs: 0,

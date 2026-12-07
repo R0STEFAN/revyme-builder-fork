@@ -584,6 +584,11 @@ export default function Page() {
 
   // ───────────────────────────────────────────────────────────────────────────
   // Group 6: Design Audit & Accessibility Linter
+  //
+  // The bridge fixture below measures DESKTOP only, and MOCK_PAGE_CODE
+  // declares desktop + mobile: these single-viewport cases therefore name
+  // `viewport: 'desktop'` explicitly. The no-argument default (every
+  // viewport of the page) is covered in T24-observe-audit-viewports.test.ts.
   // ───────────────────────────────────────────────────────────────────────────
   describe('6. Design Audit & Accessibility Linter', () => {
     it('uses fresh rendered measurements supplied by the MCP browser adapter', async () => {
@@ -647,7 +652,7 @@ export default function Page() {
   );
 }`;
       const snapshot = createMockSnapshot({ 'app/page.client.tsx': tinyBtnCode });
-      const result = await observeAuditOperation.execute(snapshot, {}, context);
+      const result = await observeAuditOperation.execute(snapshot, { viewport: 'desktop' }, context);
 
       const touchFinding = result.findings.find((f) => f.rule === 'SMALL_TOUCH_TARGET');
       expect(touchFinding).toBeDefined();
@@ -672,7 +677,7 @@ export default function Page() {
       bridge.setNode('audit-honeypot', '', { x: -9999, y: 0, width: 1, height: 1 }, { position: 'absolute', opacity: '0', pointerEvents: 'none' });
       const snapshot = createMockSnapshot({ 'app/page.client.tsx': page });
 
-      const result = await observeAuditOperation.execute(snapshot, {}, context);
+      const result = await observeAuditOperation.execute(snapshot, { viewport: 'desktop' }, context);
 
       expect(result.findings.some((finding) => finding.message.includes('audit-honeypot'))).toBe(false);
       expect(result.stats.touchTargetsChecked).toBe(0);
@@ -681,7 +686,7 @@ export default function Page() {
 
     it('passes clean audit with zero violations on properly designed page', async () => {
       const snapshot = createMockSnapshot({ 'app/page.client.tsx': MOCK_PAGE_CODE });
-      const result = await observeAuditOperation.execute(snapshot, {}, context);
+      const result = await observeAuditOperation.execute(snapshot, { viewport: 'desktop' }, context);
 
       expect(result.clean).toBe(true);
       expect(result.passed).toBe(true);
@@ -715,7 +720,7 @@ export default function Page() {
   );
 }`;
       const snapshot = createMockSnapshot({ 'app/page.client.tsx': overlapCode });
-      const result = await observeAuditOperation.execute(snapshot, {}, context);
+      const result = await observeAuditOperation.execute(snapshot, { viewport: 'desktop' }, context);
 
       const overlapFinding = result.findings.find((f) => f.rule === 'OVERLAP');
       expect(overlapFinding?.severity).toBe('warning');
@@ -732,7 +737,7 @@ export default function Page() {
 }`;
       const snapshot = createMockSnapshot({ 'app/page.client.tsx': rootOnlyCode });
 
-      const result = await observeAuditOperation.execute(snapshot, {}, context);
+      const result = await observeAuditOperation.execute(snapshot, { viewport: 'desktop' }, context);
       const overflowFinding = result.findings.find((f) => f.rule === 'SECTION_DEPASSE_VIEWPORT');
 
       expect(overflowFinding?.severity).toBe('info');

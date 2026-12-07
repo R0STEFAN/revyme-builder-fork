@@ -62,6 +62,8 @@ interface BatchResultItem {
   tool: string;
   ok: boolean;
   node_id?: string;
+  /** Every created node of a subtree write (insert_fragment); `node_id` is the first. */
+  node_ids?: string[];
   error?: string;
 }
 
@@ -228,14 +230,89 @@ export function resolveRefs(value: unknown, refIds: Map<string, string>): unknow
 
 /** Pull the created node_id out of a tool's JSON result text, if any. Shared with chain.ts. */
 export function extractNodeId(result: AgentToolResult): { nodeId?: string; text: string } {
+  const { nodeIds, text } = extractNodeIds(result);
+  return { ...(nodeIds.length > 0 ? { nodeId: nodeIds[0] } : {}), text };
+}
+
+/**
+ * Every node id a tool's JSON result names: `node_id` (most semantic tools),
+ * plus `node_ids` / `root_id` (insert_fragment, whose subtree is the very
+ * thing the batch audit must measure).
+ */
+export function extractNodeIds(result: AgentToolResult): { nodeIds: string[]; text: string } {
   const text = result.content.filter((c): c is Extract<(typeof result.content)[number], { type: 'text' }> => c.type === 'text').map((c) => c.text).join('\n');
+  const nodeIds: string[] = [];
   try {
     const parsed = JSON.parse(text);
-    if (parsed && typeof parsed.node_id === 'string') return { nodeId: parsed.node_id, text };
+    const push = (id: unknown) => {
+      if (typeof id === 'string' && id !== '' && !nodeIds.includes(id)) nodeIds.push(id);
+    };
+    if (parsed && typeof parsed === 'object') {
+      push(parsed.node_id);
+      push(parsed.root_id);
+      if (Array.isArray(parsed.node_ids)) parsed.node_ids.forEach(push);
+    }
   } catch {
-    // Non-JSON content — no node_id to extract.
+    // Non-JSON content — no node ids to extract.
   }
-  return { text };
+  return { nodeIds, text };
+}
+
+/**
+ * Ops whose write changes what the page's boxes DO at a narrower width — a
+ * page they touch is audited on every viewport, not only the interacting
+ * one: structure is created (insert_fragment / add_node / insert_section …)
+ * or a style sizes and stacks the boxes. Colour, borders, motion etc. stay
+ * single-viewport. Pure, unit-tested.
+ */
+const LAYOUT_WRITE_TOOLS = new Set([
+  'insert_fragment',
+  'add_node',
+  'add_canvas_node',
+  'insert_section',
+  'duplicate_node',
+  'set_layout',
+  'set_size',
+]);
+
+/** Style keys (camelCase, as set_styles takes them) that size or stack boxes. */
+const LAYOUT_STYLE_KEYS = new Set([
+  'width',
+  'maxWidth',
+  'minWidth',
+  'height',
+  'gridTemplateColumns',
+  'flexDirection',
+  'flexWrap',
+  'fontSize',
+  'flexBasis',
+  'order',
+]);
+
+/** The style families that eat (or redistribute) the width: `padding`,
+ *  `paddingTop` … `gap`, `columnGap`, `rowGap`. */
+const LAYOUT_STYLE_FAMILY_RE = /^(padding\w*|gap|columnGap|rowGap)$/;
+
+function isLayoutStyleKey(key: string): boolean {
+  return LAYOUT_STYLE_KEYS.has(key) || LAYOUT_STYLE_FAMILY_RE.test(key);
+}
+
+/**
+ * Does the batch's own audit need every viewport? True when an op creates
+ * structure (insert_fragment, add_node, insert_section …) or writes a style
+ * that sizes/stacks boxes (set_styles width, gridTemplateColumns, padding*,
+ * gap / columnGap / rowGap, fontSize …; set_layout / set_size always). The
+ * ops that NAME a viewport, and the page's existing responsive code, are
+ * handled by the caller — this is the "the batch changed the layout" trigger.
+ */
+export function batchWritesLayout(ops: BatchOperation[]): boolean {
+  return ops.some((op) => {
+    if (LAYOUT_WRITE_TOOLS.has(op.tool)) return true;
+    if (op.tool !== 'set_styles') return false;
+    const styles = op.args?.styles;
+    if (styles === null || typeof styles !== 'object' || Array.isArray(styles)) return false;
+    return Object.keys(styles as Record<string, unknown>).some(isLayoutStyleKey);
+  });
 }
 
 /**
@@ -335,7 +412,8 @@ export const batchTool: AgentTool = {
         const msg = formatToolError(e);
         res = { content: [{ type: 'text', text: msg }], isError: true };
       }
-      const { nodeId, text } = extractNodeId(res);
+      const { nodeIds, text } = extractNodeIds(res);
+      const nodeId = nodeIds[0];
       if (nodeId) {
         if (op.ref_id) refIds.set(op.ref_id, nodeId);
         // Le hint d'identité du modèle (id / attrs.id) devient une référence
@@ -345,6 +423,9 @@ export const batchTool: AgentTool = {
       }
       const item: BatchResultItem = { tool: op.tool, ok: !res.isError };
       if (nodeId) item.node_id = nodeId;
+      // A subtree write (insert_fragment) names every created node — they are
+      // all this batch's layout to audit.
+      if (nodeIds.length > 1) item.node_ids = nodeIds;
       if (res.isError) item.error = text;
       results.push(item);
       if (res.isError) {
@@ -363,6 +444,7 @@ export const batchTool: AgentTool = {
           item.ok = false;
           item.error = validationErr;
           delete item.node_id;
+          delete item.node_ids;
           failure = validationErr;
           trace.action('agent-tool:batch', { op: op.tool, result: 'validation-failed', error: validationErr });
           break;
@@ -450,8 +532,10 @@ export const batchTool: AgentTool = {
     // viewport the batch WROTE is audited too — viewports named by an op's
     // `viewport` arg (set_styles breakpoint px), or, when no op names one but
     // the batch touched responsive code (@media / __mq ternaries in the
-    // active file), the other breakpoints as well. `viewports` lists what was
-    // checked; the top-level fields mirror the FIRST (interacting viewport).
+    // active file) OR changed the layout itself (structure created, a
+    // sizing/stacking style written), the other breakpoints as well.
+    // `viewports` lists what was checked; the top-level fields mirror the
+    // FIRST (interacting viewport).
     interface VpAuditEntry {
       id: string;
       width: number | null;
@@ -495,7 +579,11 @@ export const batchTool: AgentTool = {
       const vpConfigs = store.get(viewportsConfigAtom);
       touchedIds = [...createdIds];
       for (const id of modifiedIds) if (!touchedIds.includes(id)) touchedIds.push(id);
-      for (const r of results) if (r.node_id && !touchedIds.includes(r.node_id)) touchedIds.push(r.node_id);
+      for (const r of results) {
+        for (const id of r.node_ids ?? (r.node_id ? [r.node_id] : [])) {
+          if (!touchedIds.includes(id)) touchedIds.push(id);
+        }
+      }
       // P8 (vi): off-canvas-branch — bridge rects would describe the WRONG
       // tree (same data-ids on main). No measurement, honestly unavailable.
       if (branched && branchId !== projectFS.getActiveBranchId()) {
@@ -569,7 +657,11 @@ export const batchTool: AgentTool = {
       // Responsive work without explicit viewports (e.g. a base edit on a
       // page that already carries responsive code) → cover the breakpoints
       // too: a mobile override the batch didn't name still needs auditing.
-      if (opViewports.size === 0 && /@media|__mq\d/.test(readToolFile(ctx, activePath) ?? '')) {
+      // The same goes for any write that changes the layout itself (a new
+      // section, a width/padding/grid change): it can only break at phone
+      // width, so the interacting viewport alone would never see it.
+      const responsiveCode = /@media|__mq\d/.test(readToolFile(ctx, activePath) ?? '');
+      if (opViewports.size === 0 && (responsiveCode || batchWritesLayout(ops))) {
         for (const [id, w] of Object.entries(widths)) {
           if (w > 0 && id !== interactingVpId) opViewports.add(id);
         }

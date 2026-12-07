@@ -4,27 +4,45 @@
 // Uses waitForRender for bounded polling, then captureElement via the bridge.
 
 import { z } from 'zod';
+import { getDefaultStore } from 'jotai';
 import type { AgentTool, AgentToolResult } from '@/ai/agent';
 import { waitForRender } from './wait-for-render';
 import { resolveViewportArgs } from './read';
 import { getCanvasBridge } from '@/canvas/canvas-bridge';
 import { findNodeRect, getViewportPrefix } from '@/canvas/node-ops';
 import { projectFS } from '@/code/project/project-fs';
+import { viewportsConfigAtom } from '@/code/stores/viewport-store';
 import { trace } from '@/shared/debug-trace';
 
 const screenshotShape = {
-  viewport: z.string().optional().default('active').describe('viewport id, default active'),
-  viewports: z.array(z.string()).optional().describe('optional multiple viewport ids'),
+  viewport: z
+    .string()
+    .optional()
+    .default('active')
+    .describe('viewport id (default: the active viewport), or "all" to capture every viewport of the page'),
+  viewports: z.array(z.string()).optional().describe('optional multiple viewport ids ("all" expands to every viewport)'),
   pixelRatio: z.number().optional().default(1).describe('pixel ratio, default 1'),
   format: z.enum(['png', 'jpeg']).optional().default('png').describe('image format png or jpeg, default png'),
 };
 
 const captureSchema = z.object(screenshotShape);
 
+/** The viewport ids to capture. "all" (alone or inside `viewports`) expands
+ *  to every viewport the page declares, in canvas order. */
+export function resolveScreenshotViewports(
+  requested: string[],
+  pageViewportIds: string[],
+): string[] {
+  if (requested.includes('all')) {
+    return pageViewportIds.length > 0 ? pageViewportIds : requested.filter((id) => id !== 'all');
+  }
+  return requested;
+}
+
 export const getScreenshotTool: AgentTool = {
   name: 'get_screenshot',
   description:
-    'Capture the current viewport (or specified viewports) as an image data URL, with systematic metadata (viewport, dimensions, status, waitedMs). Use when visual inspection by the reads is insufficient — never in routine edits, never blocking, nothing gates on it.',
+    'Capture the current viewport (or specified viewports) as an image data URL, with systematic metadata (viewport, dimensions, status, waitedMs). Use when visual inspection by the reads is insufficient — never in routine edits, never blocking, nothing gates on it. After creating or editing a section, capture desktop AND mobile (viewport: "all" captures every viewport in one call) — a layout can be clean on desktop and broken at phone width.',
   inputSchema: screenshotShape,
   category: 'meta',
   async execute(args, ctx?): Promise<AgentToolResult> {
@@ -55,8 +73,11 @@ export const getScreenshotTool: AgentTool = {
     }
     const { viewport, viewports, pixelRatio, format } = parsed.data;
 
-    const vpList: string[] =
-      viewports && viewports.length > 0 ? viewports : [viewport ?? 'active'];
+    const pageViewportIds = getDefaultStore().get(viewportsConfigAtom).map((vp) => vp.id);
+    const vpList: string[] = resolveScreenshotViewports(
+      viewports && viewports.length > 0 ? viewports : [viewport ?? 'active'],
+      pageViewportIds,
+    );
 
     const content: AgentToolResult['content'] = [];
 

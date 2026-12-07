@@ -8,7 +8,7 @@ import { projectFS } from '@/code/project/project-fs';
 import type { Mutation } from '@/code/mutation/mutation-queue';
 import type { CanvasNode } from '@/code/parsing/parser';
 import type { ToolContext } from '@/ai/agent';
-import { batchTool, checkBatchEndGate, isBatchViewportRendered } from './batch';
+import { batchTool, batchWritesLayout, checkBatchEndGate, isBatchViewportRendered } from './batch';
 import { restoreSnapshot } from '@/code/mutation/history';
 import { DEFAULT_VIEWPORTS } from '@/code/stores/viewport-store';
 /** The default ladder (start model): each breakpoint is named by its START, keyed by its END. */
@@ -453,7 +453,7 @@ describe('batch tool — multi-viewport audit (CHANTIER C)', () => {
     }
   });
 
-  it('audits ONLY the interacting viewport when the batch neither names a viewport nor touches responsive code', async () => {
+  it('audits ONLY the interacting viewport when the batch neither names a viewport, touches responsive code, nor changes the layout (a typography write)', async () => {
     const preTest = projectFS.getSnapshot();
     try {
       projectFS.loadSnapshot(new Map([['app/page.client.tsx', BATCH_TESTIMONIAL_PAGE]]));
@@ -461,8 +461,8 @@ describe('batch tool — multi-viewport audit (CHANTIER C)', () => {
       const result = await batchTool.execute(
         {
           operations: [
-            { tool: 'add_node', args: { parent_id: 'root', tag: 'div' }, ref_id: 'box' },
-            { tool: 'set_styles', args: { node_id: '$ref:box', styles: { color: 'red' } } },
+            { tool: 'set_typography', args: { node_id: 'testimonial-1-quote', textAlign: 'center' } },
+            { tool: 'set_styles', args: { node_id: 'testimonial-1-quote', styles: { color: 'red' } } },
           ],
         },
         ctx,
@@ -473,6 +473,55 @@ describe('batch tool — multi-viewport audit (CHANTIER C)', () => {
     } finally {
       projectFS.loadSnapshot(preTest);
     }
+  });
+
+  it('audits every viewport after a structural write that names no viewport (insert_fragment)', async () => {
+    const preTest = projectFS.getSnapshot();
+    try {
+      projectFS.loadSnapshot(new Map([['app/page.client.tsx', BATCH_TESTIMONIAL_PAGE]]));
+      const ctx = makeCtx();
+      const result = await batchTool.execute(
+        {
+          operations: [
+            {
+              tool: 'insert_fragment',
+              args: {
+                parent_id: 'testimonials',
+                fragment: { tag: 'div', id: 'quote-card', styles: { width: '900px', padding: '24px' }, children: [{ tag: 'p', text: 'Great.' }] },
+              },
+            },
+          ],
+        },
+        ctx,
+      );
+      expect(result.isError).toBeUndefined();
+      const data = JSON.parse((result.content[0] as any).text);
+      // The fragment's own nodes count as touched (node_ids), and a
+      // structural write can only break at phone width → all viewports.
+      expect(data.results[0].node_ids).toContain('quote-card');
+      expect(data.audit.viewports.map((v: { id: string }) => v.id)).toEqual(['desktop', 'tablet', 'mobile']);
+      expect(data.audit.viewports.find((v: { id: string }) => v.id === 'mobile').width).toBe(DEFAULT_MOBILE.designWidth);
+    } finally {
+      projectFS.loadSnapshot(preTest);
+    }
+  });
+
+  it('batchWritesLayout: structure ops and sizing/stacking style writes trigger every viewport; colour-only writes do not', () => {
+    const op = (tool: string, args: Record<string, unknown> = {}) => ({ tool, args });
+    const style = (styles: Record<string, string>) => op('set_styles', { node_id: 'x', styles });
+    // Structure.
+    for (const tool of ['insert_fragment', 'add_node', 'add_canvas_node', 'insert_section', 'duplicate_node', 'set_layout', 'set_size']) {
+      expect(batchWritesLayout([op(tool, { node_id: 'x' })])).toBe(true);
+    }
+    // Sizing / stacking styles.
+    for (const key of ['width', 'maxWidth', 'minWidth', 'gridTemplateColumns', 'flexDirection', 'flexWrap', 'padding', 'paddingLeft', 'gap', 'columnGap', 'fontSize']) {
+      expect(batchWritesLayout([style({ [key]: '10px' })]), key).toBe(true);
+    }
+    // Everything else stays on the interacting viewport.
+    expect(batchWritesLayout([style({ color: 'red', backgroundColor: '#fff', borderRadius: '8px' })])).toBe(false);
+    expect(batchWritesLayout([op('set_typography', { node_id: 'x', textAlign: 'center' })])).toBe(false);
+    expect(batchWritesLayout([op('set_text', { node_id: 'x', text: 'hi' })])).toBe(false);
+    expect(batchWritesLayout([])).toBe(false);
   });
 
   it('the unavailable audit (nothing touched) still carries an empty viewports list', async () => {

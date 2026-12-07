@@ -461,50 +461,122 @@ describe('projectTokens', () => {
 });
 
 describe('formatDesignTokens', () => {
-  it('groups tokens by category with the usage directive, in priority order', () => {
+  const h1 = (suffix: string, value: string): PresetToken => ({ name: `typo-h1-${suffix}`, value, category: 'typography' });
+
+  it('sums up each kind of token on one line, in priority order, with the usage directive', () => {
     const tokens: PresetToken[] = [
       { name: 'space-gap', value: '24px', category: 'spacing' },
-      { name: 'color-brand', value: '#6366f1', category: 'color' },
-      { name: 'typo-heading-size', value: '56px', category: 'typography' },
+      { name: 'shadow-card', value: '0 1px 3px rgba(0,0,0,0.06)', category: 'shadow' },
+      { name: 'color-brand', value: '#4f46e5', category: 'color' },
+      { name: 'container-max-main', value: '1360px', category: 'other' },
+      { name: 'radius-main', value: '16px', category: 'radius' },
     ];
 
     const text = formatDesignTokens(tokens);
 
     expect(text).toMatch(/^## Design tokens — use these before inventing values\n/);
     expect(text).toContain('Prefer these tokens over hard-coded values for colors, spacing, radii and type scales.');
-    expect(text).toContain('colors: color-brand → #6366f1');
-    expect(text).toContain('spacing: space-gap → 24px');
-    expect(text).toContain('typography: typo-heading-size → 56px');
-    // colors and spacing come first regardless of input order
-    expect(text.indexOf('colors:')).toBeLessThan(text.indexOf('spacing:'));
-    expect(text.indexOf('spacing:')).toBeLessThan(text.indexOf('typography:'));
+    expect(text).toContain('Colors: color-brand #4f46e5');
+    expect(text).toContain('Spacing & Radius: space-gap 24px, radius-main 16px');
+    expect(text).toContain('Shadows: shadow-card 0 1px 3px rgba(0,0,0,0.06)');
+    expect(text).toContain('Other: container-max-main 1360px');
+    // colors first, then typography, spacing, and the rest last — regardless of input order
+    expect(text.indexOf('Colors:')).toBeLessThan(text.indexOf('Spacing & Radius:'));
+    expect(text.indexOf('Spacing & Radius:')).toBeLessThan(text.indexOf('Shadows:'));
+    expect(text.indexOf('Shadows:')).toBeLessThan(text.indexOf('Other:'));
+    expect(text).not.toContain('Typography:');
   });
 
-  it('omits categories with no tokens and returns "" for none', () => {
-    const text = formatDesignTokens([{ name: 'color-brand', value: '#6366f1', category: 'color' }]);
-    expect(text).toContain('colors:');
-    expect(text).not.toContain('spacing:');
+  it('adds the dark value to the colors that differ in dark mode', () => {
+    const text = formatDesignTokens(
+      [
+        { name: 'color-brand', value: '#4f46e5', category: 'color' },
+        { name: 'color-text', value: '#18181b', category: 'color' },
+      ],
+      undefined,
+      new Map([['color-brand', '#818cf8'], ['color-text', '#18181b'], ['color-ghost', '#000000']]),
+    );
+    expect(text).toContain('color-brand #4f46e5 (dark #818cf8)');
+    // same value in both modes, or no dark value: nothing to say
+    expect(text).toMatch(/color-text #18181b$/);
+    expect(text).not.toContain('color-ghost');
+    expect(formatDesignTokens([{ name: 'color-brand', value: '#4f46e5', category: 'color' }])).not.toContain('(dark');
+  });
+
+  it('collapses each typography preset into one line with its three size levels', () => {
+    const tokens: PresetToken[] = [
+      h1('size', '76px'), h1('size-md', '60px'), h1('size-sm', '44px'),
+      h1('line-height', '1.05'), h1('line-height-md', '1.05'), h1('line-height-sm', '1.05'),
+      h1('spacing', '-0.03em'), h1('spacing-md', '-0.03em'), h1('spacing-sm', '-0.03em'),
+      h1('font', "'Inter', sans-serif"), h1('weight', '600'), h1('color', 'var(--color-text)'),
+      h1('tag', 'h1'), h1('min-default', '1200'), h1('min-md', '810'),
+      { name: 'typo-label-size', value: '12px', category: 'typography' },
+      { name: 'typo-studio-display-fontSize', value: '12vw', category: 'typography' },
+    ];
+
+    const text = formatDesignTokens(tokens);
+
+    expect(text).toContain('Typography: h1 (76px / md 60px / sm 44px, Inter 600, lh 1.05)');
+    // a preset without tablet/mobile levels shows its base size alone
+    expect(text).toContain('label (12px)');
+    // a token that belongs to no preset family is still listed
+    expect(text).toContain('typo-studio-display-fontSize 12vw');
+    expect(text).not.toContain('typo-h1-transform');
+  });
+
+  it('collapses spacing presets with their tablet and mobile levels', () => {
+    const tokens: PresetToken[] = [
+      { name: 'space-section-medium', value: '112px', category: 'spacing' },
+      { name: 'space-section-medium-md', value: '88px', category: 'spacing' },
+      { name: 'space-section-medium-sm', value: '64px', category: 'spacing' },
+      { name: 'space-gap', value: '24px', category: 'spacing' },
+      { name: 'margin-page-sm', value: '16px', category: 'margin' },
+      { name: 'radius-pill', value: '9999px', category: 'radius' },
+    ];
+    const text = formatDesignTokens(tokens);
+    expect(text).toContain('space-section-medium (112px / md 88px / sm 64px)');
+    expect(text).toContain('space-gap 24px');
+    // a level whose base token is missing is listed on its own
+    expect(text).toContain('margin-page-sm 16px');
+    expect(text).toContain('radius-pill 9999px');
+  });
+
+  it('omits groups with no tokens and returns "" for none', () => {
+    const text = formatDesignTokens([{ name: 'color-brand', value: '#4f46e5', category: 'color' }]);
+    expect(text).toContain('Colors:');
+    expect(text).not.toContain('Spacing & Radius:');
     expect(formatDesignTokens([])).toBe('');
   });
 
-  it('caps whole categories first — colors and spacing survive, later ones are cut with a hint', () => {
+  it('caps by characters — the other group goes first, the design-critical groups last, with a hint', () => {
     const tokens: PresetToken[] = [
-      ...Array.from({ length: 30 }, (_, i) => ({ name: `color-x${i}`, value: '#000000', category: 'color' as const })),
-      ...Array.from({ length: 3 }, (_, i) => ({ name: `space-x${i}`, value: '8px', category: 'spacing' as const })),
-      ...Array.from({ length: 12 }, (_, i) => ({ name: `typo-x${i}`, value: '16px', category: 'typography' as const })),
+      ...Array.from({ length: 6 }, (_, i) => ({ name: `color-x${i}`, value: '#000000', category: 'color' as const })),
+      ...Array.from({ length: 6 }, (_, i) => ({ name: `space-x${i}`, value: '8px', category: 'spacing' as const })),
+      ...Array.from({ length: 12 }, (_, i) => ({ name: `typo-x${i}-size`, value: '16px', category: 'typography' as const })),
+      ...Array.from({ length: 6 }, (_, i) => ({ name: `misc-x${i}`, value: 'y', category: 'other' as const })),
     ];
 
-    const text = formatDesignTokens(tokens, 40);
-    expect(text).toContain('color-x29 → #000000');
-    expect(text).toContain('space-x2 → 8px');
-    expect(text).toContain('typo-x6 → 16px');
-    expect(text).not.toContain('typo-x7');
-    expect(text).toContain('…(truncated, call get_design_tokens for the full list)');
-
-    // uncapped: everything is back, no hint
     const full = formatDesignTokens(tokens);
-    expect(full).toContain('typo-x11 → 16px');
-    expect(full).not.toContain('(truncated');
+    expect(full).toContain('misc-x5 y');
+    expect(full).toContain('x11 (16px)');
+    expect(full).not.toContain('not shown');
+
+    // Room for the design-critical groups plus the truncation note (≈70 chars), but not for
+    // a single "other" item next to it — so the whole group goes and nothing else does.
+    const coreOnly = formatDesignTokens(tokens.filter((t) => t.category !== 'other'));
+    const withoutOther = formatDesignTokens(tokens, coreOnly.length + 70);
+    expect(withoutOther).toContain('color-x5 #000000');
+    expect(withoutOther).toContain('space-x5 8px');
+    expect(withoutOther).not.toContain('misc-x');
+    expect(withoutOther).toContain('…(6 more tokens not shown — call get_design_tokens for the full list)');
+
+    // A tight budget keeps at least one item of every design-critical group.
+    const tight = formatDesignTokens(tokens, 420);
+    expect(tight.length).toBeLessThanOrEqual(520);
+    expect(tight).toContain('Colors: color-x0 #000000');
+    expect(tight).toContain('Typography: x0 (16px)');
+    expect(tight).toContain('Spacing & Radius: space-x0 8px');
+    expect(tight).toContain('not shown');
   });
 });
 
@@ -518,8 +590,8 @@ describe('get_design_tokens', () => {
 
     const result = await getDesignTokensTool.execute({}, toolCtx);
     expect(result.isError).toBeUndefined();
-    expect((result.content[0] as any).text).toContain('colors: color-brand → #6366f1, color-text → #111111');
-    expect((result.content[0] as any).text).toContain('spacing: space-gap → 24px');
+    expect((result.content[0] as any).text).toContain('Colors: color-brand #6366f1, color-text #111111');
+    expect((result.content[0] as any).text).toContain('Spacing & Radius: space-gap 24px');
     expect((result.content[0] as any).text).toContain('## Design tokens — use these before inventing values');
   });
 
@@ -716,6 +788,132 @@ describe('rendered-layout observation tools (with a fake cache bridge)', () => {
     const data = JSON.parse((result.content[0] as any).text);
     expect(data.status).toBe('pending');
     expect(data.reason).toContain('No rects cached');
+  });
+
+  // ── Multi-viewport default (Phase 2) ─────────────────────────────────────
+  //
+  // Without a `viewport` argument audit_design covers EVERY viewport of the
+  // page: a finding that only exists at phone width is reported, prefixed
+  // with its breakpoint. An explicit viewport keeps the single-viewport result.
+
+  /** The 4-node PAGE_CODE measured clean at desktop and tablet, with `card-b`
+   *  pouring off the 375px mobile tile. */
+  function measureAllViewports(opts: { skipTablet?: boolean } = {}): void {
+    bridge.rect('hero', { left: 0, top: 0, width: 1440, height: 900 }, {}, 'desktop');
+    bridge.rect('card-a', { left: 0, top: 0, width: 200, height: 100 }, {}, 'desktop');
+    bridge.rect('card-a-text', { left: 0, top: 0, width: 100, height: 20 }, {}, 'desktop');
+    bridge.rect('card-b', { left: 0, top: 120, width: 200, height: 100 }, {}, 'desktop');
+    if (!opts.skipTablet) {
+      bridge.rect('hero', { left: 0, top: 0, width: 768, height: 900 }, {}, 'tablet');
+      bridge.rect('card-a', { left: 0, top: 0, width: 200, height: 100 }, {}, 'tablet');
+      bridge.rect('card-a-text', { left: 0, top: 0, width: 100, height: 20 }, {}, 'tablet');
+      bridge.rect('card-b', { left: 0, top: 120, width: 200, height: 100 }, {}, 'tablet');
+    }
+    bridge.rect('hero', { left: 0, top: 0, width: 375, height: 900 }, {}, 'mobile');
+    bridge.rect('card-a', { left: 0, top: 0, width: 200, height: 100 }, {}, 'mobile');
+    bridge.rect('card-a-text', { left: 0, top: 0, width: 100, height: 20 }, {}, 'mobile');
+    bridge.rect('card-b', { left: 0, top: 120, width: 500, height: 100 }, {}, 'mobile');
+  }
+
+  it('audit_design without a viewport reports a finding at mobile width that does not exist at desktop', async () => {
+    measureAllViewports();
+
+    const result = await auditDesignTool.execute({}, toolCtx);
+    const data = JSON.parse((result.content[0] as any).text);
+
+    // One pass per viewport, the interacting viewport first, at the DRAWN width.
+    expect(data.viewports.map((v: { viewport: string }) => v.viewport)).toEqual(['desktop', 'tablet', 'mobile']);
+    expect(data.viewports.map((v: { viewport_width: number }) => v.viewport_width)).toEqual([1440, 768, 375]);
+    expect(data.viewports.map((v: { status: string }) => v.status)).toEqual(['ready', 'ready', 'ready']);
+    expect(data.status).toBe('ready');
+    expect(data.viewport).toBe('desktop');
+    expect(data.viewport_width).toBe(1440);
+    expect(data.summary).toContain('Audited 3 viewports (desktop 1440px, tablet 768px, mobile 375px)');
+
+    // Desktop and tablet are clean; the finding exists only on mobile.
+    expect(data.viewports[0].violations).toEqual([]);
+    expect(data.viewports[1].violations).toEqual([]);
+    expect(data.viewports[2].violations.some((v: string) => v.startsWith('SECTION_DEPASSE_VIEWPORT: card-b extends right by 125px'))).toBe(true);
+    expect(data.violations.some((v: string) => v.startsWith('[mobile 375px] SECTION_DEPASSE_VIEWPORT: card-b extends right by 125px'))).toBe(true);
+    expect(data.violations.some((v: string) => v.startsWith('[mobile 375px] OVERFLOW: card-b extends 125px beyond parent hero'))).toBe(true);
+    expect(data.violations.every((v: string) => v.startsWith('[mobile 375px] '))).toBe(true);
+
+    // Nothing in the page overrides card-b at 375px → the hint names the fix.
+    const overflow = data.violations.find((v: string) => v.includes('OVERFLOW'));
+    expect(overflow).toContain('Responsive coverage: no override applies to node "card-b" at mobile 375px');
+    expect(overflow).toContain('set_styles (node_id: "card-b", viewport: 375');
+
+    // The aggregate mirrors the primary viewport's measurement envelope.
+    expect(data.viewport_rect).toEqual({ x: 0, y: 0, width: 1440, height: 900 });
+    expect(data.coverage).toEqual({ withRect: 12, total: 12 });
+    expect(data.checked).toBe(12);
+  });
+
+  it('audit_design with an explicit viewport keeps the single-viewport result — no viewports list, no prefix, no hint', async () => {
+    measureAllViewports();
+
+    const result = await auditDesignTool.execute({ viewport: 'mobile' }, toolCtx);
+    const data = JSON.parse((result.content[0] as any).text);
+
+    expect(data.viewport).toBe('mobile');
+    expect(data.viewport_width).toBe(375);
+    expect(data.status).toBe('ready');
+    expect(data.violations).toEqual([
+      'OVERFLOW: card-b extends 125px beyond parent hero',
+      'SECTION_DEPASSE_VIEWPORT: card-b extends right by 125px — tile 375×900px (rule is informational; deliberate overflows — deco, marquee, pinned floats — are fine)',
+    ]);
+    expect(data.summary).toBe('2 violations found.');
+    expect(data.viewports).toBeUndefined();
+    expect(data.violations_dropped).toBeUndefined();
+  });
+
+  it('audit_design names a viewport that is still rendering without hiding the findings of the others', async () => {
+    // Tablet has no cached rects.
+    measureAllViewports({ skipTablet: true });
+
+    const result = await auditDesignTool.execute({}, toolCtx);
+    const data = JSON.parse((result.content[0] as any).text);
+
+    expect(data.viewports.map((v: { status: string; viewport: string }) => [v.viewport, v.status])).toEqual([
+      ['desktop', 'ready'],
+      ['tablet', 'pending'],
+      ['mobile', 'ready'],
+    ]);
+    expect(data.status).toBe('pending');
+    expect(data.reason).toContain('Not every viewport is ready: tablet 768px pending');
+    expect(data.violations.some((v: string) => v.startsWith('[mobile 375px] SECTION_DEPASSE_VIEWPORT'))).toBe(true);
+  });
+
+  it('lists an identical finding once on the primary viewport, and prefixes (and hints) it on the narrower ones', async () => {
+    // card-b hangs 80px below its parent at every width — the same overflow
+    // whoever the tile is — and leaves each tile's bottom edge.
+    for (const vp of ['desktop', 'tablet', 'mobile']) {
+      bridge.rect('hero', { left: 0, top: 0, width: vp === 'desktop' ? 1440 : vp === 'tablet' ? 768 : 375, height: 900 }, {}, vp);
+      bridge.rect('card-a', { left: 0, top: 0, width: 200, height: 100 }, {}, vp);
+      bridge.rect('card-a-text', { left: 0, top: 0, width: 100, height: 20 }, {}, vp);
+      bridge.rect('card-b', { left: 0, top: 880, width: 200, height: 100 }, {}, vp);
+    }
+
+    const result = await auditDesignTool.execute({}, toolCtx);
+    const data = JSON.parse((result.content[0] as any).text);
+
+    // The overflow is the same at every width, but the two narrower
+    // viewports add the breakpoint-specific coverage hint: the primary's
+    // line reads verbatim, the others are prefixed + hinted (not folded into
+    // it — they name different breakpoints to fix).
+    const overflow = data.violations.filter((v: string) => v.includes('OVERFLOW'));
+    expect(overflow).toHaveLength(3);
+    expect(overflow[0]).toBe('OVERFLOW: card-b extends 80px beyond parent hero');
+    expect(overflow[1]).toMatch(/^\[tablet 768px\] OVERFLOW: card-b extends 80px beyond parent hero — Responsive coverage: no override applies to node "card-b" at tablet 768px/);
+    expect(overflow[2]).toMatch(/^\[mobile 375px\] OVERFLOW: card-b extends 80px beyond parent hero — Responsive coverage: /);
+    // The viewport-tile finding names its tile width, so it differs per
+    // viewport: verbatim on the primary, prefixed on the other two.
+    const section = data.violations.filter((v: string) => v.includes('SECTION_DEPASSE_VIEWPORT'));
+    expect(section).toHaveLength(3);
+    expect(section[0]).toMatch(/^SECTION_DEPASSE_VIEWPORT: card-b extends bottom by 80px — tile 1440×900px/);
+    expect(section[1]).toMatch(/^\[tablet 768px\] SECTION_DEPASSE_VIEWPORT: card-b extends bottom by 80px — tile 768×900px/);
+    expect(section[2]).toMatch(/^\[mobile 375px\] SECTION_DEPASSE_VIEWPORT: card-b extends bottom by 80px — tile 375×900px/);
+    expect(data.viewports.map((v: { violations: string[] }) => v.violations.length)).toEqual([2, 2, 2]);
   });
 });
 
