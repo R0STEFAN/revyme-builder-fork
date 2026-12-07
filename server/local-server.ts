@@ -3,6 +3,7 @@ import path from 'node:path';
 import { spawn, exec, execSync, type ChildProcess } from 'node:child_process';
 import sharp from 'sharp';
 import { getDataDirs, getProject, readUploadsMeta } from './storage';
+import { getProjectDir, isFolderProject, readFolderUploadsMeta } from './folder-storage';
 import { writeJsonAtomicSync } from './fs-atomic';
 import { OPTIMIZE_IMAGES_SCRIPT, IMAGE_UTILS_TS } from '../src/shared/image-export-constants';
 import { ensureLinkResetInCss } from '../src/shared/link-reset';
@@ -721,9 +722,42 @@ export class LocalServerManager {
 
   syncUploadFiles(targetDir: string, projectId?: string, files?: Record<string, string>): void {
     const uploadsDir = getDataDirs().uploadsDir;
-    if (!uploadsDir || !fs.existsSync(uploadsDir)) return;
-
     const safeProjectId = projectId ? sanitizeId(projectId) : '';
+    const folderProject = Boolean(safeProjectId && isFolderProject(safeProjectId));
+    const projectDir = folderProject ? getProjectDir(safeProjectId) : null;
+    const folderUploadsDir = projectDir ? path.join(projectDir, 'public', 'uploads') : null;
+
+    const sourceFiles = new Map<string, string>();
+    const isTmpFile = (name: string) => /\.tmp\.\d+\.[0-9a-f-]+$/i.test(name);
+
+    // 1. Legacy global uploads (fallback source)
+    if (uploadsDir && fs.existsSync(uploadsDir)) {
+      for (const entry of fs.readdirSync(uploadsDir, { withFileTypes: true })) {
+        if (entry.isFile() && !isTmpFile(entry.name)) {
+          sourceFiles.set(entry.name, path.join(uploadsDir, entry.name));
+        }
+      }
+    }
+
+    // 2. Folder project public/uploads (priority source)
+    if (folderUploadsDir && fs.existsSync(folderUploadsDir)) {
+      for (const entry of fs.readdirSync(folderUploadsDir, { withFileTypes: true })) {
+        if (entry.isFile() && !isTmpFile(entry.name)) {
+          sourceFiles.set(entry.name, path.join(folderUploadsDir, entry.name));
+        }
+      }
+    }
+
+    const publicDir = path.join(targetDir, 'public');
+    const publicApiDir = path.join(publicDir, 'api');
+    const targets = [
+      path.join(publicApiDir, 'uploads'),
+      path.join(publicDir, 'uploads'),
+    ];
+    if (sourceFiles.size === 0 && !targets.some((dir) => fs.existsSync(dir))) {
+      return;
+    }
+
     let resolvedFiles = files;
     if (!resolvedFiles && safeProjectId) {
       try {
@@ -734,8 +768,7 @@ export class LocalServerManager {
       }
     }
 
-    const allEntries = fs.readdirSync(uploadsDir, { withFileTypes: true });
-    const allFiles = allEntries.filter((e) => e.isFile()).map((e) => e.name);
+    const allFiles = Array.from(sourceFiles.keys());
 
     let allowedUploads: Set<string>;
     const allowedBaseNames = new Set<string>();
@@ -747,9 +780,16 @@ export class LocalServerManager {
       const referenced = resolvedFiles ? extractReferencedUploads(resolvedFiles, allFiles) : new Set<string>();
       let meta: Record<string, any> = {};
       try {
-        meta = readUploadsMeta();
+        meta = { ...readUploadsMeta() };
       } catch {
         meta = {};
+      }
+      if (folderProject && projectDir) {
+        try {
+          meta = { ...meta, ...readFolderUploadsMeta(projectDir, safeProjectId) };
+        } catch {
+          // ignore
+        }
       }
 
       for (const file of allFiles) {
@@ -780,16 +820,9 @@ export class LocalServerManager {
       allowedBaseNames.add(ext ? path.basename(filename, ext) : filename);
     }
 
-    const publicDir = path.join(targetDir, 'public');
-    const publicApiDir = path.join(publicDir, 'api');
     if (!fs.existsSync(publicApiDir)) {
       fs.mkdirSync(publicApiDir, { recursive: true });
     }
-
-    const targets = [
-      path.join(publicApiDir, 'uploads'),
-      path.join(publicDir, 'uploads'),
-    ];
 
     const responsiveVariantRe = /^(.+)-(\d+)w\.webp$/;
 
@@ -840,7 +873,8 @@ export class LocalServerManager {
 
         // 2. Copy allowed files into targetPath
         for (const file of allowedUploads) {
-          const srcFile = path.join(uploadsDir, file);
+          const srcFile = sourceFiles.get(file);
+          if (!srcFile) continue;
           const destFile = path.join(targetPath, file);
           try {
             if (!fs.existsSync(destFile) || fs.statSync(srcFile).mtimeMs > fs.statSync(destFile).mtimeMs) {

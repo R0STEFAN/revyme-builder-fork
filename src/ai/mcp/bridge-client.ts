@@ -36,7 +36,7 @@ import { projectVersionAtom } from '@/code/project/project-fs';
 import { triggerAutosave, flushSaveNow, cancelPendingAutosave, registerSnapshotReinitializer } from '@/backend/autosave';
 import { saveStatusAtom, saveConflictAtom } from '@/backend/save-store';
 import { getBaseRevision, setLoadedRevision } from '@/backend/save-revision';
-import { markLocalProjectSynced, clearPendingRecoverySnapshot } from '@/backend/local-backend';
+import { markLocalProjectSynced, clearPendingRecoverySnapshot, invalidateLocalProjectSyncCache } from '@/backend/local-backend';
 import type { ProjectData } from '@/backend/types';
 import { backend } from '@/backend';
 import { getProjectId } from '@/backend/project-id';
@@ -291,6 +291,7 @@ export const bridgeHandlers: Record<string, BridgeHandler> = {
       // was not applied, keep this tab based on the revision of its still-live
       // ProjectFS so the next save cannot silently overwrite newer server work.
       setLoadedRevision(originalBaseRevision);
+      invalidateLocalProjectSyncCache(projectId);
       schedulePendingSnapshotReconcile(projectId, params.revision);
       return {
         applied: false,
@@ -305,6 +306,7 @@ export const bridgeHandlers: Record<string, BridgeHandler> = {
     const loadedRevision = getBaseRevision();
     if (loadedRevision !== null && loadedRevision < params.revision) {
       setLoadedRevision(originalBaseRevision);
+      invalidateLocalProjectSyncCache(projectId);
       schedulePendingSnapshotReconcile(projectId, params.revision);
       return { applied: false, reason: 'SNAPSHOT_BEHIND_COMMIT', loadedRevision };
     }

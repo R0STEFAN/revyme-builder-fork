@@ -1,11 +1,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { EventEmitter } from 'node:events';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { selfHostApiPlugin } from './api-plugin';
 import { LocalServerManager, type LocalServerStatus } from './local-server';
-import { saveUploadExact } from './storage';
+import { getProject, saveProject, saveUpload, saveUploadExact } from './storage';
+import { getProjectDir } from './folder-storage';
 
 function createMockManager(overrides: Partial<Record<keyof LocalServerManager, any>> = {}) {
   const defaultStatus: LocalServerStatus = {
@@ -1044,6 +1046,225 @@ describe('selfHostApiPlugin - Local Server REST API', () => {
       expect(res.body.success).toBe(true);
       expect(Array.isArray(res.body.deleted)).toBe(true);
       expect(Array.isArray(res.body.failed)).toBe(true);
+    });
+  });
+
+  describe('PATCH /api/projects/:id/files, tightened routes, expectedBranch, and project uploads', () => {
+    it('applies incremental file delta saves via PATCH /api/projects/:id/files without echoing files', async () => {
+      const created = await dispatch({
+        method: 'POST',
+        url: '/api/projects',
+        body: {
+          id: 'proj-patch-delta',
+          name: 'Delta Site',
+          data: {
+            format: 'revyme-v1',
+            files: {
+              'app/page.client.tsx': 'export default () => <div>v1</div>;',
+              'components/RemoveMe.tsx': 'export const RemoveMe = () => <span />;',
+            },
+          },
+        },
+      });
+      expect(created.status).toBe(201);
+      const rev1 = created.body.revision;
+
+      const patchRes = await dispatch({
+        method: 'PATCH',
+        url: '/api/projects/proj-patch-delta/files',
+        body: {
+          upsert: {
+            'app/page.client.tsx': 'export default () => <div>v2</div>;',
+            'components/Added.tsx': 'export const Added = () => <div />;',
+          },
+          remove: ['components/RemoveMe.tsx'],
+          baseRevision: rev1,
+          expectedBranch: 'main',
+          name: 'Delta Site Updated',
+          source: 'manual',
+          label: 'Delta save',
+        },
+      });
+
+      expect(patchRes.status).toBe(200);
+      expect(patchRes.body.success).toBe(true);
+      expect(patchRes.body.project).toEqual({
+        id: 'proj-patch-delta',
+        name: 'Delta Site Updated',
+        revision: rev1 + 1,
+        updatedAt: expect.any(Number),
+        fileCount: 2,
+        folderId: null,
+        previewImage: null,
+        activeBranchId: 'main',
+      });
+      expect(patchRes.body.project.data).toBeUndefined();
+
+      const stored = getProject('proj-patch-delta');
+      expect(stored?.data?.files['app/page.client.tsx']).toBe('export default () => <div>v2</div>;');
+      expect(stored?.data?.files['components/Added.tsx']).toBe('export const Added = () => <div />;');
+      expect(stored?.data?.files['components/RemoveMe.tsx']).toBeUndefined();
+    });
+
+    it('returns 409 REVISION_CONFLICT on PATCH with stale baseRevision', async () => {
+      saveProject(
+        'proj-patch-conflict',
+        { format: 'revyme-v1', files: { 'app/page.tsx': 'v1' } },
+        'Conflict Site',
+        testDataDir
+      );
+
+      const res = await dispatch({
+        method: 'PATCH',
+        url: '/api/projects/proj-patch-conflict/files',
+        body: {
+          upsert: { 'app/page.tsx': 'v2' },
+          baseRevision: 999,
+        },
+      });
+
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe('REVISION_CONFLICT');
+      expect(res.body.currentRevision).toBe(2);
+    });
+
+    it('returns 409 BRANCH_MISMATCH on PATCH and PUT when expectedBranch differs from git HEAD', async () => {
+      saveProject(
+        'proj-branch-mismatch',
+        { format: 'revyme-v1', files: { 'app/page.tsx': 'v1' } },
+        'Branch Site',
+        testDataDir
+      );
+      const projectDir = getProjectDir('proj-branch-mismatch', testDataDir);
+      execFileSync('git', ['init', '-b', 'feature-ui'], { cwd: projectDir, stdio: 'ignore' });
+
+      const patchRes = await dispatch({
+        method: 'PATCH',
+        url: '/api/projects/proj-branch-mismatch/files',
+        body: {
+          upsert: { 'app/page.tsx': 'v2' },
+          baseRevision: 2,
+          expectedBranch: 'main',
+        },
+      });
+      expect(patchRes.status).toBe(409);
+      expect(patchRes.body.code).toBe('BRANCH_MISMATCH');
+      expect(patchRes.body.currentBranch).toBe('feature-ui');
+
+      const putRes = await dispatch({
+        method: 'PUT',
+        url: '/api/projects/proj-branch-mismatch',
+        body: {
+          data: { format: 'revyme-v1', files: { 'app/page.tsx': 'v2' } },
+          baseRevision: 2,
+          expectedBranch: 'main',
+        },
+      });
+      expect(putRes.status).toBe(409);
+      expect(putRes.body.code).toBe('BRANCH_MISMATCH');
+    });
+
+    it('returns 400 PROJECT_NOT_FOLDER for legacy .json projects and 404 for missing projects on PATCH', async () => {
+      saveProject(
+        'proj-legacy-json',
+        { format: 'revyme-v1', files: { 'app/page.tsx': 'legacy' } },
+        'Legacy Site',
+        testDataDir,
+        null,
+        null,
+        null,
+        { storageMode: 'legacy' }
+      );
+
+      const legacyRes = await dispatch({
+        method: 'PATCH',
+        url: '/api/projects/proj-legacy-json/files',
+        body: { upsert: { 'app/page.tsx': 'updated' } },
+      });
+      expect(legacyRes.status).toBe(400);
+      expect(legacyRes.body.code).toBe('PROJECT_NOT_FOLDER');
+
+      const missingRes = await dispatch({
+        method: 'PATCH',
+        url: '/api/projects/does-not-exist/files',
+        body: { upsert: { 'app/page.tsx': 'updated' } },
+      });
+      expect(missingRes.status).toBe(404);
+    });
+
+    it('does not swallow /api/projects/:id/git/* sub-routes via projectRouteMatch', async () => {
+      saveProject(
+        'proj-git-route',
+        { format: 'revyme-v1', files: { 'app/page.tsx': 'v1' } },
+        'Git Route Site',
+        testDataDir
+      );
+
+      const res = await dispatch({
+        method: 'GET',
+        url: '/api/projects/proj-git-route/git/status',
+      });
+      expect(res.passedThrough).toBe(true);
+    });
+
+    it('passes ?projectId= to upload and thumbnail routes for folder-scoped assets', async () => {
+      saveProject(
+        'proj-upload-query',
+        { format: 'revyme-v1', files: { 'app/page.tsx': 'v1' } },
+        'Upload Query Site',
+        testDataDir
+      );
+      const sharp = (await import('sharp')).default;
+      const imgBuf = await sharp({
+        create: { width: 64, height: 64, channels: 3, background: { r: 20, g: 120, b: 220 } },
+      }).png().toBuffer();
+
+      const uploaded = saveUpload('hero-query.png', imgBuf, testDataDir, 'proj-upload-query');
+      // Verify file lives inside folder project's public/uploads and NOT global uploads/
+      expect(fs.existsSync(path.join(testDataDir, 'uploads', uploaded.filename))).toBe(false);
+
+      const fileRes = await dispatch({
+        method: 'GET',
+        url: `/api/uploads/${uploaded.filename}?projectId=proj-upload-query`,
+      });
+      expect(fileRes.status).toBe(200);
+      expect(fileRes.headers['content-type']).toBe('image/png');
+
+      const thumbRes = await dispatch({
+        method: 'GET',
+        url: `/api/uploads/thumb/${uploaded.filename}?projectId=proj-upload-query`,
+      });
+      expect(thumbRes.status).toBe(200);
+      expect(thumbRes.headers['content-type']).toBe('image/webp');
+    });
+
+    it('unwatches folder projects before DELETE and batch-delete when watcher is enabled', async () => {
+      const watchedPlugin = selfHostApiPlugin({
+        manager: mockManager,
+        autoStartMcpHttp: false,
+        enableWatcher: true,
+      } as any);
+      const watchedDispatch = createDispatcher(watchedPlugin);
+
+      saveProject('proj-watch-del-1', { format: 'revyme-v1', files: { 'app/page.tsx': 'v1' } }, 'Del 1', testDataDir);
+      saveProject('proj-watch-del-2', { format: 'revyme-v1', files: { 'app/page.tsx': 'v1' } }, 'Del 2', testDataDir);
+
+      // Trigger GET to start watching both folder projects
+      expect((await watchedDispatch({ method: 'GET', url: '/api/projects/proj-watch-del-1' })).status).toBe(200);
+      expect((await watchedDispatch({ method: 'GET', url: '/api/projects/proj-watch-del-2' })).status).toBe(200);
+
+      const del1 = await watchedDispatch({ method: 'DELETE', url: '/api/projects/proj-watch-del-1' });
+      expect(del1.status).toBe(200);
+      expect(fs.existsSync(getProjectDir('proj-watch-del-1', testDataDir))).toBe(false);
+
+      const del2 = await watchedDispatch({
+        method: 'POST',
+        url: '/api/projects/batch-delete',
+        body: { ids: ['proj-watch-del-2'] },
+      });
+      expect(del2.status).toBe(200);
+      expect(del2.body.deleted).toEqual(['proj-watch-del-2']);
+      expect(fs.existsSync(getProjectDir('proj-watch-del-2', testDataDir))).toBe(false);
     });
   });
 });

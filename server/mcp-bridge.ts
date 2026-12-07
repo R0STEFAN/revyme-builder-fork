@@ -513,6 +513,30 @@ export class McpBridge {
     }));
   }
 
+  /**
+   * Best-effort broadcast of `projectSnapshotChanged` to any connected canvas tabs
+   * for `params.projectId`. Returns `[]` without throwing when no tabs are attached.
+   */
+  public async notifyProjectSnapshotChanged(
+    params: {
+      projectId: string;
+      branchId?: string;
+      baseRevision: number;
+      revision: number;
+      changedFiles?: string[];
+    },
+    timeoutMs = 2500,
+  ): Promise<Array<{ ok: true; result: any } | { ok: false; error: string }>> {
+    const hasConnectedClient = Array.from(this.sseClients).some((client) => {
+      const meta = this.clientMeta.get(client);
+      return meta?.role !== 'dashboard' && (!params.projectId || meta?.websiteId === params.projectId);
+    });
+    if (!hasConnectedClient) {
+      return [];
+    }
+    return this.sendToEditors('projectSnapshotChanged', params, timeoutMs);
+  }
+
   private async sendRevisionMatchedObservationToEditor(
     method: string,
     params: any,
@@ -728,7 +752,7 @@ export class McpBridge {
       const origin = req.headers?.origin || '*';
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
 
       if (method === 'OPTIONS') {

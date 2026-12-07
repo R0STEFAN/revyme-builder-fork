@@ -16,6 +16,57 @@ const BASE_REVISION_FIELD = '__revymeBaseRevision';
 const observedRevisions = new Map<string, number>();
 const PROJECT_GET_TIMEOUT_MS = 5_000;
 
+interface SyncedEnvelopeMeta {
+  format: string;
+  branchesJson: string;
+  settingsJson: string;
+  mainBranchId?: string;
+  activeBranchId?: string;
+  serverRevision: number;
+}
+
+const lastSyncedFilesByProject = new Map<string, Map<string, string>>();
+const lastSyncedMetaByProject = new Map<string, SyncedEnvelopeMeta>();
+
+/** Clear cached file-delta baseline for `id` so the next save sends a full snapshot. */
+export function invalidateLocalProjectSyncCache(id: string): void {
+  lastSyncedFilesByProject.delete(id);
+  lastSyncedMetaByProject.delete(id);
+}
+
+function recordSyncedProjectSnapshot(id: string, data: ProjectData, revision: number | null): void {
+  if (revision === null || !data?.files) {
+    invalidateLocalProjectSyncCache(id);
+    return;
+  }
+  lastSyncedFilesByProject.set(id, new Map(Object.entries(data.files)));
+  lastSyncedMetaByProject.set(id, {
+    format: data.format,
+    branchesJson: JSON.stringify(data.branches ?? null),
+    settingsJson: JSON.stringify(data.settings ?? null),
+    mainBranchId: data.mainBranchId,
+    activeBranchId: data.activeBranchId,
+    serverRevision: revision,
+  });
+}
+
+function buildConflictError(conflictData: any, fallbackMessage: string): Error {
+  const message = conflictData?.error || fallbackMessage;
+  const conflictErr: any = new Error(message);
+  conflictErr.code = conflictData?.code || 'REVISION_CONFLICT';
+  conflictErr.status = 409;
+  if (typeof conflictData?.currentRevision === 'number') {
+    conflictErr.currentRevision = conflictData.currentRevision;
+  } else {
+    const match = /current server revision (\d+)/i.exec(message);
+    if (match) conflictErr.currentRevision = Number(match[1]);
+  }
+  if (typeof conflictData?.currentBranch === 'string') {
+    conflictErr.currentBranch = conflictData.currentBranch;
+  }
+  return conflictErr;
+}
+
 async function fetchProjectRow(id: string): Promise<{ res: Response; json: any }> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -105,6 +156,7 @@ export function clearPendingRecoverySnapshot(id: string): void {
 
 /** Update the cached local snapshot to reflect a clean server-synced state. */
 export function markLocalProjectSynced(id: string, data: ProjectData, revision: number | null): void {
+  recordSyncedProjectSnapshot(id, data, revision);
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
     localStorage.setItem(
@@ -224,18 +276,24 @@ export class LocalBackend implements ProjectBackend {
     }
     if (local?.unsynced && (!server || server.recoveryRevision === null ||
       (local.revision !== null && server.recoveryRevision < local.revision)) && !serverAdvancedPastRecovery) {
+      invalidateLocalProjectSyncCache(id);
       setLoadedRevision(local.baseRevision);
       trace.action('backend:load-project', { id, source: 'localStorage', fileCount: Object.keys(local.data.files).length });
       return local.data;
     }
     if (server) {
       setLoadedRevision(server.revision);
+      markLocalProjectSynced(id, server.data, server.revision);
+      if (local?.unsynced && !serverAdvancedPastRecovery) {
+        clearPendingRecoverySnapshot(id);
+      }
       trace.action('backend:load-project', { id, source: 'server', fileCount: Object.keys(server.data.files).length });
       return server.data;
     }
 
     // 2. Fall back to localStorage
     if (local) {
+      invalidateLocalProjectSyncCache(id);
       setLoadedRevision(local.baseRevision);
       trace.action('backend:load-project', { id, source: 'localStorage', fileCount: Object.keys(local.data.files).length });
       return local.data;
@@ -294,6 +352,90 @@ export class LocalBackend implements ProjectBackend {
       try {
         let name: string | undefined;
         try { name = localStorage.getItem(NAME_PREFIX + id) || undefined; } catch { /* optional cached name */ }
+        const expectedBranch = data.activeBranchId || 'main';
+        const prevFiles = lastSyncedFilesByProject.get(id);
+        const prevMeta = lastSyncedMetaByProject.get(id);
+        const canPatch = Boolean(
+          prevFiles &&
+          prevMeta &&
+          baseRev !== null &&
+          data.format === prevMeta.format &&
+          JSON.stringify(data.branches ?? null) === prevMeta.branchesJson &&
+          JSON.stringify(data.settings ?? null) === prevMeta.settingsJson &&
+          (data.mainBranchId ?? undefined) === prevMeta.mainBranchId &&
+          (data.activeBranchId ?? undefined) === prevMeta.activeBranchId
+        );
+
+        if (canPatch && prevFiles) {
+          const upsert: Record<string, string> = {};
+          const remove: string[] = [];
+          for (const [filePath, content] of Object.entries(data.files)) {
+            if (prevFiles.get(filePath) !== content) {
+              upsert[filePath] = content;
+            }
+          }
+          for (const oldPath of prevFiles.keys()) {
+            if (!(oldPath in data.files)) {
+              remove.push(oldPath);
+            }
+          }
+
+          const patchRes = await fetch(`/api/projects/${encodeURIComponent(id)}/files`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              upsert,
+              remove,
+              baseRevision: baseRev,
+              expectedBranch,
+              name,
+              source: meta?.source,
+              label: meta?.label,
+              branchId: meta?.branchId,
+              changesSummary: meta?.changesSummary,
+            }),
+          });
+
+          if (patchRes.ok) {
+            const responseJson = await patchRes.json().catch(() => null);
+            const savedRevision = readRevision(responseJson?.project?.revision);
+            if (savedRevision !== null) {
+              noteSaved(savedRevision);
+            }
+            recordSyncedProjectSnapshot(id, data, savedRevision ?? baseRev);
+            if (localSaved) {
+              try { localStorage.setItem(key, JSON.stringify({ ...serverData, [BASE_REVISION_FIELD]: getBaseRevision() })); } catch { /* recovery flag may outlive a successful PATCH */ }
+            }
+            trace.action('backend:save-project', {
+              id,
+              source: 'server-patch',
+              fileCount: Object.keys(data.files).length,
+              upserts: Object.keys(upsert).length,
+              removes: remove.length,
+            });
+            return;
+          }
+
+          if (patchRes.status === 409) {
+            invalidateLocalProjectSyncCache(id);
+            const conflictData = await patchRes.json().catch(() => ({}));
+            throw buildConflictError(conflictData, 'Revision conflict: project modified elsewhere');
+          }
+
+          const patchErrorJson = await patchRes.json().catch(() => null);
+          const shouldFallbackToPut =
+            patchRes.status === 404 || patchErrorJson?.code === 'PROJECT_NOT_FOLDER';
+          if (!shouldFallbackToPut) {
+            invalidateLocalProjectSyncCache(id);
+            throw new Error(`Server returned HTTP ${patchRes.status}`);
+          }
+          trace.action('local-backend:patch-fallback-put', {
+            id,
+            status: patchRes.status,
+            code: patchErrorJson?.code ?? null,
+          });
+        }
+
         const res = await fetch(`/api/projects/${encodeURIComponent(id)}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
@@ -305,26 +447,25 @@ export class LocalBackend implements ProjectBackend {
             branchId: meta?.branchId,
             changesSummary: meta?.changesSummary,
             baseRevision: baseRev ?? undefined,
+            expectedBranch,
           }),
         });
         if (res.status === 409) {
+          invalidateLocalProjectSyncCache(id);
           const conflictData = await res.json().catch(() => ({}));
-          const message = conflictData.error || 'Revision conflict: project modified elsewhere';
-          const conflictErr: any = new Error(message);
-          conflictErr.code = 'REVISION_CONFLICT';
-          conflictErr.status = 409;
-          if (typeof conflictData.currentRevision === 'number') {
-            conflictErr.currentRevision = conflictData.currentRevision;
-          } else {
-            const match = /current server revision (\d+)/i.exec(message);
-            if (match) conflictErr.currentRevision = Number(match[1]);
-          }
-          throw conflictErr;
+          throw buildConflictError(conflictData, 'Revision conflict: project modified elsewhere');
         }
-        if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
+        if (!res.ok) {
+          invalidateLocalProjectSyncCache(id);
+          throw new Error(`Server returned HTTP ${res.status}`);
+        }
         const responseJson = await res.json().catch(() => null);
-        if (responseJson?.project?.revision) {
-          noteSaved(responseJson.project.revision);
+        const savedRevision = readRevision(responseJson?.project?.revision);
+        if (savedRevision !== null) {
+          noteSaved(savedRevision);
+          recordSyncedProjectSnapshot(id, data, savedRevision);
+        } else {
+          invalidateLocalProjectSyncCache(id);
         }
         if (localSaved) {
           try { localStorage.setItem(key, JSON.stringify({ ...serverData, [BASE_REVISION_FIELD]: getBaseRevision() })); } catch { /* recovery flag may outlive a successful PUT */ }
@@ -335,6 +476,7 @@ export class LocalBackend implements ProjectBackend {
         const isRelativeUrlError = err instanceof TypeError &&
           (err.message.includes('Invalid URL') || err.message.includes('Failed to parse URL'));
         if (!isRelativeUrlError || !localSaved) {
+          invalidateLocalProjectSyncCache(id);
           trace.error('local-backend:server-save-error', { id, error: String(err) });
           throw err;
         }

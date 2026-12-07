@@ -457,6 +457,57 @@ describe('LocalServerManager', () => {
         restoreDataDir(prevEnv);
       }
     });
+
+    it('copies assets from folder project public/uploads even when global data/uploads does not exist, and prioritizes folder uploads over legacy uploads', () => {
+      const prevEnv = process.env.REVYME_DATA_DIR;
+      process.env.REVYME_DATA_DIR = TEST_STORAGE_DIR;
+
+      try {
+        // Ensure global uploads directory does NOT exist
+        const legacyUploadsDir = path.join(TEST_STORAGE_DIR, 'uploads');
+        if (fs.existsSync(legacyUploadsDir)) {
+          fs.rmSync(legacyUploadsDir, { recursive: true, force: true });
+        }
+        expect(fs.existsSync(legacyUploadsDir)).toBe(false);
+
+        // Create a folder-backed project and save an upload directly into its public/uploads/
+        saveProject(
+          'folder-upload-proj',
+          { format: 'revyme-v1', files: { 'app/page.tsx': 'export default () => <main />;' } },
+          'Folder Upload Proj',
+          TEST_STORAGE_DIR
+        );
+        const uploaded = saveUpload('folder-only.webp', Buffer.from('folder-bytes'), TEST_STORAGE_DIR, 'folder-upload-proj');
+        // Remove global uploads directory so it does not exist prior to export
+        fs.rmSync(legacyUploadsDir, { recursive: true, force: true });
+        expect(fs.existsSync(legacyUploadsDir)).toBe(false);
+
+        const files: Record<string, string> = {
+          'app/page.tsx': `export default () => <img src="/api/uploads/${uploaded.filename}" alt="Folder" />;`,
+        };
+        const targetDir = manager.exportProject('folder-upload-proj', files);
+
+        const pubUploadsFile = path.join(targetDir, 'public', 'uploads', uploaded.filename);
+        const pubApiUploadsFile = path.join(targetDir, 'public', 'api', 'uploads', uploaded.filename);
+        expect(fs.existsSync(pubUploadsFile)).toBe(true);
+        expect(fs.existsSync(pubApiUploadsFile)).toBe(true);
+        expect(fs.readFileSync(pubUploadsFile, 'utf8')).toBe('folder-bytes');
+
+        // If a legacy upload exists with the same filename, folder project upload takes priority
+        fs.mkdirSync(legacyUploadsDir, { recursive: true });
+        fs.writeFileSync(path.join(legacyUploadsDir, uploaded.filename), 'stale-legacy-bytes');
+        fs.writeFileSync(path.join(legacyUploadsDir, 'legacy-fallback.webp'), 'legacy-fallback-bytes');
+
+        const filesWithFallback: Record<string, string> = {
+          'app/page.tsx': `export default () => <div><img src="/api/uploads/${uploaded.filename}" /><img src="/api/uploads/legacy-fallback.webp" /></div>;`,
+        };
+        manager.exportProject('folder-upload-proj', filesWithFallback);
+        expect(fs.readFileSync(pubUploadsFile, 'utf8')).toBe('folder-bytes');
+        expect(fs.readFileSync(path.join(targetDir, 'public', 'uploads', 'legacy-fallback.webp'), 'utf8')).toBe('legacy-fallback-bytes');
+      } finally {
+        restoreDataDir(prevEnv);
+      }
+    });
   });
 
   describe('build', () => {

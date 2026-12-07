@@ -29,6 +29,14 @@ import {
 } from './storage';
 import { LocalServerManager, localServerManager } from './local-server';
 import { McpBridge, mcpBridge as defaultMcpBridge } from './mcp-bridge';
+import {
+  applyFolderFileDelta,
+  getProjectDir,
+  isFolderProject,
+  readGitBranchHeader,
+  withProjectFileLock,
+} from './folder-storage';
+import { ProjectFolderWatcher } from './project-watcher';
 
 
 
@@ -120,6 +128,7 @@ export interface SelfHostApiPluginOptions {
   bridge?: McpBridge;
   mcpPort?: number;
   autoStartMcpHttp?: boolean;
+  enableWatcher?: boolean;
 }
 
 export function selfHostApiPlugin(options?: SelfHostApiPluginOptions): Plugin {
@@ -127,6 +136,33 @@ export function selfHostApiPlugin(options?: SelfHostApiPluginOptions): Plugin {
   const bridge = options?.bridge || defaultMcpBridge;
   const mcpPort = options?.mcpPort ?? (process.env.REVYME_MCP_PORT ? parseInt(process.env.REVYME_MCP_PORT, 10) : 8082);
   const autoStartMcpHttp = options?.autoStartMcpHttp ?? false;
+  const enableWatcher = options?.enableWatcher ?? (process.env.VITEST !== 'true');
+
+  const watcher = new ProjectFolderWatcher({
+    onExternalChange: (event) => {
+      if (!bridge) return;
+      let branchId = 'main';
+      try {
+        if (isFolderProject(event.projectId)) {
+          branchId = readGitBranchHeader(getProjectDir(event.projectId)).activeBranchId;
+        }
+      } catch {
+        // fallback to main
+      }
+      const payload = {
+        projectId: event.projectId,
+        branchId,
+        baseRevision: event.baseRevision,
+        revision: event.revision,
+        changedFiles: Array.from(new Set([...event.changedFiles, ...event.deletedFiles])),
+      };
+      if (typeof (bridge as any).notifyProjectSnapshotChanged === 'function') {
+        void (bridge as any).notifyProjectSnapshotChanged(payload, 2500).catch(() => {});
+      } else if (typeof (bridge as any).sendToEditors === 'function') {
+        void (bridge as any).sendToEditors('projectSnapshotChanged', payload, 2500).catch(() => {});
+      }
+    },
+  });
 
   const setupMiddlewares = (middlewares: any, server?: any) => {
     middlewares.use(bridge.middleware());
@@ -273,6 +309,7 @@ export function selfHostApiPlugin(options?: SelfHostApiPluginOptions): Plugin {
           const body = JSON.parse(bodyBuf.toString('utf-8') || '{}');
           const ids: string[] = Array.isArray(body.ids) ? body.ids : [];
           for (const id of ids) {
+            watcher.unwatch(id);
             try {
               await manager.stop(id);
               const bDir = manager.getBuildDir(id);
@@ -345,13 +382,15 @@ export function selfHostApiPlugin(options?: SelfHostApiPluginOptions): Plugin {
 
       // ─── GET /api/uploads/thumb/:file ─────────────────────────────────────
       if (url.startsWith('/api/uploads/thumb/') && (method === 'GET' || method === 'HEAD')) {
+        const parsedUrl = new URL(url, 'http://localhost');
+        const projectId = parsedUrl.searchParams.get('projectId') || parsedUrl.searchParams.get('websiteId') || undefined;
         const rawFilename = url.replace('/api/uploads/thumb/', '').split('?')[0];
         let filename = rawFilename;
         try {
           filename = decodeURIComponent(rawFilename);
         } catch {}
 
-        const thumbPath = await ensureThumbnail(filename);
+        const thumbPath = await ensureThumbnail(filename, undefined, projectId);
         if (thumbPath && fs.existsSync(thumbPath)) {
           res.setHeader('Content-Type', 'image/webp');
           res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
@@ -367,7 +406,7 @@ export function selfHostApiPlugin(options?: SelfHostApiPluginOptions): Plugin {
         }
 
         // Fallback to original image if thumbnail cannot be generated or format is not convertible
-        const filePath = getUploadFilePath(filename);
+        const filePath = getUploadFilePath(filename, undefined, projectId);
         if (!filePath) {
           res.statusCode = 404;
           return res.end('Not found');
@@ -390,12 +429,14 @@ export function selfHostApiPlugin(options?: SelfHostApiPluginOptions): Plugin {
 
       // ─── GET /api/uploads/:file or /assets/:file ─────────────────────────
       if ((url.startsWith('/api/uploads/') || url.startsWith('/assets/')) && (method === 'GET' || method === 'HEAD')) {
+        const parsedUrl = new URL(url, 'http://localhost');
+        const projectId = parsedUrl.searchParams.get('projectId') || parsedUrl.searchParams.get('websiteId') || undefined;
         const rawFilename = url.replace(/^\/(?:api\/uploads|assets)\//, '').split('?')[0];
         let filename = rawFilename;
         try {
           filename = decodeURIComponent(rawFilename);
         } catch {}
-        let filePath = getUploadFilePath(filename);
+        let filePath = getUploadFilePath(filename, undefined, projectId);
         if (!filePath) {
           const publicAssetPath = path.resolve(process.cwd(), 'public/assets', filename);
           if (fs.existsSync(publicAssetPath)) {
@@ -726,8 +767,82 @@ export function selfHostApiPlugin(options?: SelfHostApiPluginOptions): Plugin {
         }
       }
 
+      // ─── PATCH /api/projects/:id/files (incremental file delta save) ──────
+      const projectFilesDeltaMatch = url.match(/^\/api\/projects\/([^/?#]+)\/files(?:\?.*)?$/);
+      if (projectFilesDeltaMatch && method === 'PATCH') {
+        const id = decodeURIComponent(projectFilesDeltaMatch[1]);
+        try {
+          if (!isFolderProject(id)) {
+            const existing = getProject(id);
+            if (existing) {
+              return sendJson(res, 400, {
+                error: 'Incremental file delta save requires a folder-backed project',
+                code: 'PROJECT_NOT_FOLDER',
+              });
+            }
+            return sendJson(res, 404, { error: 'Project not found', code: 'PROJECT_NOT_FOUND' });
+          }
+
+          const bodyBuf = await readBodyBuffer(req);
+          const body = JSON.parse(bodyBuf.toString('utf-8') || '{}');
+          const updated = await withProjectFileLock(getProjectDir(id), () =>
+            applyFolderFileDelta(
+              id,
+              { upsert: body.upsert, remove: body.remove },
+              {
+                baseRevision: body.baseRevision,
+                expectedBranch: body.expectedBranch,
+                name: body.name,
+                folderId: body.folderId,
+                previewImage: body.previewImage,
+              }
+            )
+          );
+
+          if (updated?.data?.files) {
+            saveProjectVersion(id, updated.data, {
+              branchId: body.branchId,
+              source: body.source || 'autosave',
+              label: body.label,
+              changesSummary: body.changesSummary,
+            });
+          }
+
+          if (enableWatcher) {
+            watcher.watch(id);
+          }
+
+          return sendJson(res, 200, {
+            success: true,
+            project: {
+              id: updated.id,
+              name: updated.name,
+              revision: updated.revision,
+              updatedAt: updated.updatedAt,
+              fileCount: updated.fileCount,
+              folderId: updated.folderId ?? null,
+              previewImage: updated.previewImage ?? null,
+              activeBranchId: updated.data?.activeBranchId || 'main',
+            },
+          });
+        } catch (err: any) {
+          if (err.status === 409 || err.code === 'REVISION_CONFLICT' || err.code === 'BRANCH_MISMATCH') {
+            return sendJson(res, 409, {
+              error: err.message || 'Conflict while saving file delta',
+              code: err.code,
+              ...(typeof err.currentRevision === 'number' ? { currentRevision: err.currentRevision } : {}),
+              ...(typeof err.currentBranch === 'string' ? { currentBranch: err.currentBranch } : {}),
+            });
+          }
+          if (err.status === 404 || err.code === 'PROJECT_NOT_FOUND') {
+            return sendJson(res, 404, { error: err.message || 'Project not found', code: err.code });
+          }
+          return sendJson(res, 400, { error: err.message || 'Failed to apply file delta' });
+        }
+      }
+
       // ─── Project detail routes: /api/projects/:id ─────────────────────────
-      const projectRouteMatch = url.match(/^\/api\/projects\/([^/?#]+)(\/duplicate|\/thumbnail|\/bundle)?/);
+      const projectRouteMatch = url.match(/^\/api\/projects\/([^/?#]+)(\/duplicate|\/thumbnail|\/bundle)?(?:\?.*)?$/);
       if (projectRouteMatch) {
         const id = decodeURIComponent(projectRouteMatch[1]);
         const subRoute = projectRouteMatch[2];
@@ -847,6 +962,9 @@ export function selfHostApiPlugin(options?: SelfHostApiPluginOptions): Plugin {
           if (!project) {
             return sendJson(res, 404, { error: 'Project not found' });
           }
+          if (enableWatcher && isFolderProject(id)) {
+            watcher.watch(id);
+          }
           return sendJson(res, 200, project);
         }
 
@@ -872,6 +990,9 @@ export function selfHostApiPlugin(options?: SelfHostApiPluginOptions): Plugin {
                   changesSummary: body.changesSummary,
                 });
               }
+              if (enableWatcher && isFolderProject(id)) {
+                watcher.watch(id);
+              }
               return sendJson(res, 200, { success: true, project: saved });
             }
             if (!current) {
@@ -884,7 +1005,8 @@ export function selfHostApiPlugin(options?: SelfHostApiPluginOptions): Plugin {
               undefined,
               folderId !== undefined ? folderId : current.folderId,
               previewImage !== undefined ? previewImage : current.previewImage,
-              data !== undefined ? body.baseRevision : current.revision
+              data !== undefined ? body.baseRevision : current.revision,
+              body.expectedBranch !== undefined ? { expectedBranch: body.expectedBranch } : undefined
             );
             const verData = data !== undefined ? data : current.data;
             if (verData && verData.files) {
@@ -895,19 +1017,27 @@ export function selfHostApiPlugin(options?: SelfHostApiPluginOptions): Plugin {
                 changesSummary: body.changesSummary,
               });
             }
+            if (enableWatcher && isFolderProject(id)) {
+              watcher.watch(id);
+            }
             return sendJson(res, 200, { success: true, project: saved });
           } catch (err: any) {
-            const status = err.status === 409 || err.code === 'REVISION_CONFLICT' ? 409 : 500;
+            const status =
+              err.status === 409 || err.code === 'REVISION_CONFLICT' || err.code === 'BRANCH_MISMATCH'
+                ? 409
+                : 500;
             return sendJson(res, status, {
               error: err.message || 'Failed to save project',
               code: err.code,
               ...(typeof err.currentRevision === 'number' ? { currentRevision: err.currentRevision } : {}),
+              ...(typeof err.currentBranch === 'string' ? { currentBranch: err.currentBranch } : {}),
             });
           }
         }
 
         // DELETE /api/projects/:id
-        if (method === 'DELETE' && !isDuplicate && !isThumbnail) {
+        if (method === 'DELETE' && !isDuplicate && !isThumbnail && !isBundle) {
+          watcher.unwatch(id);
           try {
             await manager.stop(id);
             const bDir = manager.getBuildDir(id);
@@ -1030,6 +1160,9 @@ export function selfHostApiPlugin(options?: SelfHostApiPluginOptions): Plugin {
     name: 'revyme-selfhost-api',
     configureServer(server) {
       setupMiddlewares(server.middlewares, server);
+      server.httpServer?.once('close', () => {
+        watcher.close();
+      });
       if (autoStartMcpHttp) {
         bridge.startHttpServer(mcpPort);
         server.httpServer?.on('close', () => {
@@ -1039,6 +1172,9 @@ export function selfHostApiPlugin(options?: SelfHostApiPluginOptions): Plugin {
     },
     configurePreviewServer(server) {
       setupMiddlewares(server.middlewares, server);
+      server.httpServer?.once('close', () => {
+        watcher.close();
+      });
       if (autoStartMcpHttp) {
         bridge.startHttpServer(mcpPort);
         server.httpServer?.on('close', () => {

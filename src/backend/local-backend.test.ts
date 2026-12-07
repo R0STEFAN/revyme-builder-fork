@@ -4,9 +4,9 @@
 // dashboard owns those in cloud mode; local mode has a single project.)
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { LocalBackend } from './local-backend';
+import { LocalBackend, invalidateLocalProjectSyncCache, markLocalProjectSynced } from './local-backend';
 import { PROJECT_FORMAT } from './types';
-import { getBaseRevision, setLoadedRevision } from './save-revision';
+import { getBaseRevision, resetSaveRevisionForTest, setLoadedRevision } from './save-revision';
 
 class MemStorage implements Storage {
   private store = new Map<string, string>();
@@ -441,5 +441,162 @@ describe('LocalBackend — server error resilience', () => {
     // LocalStorage still has previous valid work
     const raw = JSON.parse(localStorage.getItem('revyme-project-proj-123')!);
     expect(raw.files['app/page.tsx']).toBe('valid content');
+  });
+});
+
+describe('LocalBackend — incremental PATCH file delta saves and sync cache', () => {
+  let backend: LocalBackend;
+
+  beforeEach(() => {
+    vi.stubGlobal('localStorage', new MemStorage());
+    resetSaveRevisionForTest();
+    invalidateLocalProjectSyncCache('delta-proj');
+    backend = new LocalBackend();
+  });
+
+  afterEach(() => {
+    invalidateLocalProjectSyncCache('delta-proj');
+    resetSaveRevisionForTest();
+    vi.unstubAllGlobals();
+  });
+
+  it('sends PATCH /api/projects/:id/files with only changed and removed files after loadProject', async () => {
+    const initial = {
+      format: PROJECT_FORMAT,
+      activeBranchId: 'main',
+      files: {
+        'app/page.tsx': 'v1',
+        'components/Keep.tsx': 'unchanged',
+        'components/Old.tsx': 'remove-me',
+      },
+      settings: { websiteName: 'Delta' },
+    };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ data: initial, revision: 5 }), { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ success: true, project: { id: 'delta-proj', revision: 6 } }), { status: 200 })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ success: true, project: { id: 'delta-proj', revision: 7 } }), { status: 200 })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await backend.loadProject('delta-proj');
+
+    const updated = {
+      format: PROJECT_FORMAT,
+      activeBranchId: 'main',
+      files: {
+        'app/page.tsx': 'v2',
+        'components/Keep.tsx': 'unchanged',
+        'components/New.tsx': 'added',
+      },
+      settings: { websiteName: 'Delta' },
+    };
+    await backend.saveProject('delta-proj', updated, { source: 'manual', label: 'Edit 1' });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [patchUrl, patchInit] = fetchMock.mock.calls[1];
+    expect(patchUrl).toBe('/api/projects/delta-proj/files');
+    expect(patchInit.method).toBe('PATCH');
+    const patchBody = JSON.parse(patchInit.body);
+    expect(patchBody).toMatchObject({
+      upsert: {
+        'app/page.tsx': 'v2',
+        'components/New.tsx': 'added',
+      },
+      remove: ['components/Old.tsx'],
+      baseRevision: 5,
+      expectedBranch: 'main',
+      source: 'manual',
+      label: 'Edit 1',
+    });
+    expect(getBaseRevision()).toBe(6);
+
+    // Next save diffs against the updated snapshot (v2 + New.tsx), not initial!
+    const updatedAgain = {
+      ...updated,
+      files: {
+        ...updated.files,
+        'components/New.tsx': 'added-v2',
+      },
+    };
+    await backend.saveProject('delta-proj', updatedAgain);
+    const [patchUrl2, patchInit2] = fetchMock.mock.calls[2];
+    expect(patchUrl2).toBe('/api/projects/delta-proj/files');
+    expect(patchInit2.method).toBe('PATCH');
+    expect(JSON.parse(patchInit2.body)).toMatchObject({
+      upsert: { 'components/New.tsx': 'added-v2' },
+      remove: [],
+      baseRevision: 6,
+    });
+  });
+
+  it('falls back transparently to PUT when PATCH returns 404 or PROJECT_NOT_FOLDER', async () => {
+    const initial = { format: PROJECT_FORMAT, files: { 'app/page.tsx': 'v1' } };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ data: initial, revision: 3 }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'Legacy project', code: 'PROJECT_NOT_FOLDER' }), { status: 400 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ success: true, project: { revision: 4 } }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await backend.loadProject('delta-proj');
+    await backend.saveProject('delta-proj', { format: PROJECT_FORMAT, files: { 'app/page.tsx': 'v2' } });
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/projects/delta-proj/files');
+    expect(fetchMock.mock.calls[1][1].method).toBe('PATCH');
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/projects/delta-proj');
+    expect(fetchMock.mock.calls[2][1].method).toBe('PUT');
+    expect(getBaseRevision()).toBe(4);
+  });
+
+  it('falls back to PUT when envelope branches or settings change structurally', async () => {
+    const initial = {
+      format: PROJECT_FORMAT,
+      files: { 'app/page.tsx': 'v1' },
+      settings: { websiteName: 'Old' },
+    };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ data: initial, revision: 2 }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ success: true, project: { revision: 3 } }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await backend.loadProject('delta-proj');
+    await backend.saveProject('delta-proj', {
+      format: 'revyme-v2',
+      files: { 'app/page.tsx': 'v1' },
+      branches: { draft: { files: { 'app/page.tsx': 'draft' } } },
+      settings: { websiteName: 'Old' },
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/projects/delta-proj');
+    expect(fetchMock.mock.calls[1][1].method).toBe('PUT');
+  });
+
+  it('preserves BRANCH_MISMATCH code on 409 and invalidates delta cache via invalidateLocalProjectSyncCache', async () => {
+    const initial = { format: PROJECT_FORMAT, activeBranchId: 'main', files: { 'app/page.tsx': 'v1' } };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ data: initial, revision: 10 }), { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Branch mismatch', code: 'BRANCH_MISMATCH', currentBranch: 'feature' }), { status: 409 })
+      )
+      .mockResolvedValueOnce(new Response(JSON.stringify({ success: true, project: { revision: 11 } }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await backend.loadProject('delta-proj');
+    await expect(
+      backend.saveProject('delta-proj', { format: PROJECT_FORMAT, activeBranchId: 'main', files: { 'app/page.tsx': 'v2' } })
+    ).rejects.toMatchObject({ code: 'BRANCH_MISMATCH', status: 409 });
+
+    // After 409 invalidated the sync cache, next save sends full PUT
+    await backend.saveProject('delta-proj', { format: PROJECT_FORMAT, activeBranchId: 'main', files: { 'app/page.tsx': 'v2' } });
+    expect(fetchMock.mock.calls[2][1].method).toBe('PUT');
+
+    // markLocalProjectSynced refreshes cache & localStorage, and invalidateLocalProjectSyncCache clears delta cache
+    markLocalProjectSynced('delta-proj', initial, 12);
+    expect(JSON.parse(localStorage.getItem('revyme-project-delta-proj')!).__revymeUnsynced).toBeUndefined();
+    invalidateLocalProjectSyncCache('delta-proj');
   });
 });
