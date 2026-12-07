@@ -1,8 +1,14 @@
+import { createHash } from 'node:crypto';
 import fs, { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { writeFileAtomicSync, writeJsonAtomicSync } from './fs-atomic';
+import {
+  renameWithRetrySync,
+  sha256Bytes,
+  writeFileAtomicSync,
+  writeJsonAtomicSync,
+} from './fs-atomic';
 
 describe('writeFileAtomicSync', () => {
   const tempDirs: string[] = [];
@@ -107,5 +113,94 @@ describe('writeFileAtomicSync', () => {
     expect(() => writeJsonAtomicSync(target, { version: 2 })).toThrow('simulated rename failure');
     expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ version: 1 });
     expect(readdirSync(dir)).toEqual(['rename-fail.json']);
+  });
+
+  it('retries transient EBUSY on fs.renameSync during writeFileAtomicSync', () => {
+    const dir = makeTempDir();
+    const target = join(dir, 'retry-ebusy.json');
+    const origRename = fs.renameSync.bind(fs);
+    let calls = 0;
+
+    vi.spyOn(fs, 'renameSync').mockImplementation((src, dst) => {
+      calls++;
+      if (calls <= 2) {
+        const err = new Error('busy') as NodeJS.ErrnoException;
+        err.code = 'EBUSY';
+        throw err;
+      }
+      origRename(src, dst);
+    });
+
+    writeJsonAtomicSync(target, { retried: true });
+    expect(calls).toBe(3);
+    expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ retried: true });
+    expect(readdirSync(dir)).toEqual(['retry-ebusy.json']);
+  });
+});
+
+describe('renameWithRetrySync', () => {
+  it('retries transient EPERM, EACCES, and EBUSY and succeeds within 6 attempts', () => {
+    const codes = ['EPERM', 'EACCES', 'EBUSY', 'EPERM', 'EBUSY'] as const;
+    let attempts = 0;
+
+    renameWithRetrySync('tmp', 'dst', () => {
+      attempts++;
+      if (attempts <= codes.length) {
+        const err = new Error(`transient ${codes[attempts - 1]}`) as NodeJS.ErrnoException;
+        err.code = codes[attempts - 1];
+        throw err;
+      }
+    });
+
+    expect(attempts).toBe(6);
+  });
+
+  it('stops immediately on non-retryable errors such as ENOENT', () => {
+    let attempts = 0;
+    const err = new Error('missing source') as NodeJS.ErrnoException;
+    err.code = 'ENOENT';
+
+    expect(() =>
+      renameWithRetrySync('tmp', 'dst', () => {
+        attempts++;
+        throw err;
+      })
+    ).toThrow('missing source');
+
+    expect(attempts).toBe(1);
+  });
+
+  it('rethrows after exhausting all 5 retries (6 total attempts)', () => {
+    let attempts = 0;
+    const err = new Error('persistent EPERM') as NodeJS.ErrnoException;
+    err.code = 'EPERM';
+
+    expect(() =>
+      renameWithRetrySync('tmp', 'dst', () => {
+        attempts++;
+        throw err;
+      })
+    ).toThrow('persistent EPERM');
+
+    expect(attempts).toBe(6);
+  });
+});
+
+describe('sha256Bytes', () => {
+  it('computes SHA-256 hex for UTF-8 strings and custom encodings', () => {
+    expect(sha256Bytes('hello world')).toBe(
+      createHash('sha256').update('hello world', 'utf8').digest('hex')
+    );
+    expect(sha256Bytes('68656c6c6f', 'hex')).toBe(
+      createHash('sha256').update(Buffer.from('hello', 'utf8')).digest('hex')
+    );
+  });
+
+  it('computes SHA-256 hex for Uint8Array slices accurately', () => {
+    const raw = new Uint8Array([0x00, 0x89, 0x50, 0x4e, 0x47, 0xff]);
+    const slice = raw.subarray(1, 5);
+    expect(sha256Bytes(slice)).toBe(
+      createHash('sha256').update(Buffer.from([0x89, 0x50, 0x4e, 0x47])).digest('hex')
+    );
   });
 });
