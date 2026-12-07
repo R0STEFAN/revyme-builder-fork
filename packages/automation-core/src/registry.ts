@@ -418,29 +418,32 @@ export const metaToolsOperation: Operation<
 const TASK_SCOPES = {
   'quick-ui-insert': {
     overview:
-      'Fast-path UI composition: insert a standalone section, card, button, navbar, or list directly into JSX via fragments.insert or fragments.replace in 2-3 tool calls without setting up tokens, presets, viewports, or Design Components.',
+      'Fast-path UI composition: insert a standalone section, card, button, navbar, or list directly into JSX via fragments.insert or fragments.replace in 2-3 tool calls, styled with the project\'s existing design tokens and responsive in the same write — no new tokens, presets, or Design Components.',
     fastPathRule:
-      'FAST PATH (2-3 tool calls): Call fragments.insert (with parentId or targetId + where: "before"|"after"|"prepend"|"append"|"inside") or fragments.replace directly with raw inline JSX. SKIP tokens, typography presets, dimension presets, viewports, and Design Components unless explicitly requested. Native lists (ul/ol/li), standard CSS units (px, rem, em, %, clamp()), overflow: auto, and alignItems: baseline are accepted and auto-healed on ingestion.',
+      'FAST PATH (2-3 tool calls): Call fragments.insert (with parentId or targetId + where: "before"|"after"|"prepend"|"append"|"inside") or fragments.replace directly with inline JSX styled with the existing tokens (var(--color-*), var(--space-*), var(--radius-*); text binds --typo-* presets automatically). Put the tablet and mobile layout in the same call with responsive={{ tablet: { ... }, mobile: { ...} }} on each node whose layout changes (keys: viewport ids, or md / sm), using the matching token level (-md / -sm). Do NOT create tokens, presets, or Design Components; to change the brand look, retheme the existing ones (tokens.batchSet, typography.batchUpdate). Native lists (ul/ol/li), standard CSS units (px, rem, em, %, clamp()), overflow: auto, and alignItems: baseline are accepted and auto-healed on ingestion.',
     recommendedTools: [
       'observe.selection',
       'pages.list',
       'nodes.get',
+      'sections.list',
       'fragments.insert',
       'fragments.replace',
+      'observe.audit',
       'observe.screenshot',
     ],
     recommendedWorkflow: [
-      '1. Locate target parentId or reference targetId (observe.selection or pages.list)',
-      '2. Insert or replace JSX directly using fragments.insert (with optional targetId + where) or fragments.replace',
-      '3. Optionally verify placement with observe.screenshot',
+      '1. Locate target parentId or reference targetId (observe.selection or pages.list); for a whole section, sections.list with kind "layouts" / "patterns" / "guide" gives a base layout to adapt',
+      '2. Insert or replace JSX directly using fragments.insert (with optional targetId + where) or fragments.replace, styled with the existing tokens and with responsive={{ tablet, mobile }} on nodes whose layout changes',
+      '3. observe.audit checks every viewport (desktop, tablet, mobile) by default; fix what it reports with fragments.replace or viewports.setOverride',
     ],
     recipes: [
       {
         title: 'Quick Section / Card / Button Insert (Fast-Path)',
         steps: [
           'observe.selection / pages.list: Pick target container or sibling nodeId (defaults to "root")',
-          'fragments.insert: Pass inline-styled HTML/JSX fragment directly (supports ul/ol/li, px/rem/%/clamp(), auto-heals flex/order/pins/img)',
+          'fragments.insert: Pass inline-styled JSX directly, styled with the existing tokens (supports ul/ol/li, px/rem/%/clamp(), responsive={{ tablet, mobile }}, auto-heals flex/order/pins/img)',
           'fragments.replace: Atomically swap an existing node in place when replacing a card or block',
+          'observe.audit: Verify the result on every viewport',
         ],
       },
     ],
@@ -476,15 +479,18 @@ const TASK_SCOPES = {
     overview:
       'Revyme Automation v2 empowers CLI and MCP agents to author, inspect, and release complete Next.js landing pages headlessly with exact source parity.',
     fastPathRule:
-      'FULL PAGE / SITE PIPELINE: Configure global design tokens, fonts, typography presets, pages, reusable Design Components, and responsive viewports before preflight.',
+      'FULL PAGE / SITE PIPELINE: Inspect the design system the project already ships (tokens.list, typography.list), retheme it for the brand in one call when needed (tokens.batchSet, typography.batchUpdate) instead of creating parallel tokens, then build pages on base layouts (sections.list kind "layouts" / "patterns" / "guide") with the tablet and mobile layout written in the same call as the desktop one (responsive={{ tablet, mobile }} in fragments.insert / fragments.replace). Verify each section on every viewport with observe.audit before preflight.',
     recommendedTools: [
-      'tokens.set',
+      'tokens.list',
+      'tokens.batchSet',
+      'typography.batchUpdate',
       'fonts.import',
-      'typography.set',
       'pages.create',
+      'sections.list',
       'fragments.insert',
       'components.extract',
       'variants.create',
+      'observe.audit',
       'viewports.setOverride',
       'metadata.update',
       'publish.preflight',
@@ -495,16 +501,19 @@ const TASK_SCOPES = {
       '3. meta.tools: Inspect exact JSON schemas and parameter examples',
       '4. plan: Construct or review intended atomic mutations',
       '5. commit: Commit verified byte changes through the durable revision service',
-      '6. observe/verify: Check rendering, layout overflow, and visual evidence',
+      '6. observe/verify: Check rendering, layout overflow on every viewport, and visual evidence',
     ],
     recipes: [
       {
         title: 'Bootstrap Landing Page',
         steps: [
-          'tokens.set: Configure brand tokens and color palette',
+          'tokens.list / typography.list: Read the design system the project ships',
+          'tokens.batchSet / typography.batchUpdate: Retheme the existing tokens and presets for the brand (palette, fonts, scale) in one call each',
           'fonts.import: Preload Google or workspace typography',
           'pages.create: Create root layout and landing page route',
-          'catalog.place: Place Navbar, Hero, and Sections from built-ins',
+          'sections.list (kind "layouts" or "patterns"): Pick a base layout per section and adapt it with the variation axes',
+          'fragments.insert: Insert each section with responsive={{ tablet, mobile }} on the nodes whose layout changes',
+          'observe.audit: Verify every section on desktop, tablet and mobile',
           'forms.set: Connect contact form with accessible inputs and destination',
           'metadata.update: Set SEO title, description, favicon, and social cards',
         ],

@@ -12,15 +12,24 @@ For quick standalone sections or one-off UI edits without tokens/components, use
 ---
 
 ## 1. Tokens (`tokens.*`)
-- Inspect existing variables: `tokens.list`, `tokens.get`, `tokens.usage`.
-- Create or update color/spacing/shadow tokens: `tokens.set` (`{ name, value, lightValue?, darkValue?, folder? }`).
+- Inspect existing variables: `tokens.list`, `tokens.get`, `tokens.usage`. New projects ship a complete system: colors with a dark theme, spacing scale and section rhythm with `-md` / `-sm` levels, radius, shadows, container widths.
+- Create or update one token: `tokens.set` (`{ name, value, darkValue?, category? }`).
+- Retheme in one call: `tokens.batchSet` (`{ tokens: [{ name, value, darkValue?, category? }] }`) validates the whole batch and then writes `app/globals.css` once. Prefer it over many `tokens.set` calls when changing the palette or scale.
 - Validate and refactor: `tokens.validate`, `tokens.rename`, `tokens.remove`.
 
 ## 2. Fonts & Typography SSOT (`fonts.*`, `typography.*`)
 - Search and load fonts: `fonts.catalog`, `fonts.import`, `fonts.workspace.add`, `fonts.preload`.
-- Define semantic presets (`h1`, `h2`, `body`, `label`) with responsive breakpoint tiers: `typography.set`, `typography.list`, `typography.get`.
+- Inspect the presets the project ships (`display`, `h1`–`h6`, `text-large`, `body`, `text-small`, each with tablet and mobile levels): `typography.list`, `typography.get`.
+- Create or edit one preset: `typography.set`.
+- Change fonts, color or scale across presets in one call: `typography.batchUpdate` (`{ displayFont?, bodyFont?, color?, darkColor?, scale?, weight?, names? }`) keeps every preset's responsive levels.
 - Apply or detach presets on nodes: `typography.apply`, `typography.detach`.
 - Note: `fragments.insert` binds matching `--typo-<name>-*` presets automatically when `preset="h2"` or semantic typography attributes are provided.
+
+## Workflow: Inspect → Patch → Build
+1. Read the design system the project already has (`tokens.list`, `typography.list`).
+2. If the brief needs another palette, fonts or rhythm, patch the existing tokens and presets (`tokens.batchSet`, `typography.batchUpdate`) rather than creating parallel ones.
+3. Build on them: inline styles reference the tokens, sections start from the base layouts (`sections.list` kind `layouts` / `patterns` / `guide`), and each node that changes layout carries `responsive={{ tablet: { ... }, mobile: { ... } }}` in the same `fragments.insert` / `fragments.replace` call, using the `-md` / `-sm` token level for each breakpoint.
+4. Verify with `observe.audit`, which checks every viewport by default.
 
 ## 3. Dimension Presets (`presets.*`)
 - Create or batch-create reusable spacing/size tokens: `presets.set`, `presets.batchSet`, `presets.folders.create`.

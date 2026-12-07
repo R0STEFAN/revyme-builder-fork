@@ -36,9 +36,9 @@ Need tool discovery on demand? Call:
 ## Fast-Path Rule for Screenshots & UI Requests
 
 When the user drops a screenshot or asks for a standalone section, card, list, or button without mentioning design tokens, presets, viewports, or components:
-1. Call `observe.selection` (or target `parentId: "root"` / `targetId` + `where`).
-2. Call **`fragments.insert`** (`parentId` or `targetId` + `where: 'before' | 'after' | 'prepend' | 'append' | 'inside'`) or **`fragments.replace`** (`targetId`) with inline `style={{ ... }}` JSX.
-3. Done. Wait for feedback (or run `observe.screenshot` if verification is needed).
+1. Call `observe.selection` (or target `parentId: "root"` / `targetId` + `where`). For a whole section, `sections.list` with kind `layouts`, `patterns` or `guide` gives a base layout to adapt.
+2. Call **`fragments.insert`** (`parentId` or `targetId` + `where: 'before' | 'after' | 'prepend' | 'append' | 'inside'`) or **`fragments.replace`** (`targetId`) with inline `style={{ ... }}` JSX styled with the project's existing tokens, and `responsive={{ tablet: { ... }, mobile: { ... } }}` on every node whose layout changes.
+3. `observe.audit` (no viewport argument) verifies the result on every viewport. Done. Wait for feedback (or run `observe.screenshot` for a visual check).
 
 ---
 

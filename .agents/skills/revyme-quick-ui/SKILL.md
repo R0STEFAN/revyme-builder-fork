@@ -1,6 +1,6 @@
 ---
 name: revyme-quick-ui
-description: "Fast-path skill for inserting or replacing a single section, screenshot UI block, card, hero, navbar, list, or button via Revyme MCP v2 in 2-3 tool calls without setting up tokens, presets, viewports, or Design Components."
+description: "Fast-path skill for inserting or replacing a single section, screenshot UI block, card, hero, navbar, list, or button via Revyme MCP v2 in 2-3 tool calls, styled with the project's existing design tokens and responsive in the same write — without creating tokens, presets, or Design Components."
 ---
 
 # Revyme Quick UI (Fast-Path)
@@ -36,12 +36,39 @@ Aim to finish in **2–3 MCP tool calls**:
 ## Explicitly Skip on Fast-Path
 
 Unless the user asks for them, **do NOT run**:
-- `tokens.set`, `typography.set`, `presets.set`, `fonts.import`
-- `viewports.setOverride`
+- `tokens.set`, `typography.set`, `presets.set`, `fonts.import` — style with the tokens the project already ships (`var(--color-*)`, `var(--space-*)`, `var(--radius-*)`; text binds the `--typo-*` presets automatically). To change the brand look, retheme the existing tokens in one call (`tokens.batchSet`, `typography.batchUpdate`) rather than creating new ones.
 - `components.extract`, `components.create`, `variants.create`
 - Multi-agent `revyme-director` planning
 
-Inline hex/rgba colors and inline typography styles on the JSX elements are first-class and immediately editable in the visual inspector panels.
+Do NOT skip responsiveness: `responsive={{ tablet, mobile }}` goes in the same `fragments.insert` / `fragments.replace` call (see below), so `viewports.setOverride` is only needed to patch an existing node.
+
+## Responsive in the Same Call
+
+Put the tablet and mobile layout on the JSX node itself; ingestion turns it into the page's responsive rules and declares the standard viewports when the page lacks them:
+
+```jsx
+<section
+  style={{ display: 'flex', flexDirection: 'row', gap: 'var(--space-gutter)', padding: 'var(--space-section-medium)' }}
+  responsive={{
+    tablet: { padding: 'var(--space-section-medium-md)' },
+    mobile: { flexDirection: 'column', gap: 'var(--space-4)', padding: 'var(--space-section-medium-sm)' },
+  }}
+>
+```
+
+- Breakpoint keys: the page's viewport ids or labels (`tablet`, `mobile`, case-insensitive), the aliases `md` (tablet) and `sm` (mobile), or a viewport width in px. A key that matches no viewport is reported and skipped.
+- Use the token level that matches each breakpoint: `--space-section-medium` on desktop, `-md` on tablet, `-sm` on mobile. Spacing tokens do not shrink on their own.
+- Every node whose layout changes needs its own `responsive`: rows that become columns, multi-column grids, fixed widths, large paddings and headings.
+- `observe.audit` checks every viewport by default and tells you which node lacks an override where it overflows.
+
+## Start from a Base Layout
+
+`sections.list` returns what to build from:
+- `kind: "layouts"` — the base layouts (`stack`, `stack-centered`, `auto-width`, `columns`, `columns-reverse`, `breakout`, `breakout-reverse`, `contain`, `contain-reverse`, `sticky-content`, `sticky-visual`, `card`, `grid`) with the content slots each one fills.
+- `kind: "patterns"` — section patterns (hero variants, feature grid, alternating feature rows, pricing, testimonials, logo strip, FAQ, CTA, footer…) as ordered structural descriptions, each pointing at a base layout.
+- `kind: "guide"` — the variation axes with their style snippets and the rules for using them.
+
+Adapt the base layout with 2–3 axes (alignment, visual ratio and treatment, density, surface, background, column counts) chosen for the brand and kept across the site; do not use the same base layout for adjacent sections. The layouts use the design-system tokens, so they need a project created with the current starter.
 
 ---
 

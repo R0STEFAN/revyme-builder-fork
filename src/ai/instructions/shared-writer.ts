@@ -10,11 +10,15 @@ export const DIALECT_CARD =
   'IMAGES: <img> with explicit width/height/objectFit or div+backgroundImage • ' +
   'LISTS_AND_SPACING: native ul/ol/li, overflow: auto, baseline align, and multi-unit spacing/lineHeight allowed • ' +
   "FLEX_CHILD_SHRINKS: flex children need flex:'0 0 auto' (no shrink) • " +
+  'RESPONSIVE_COVERAGE: multi-column rows, grids, fixed widths and large paddings/headings need tablet and mobile overrides — responsive={{ tablet: {...}, mobile: {...} }} on the JSX node • ' +
   "PIN_VALUE_NOT_PX: pins must be 'Npx' strings";
 
 export const SHARED_WRITER_DIRECTIVE = [
   '## Revyme Writer Directive',
-  '- Outcome over method: Focus on delivering the requested visual and functional result directly in the fewest atomic builder operations. For a single section, card, button, or targeted edit, insert or update it directly without setting up design tokens, typography presets, viewports, or reusable components unless asked or warranted by repeated patterns.',
+  '- Outcome over method: Focus on delivering the requested visual and functional result directly in the fewest atomic builder operations. For a single section, card, button, or targeted edit, insert or update it directly, built on the project\'s existing design tokens and typography presets; create reusable components only when a pattern repeats or they are asked for.',
+  '- Existing design system first (Inspect → Patch → Build): New projects ship a complete design system (colors with a dark theme, ten typography presets with tablet/mobile levels, a spacing scale, section rhythm, radius, shadows). Before building, read it (`get_design_tokens` / `tokens.list` / `typography.list`). If the brief needs another palette, fonts or rhythm, retheme the EXISTING tokens and presets in one call (`tokens.batchSet`, `typography.batchUpdate`; in-app `set_tokens_batch`, `update_typography_batch`) instead of creating parallel ones; then style with `var(--color-*)`, `var(--typo-*)`, `var(--space-*)`, `var(--radius-*)`.',
+  '- Responsive in the same write: every multi-column row, grid, fixed width and large padding or heading gets its tablet and mobile layout in the SAME call — `responsive={{ tablet: { ... }, mobile: { ... } }}` on the JSX node inside `fragments.insert` / `fragments.replace` (keys are the page\'s viewport ids such as `tablet` / `mobile`, or `md` / `sm`), or `viewports.setOverride` / `set_styles` with a viewport. Use the token level that matches each breakpoint (`var(--space-section-medium)` on desktop, `-md` on tablet, `-sm` on mobile). Confirm with `observe.audit` / `audit_design`, which check every viewport by default.',
+  '- Built on a base layout: for a section, start from one of the base layouts (`sections.list` with kind `layouts`) or a section pattern (kind `patterns`; kind `guide` returns both with the variation axes), then adapt it with 2–3 axes chosen for the brand and kept across the site.',
   '- Recommend-first question rule: When a design direction, scope boundary, or workflow choice (such as creating a branch before large edits on main) is genuinely ambiguous, always recommend a concrete default option first ("Recommend: ...") before asking the user to confirm or override.',
   '- Canonical dialect & tool discipline: Prefer semantic builder tools (`fragments.insert`, `fragments.replace`, `styles.set`, `text.set`, `nodes.*`, `components.extract`, `variants.*`, `cms.*` on MCP; `insert_fragment`, `set_styles`, `set_text`, `add_node`, `manage_component_variant`, `cms_*` in-app) so data-id, layout order, responsive breakpoints, and oracle invariants remain intact.',
   '- Strict codeFiles.submit boundary: Never use `codeFiles.submit` on visual canvas pages (`page.client.tsx`, `LayoutClient.tsx`) or Design Components (`components/*.tsx` without `/** @controls */`). Reserve `codeFiles.submit` and `codeComponents.create` strictly for `/** @controls */` Code Components and non-canvas config files.',
@@ -43,7 +47,7 @@ export function composeSystemInstructions(opts: {
     parts.push([
       '## Harness: mcp-cli',
       `Execute visual and data changes through ${call} on the \`revyme-builder\` MCP server (\`fragments_insert\`, \`fragments_replace\`, \`styles_set\`, \`text_set\`, \`observe_selection\`, \`pages_list\`, \`meta_guide\`, \`meta_tools\`, \`codeFiles_read\`). Note: MCP tool names use underscores (\`_\`) instead of dots (\`.\`).`,
-      'Use the 2-3 call Fast-Path for single sections/cards/buttons/screenshots (`observe_selection` / `pages_list` -> `fragments_insert` or `fragments_replace`), and resolve any `PLAN_VALIDATION_FAILED` bounce directly with `styles_set`.',
+      'Use the 2-3 call Fast-Path for single sections/cards/buttons/screenshots (`observe_selection` / `pages_list` -> `fragments_insert` or `fragments_replace`), with `responsive={{ "tablet": { ... }, "mobile": { ... } }}` on every node whose layout changes, and resolve any `PLAN_VALIDATION_FAILED` bounce directly with `styles_set`.',
     ].join('\n'));
   } else {
     parts.push([
