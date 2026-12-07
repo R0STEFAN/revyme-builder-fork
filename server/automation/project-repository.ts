@@ -18,7 +18,15 @@ import {
   readProjectLocalReceipts,
   writeProjectLocalReceipt,
   readDuplicateOrigin,
+  readGitBranchHeader,
 } from '../folder-storage';
+import {
+  commitProjectChanges,
+  createProjectBranch,
+  deleteProjectBranch,
+  switchProjectBranch,
+} from '../git/git-operations';
+import { runGit } from '../git/git-tools';
 import type {
   Scope,
   Snapshot,
@@ -177,7 +185,9 @@ export class LocalProjectRepository implements ProjectRepository {
 
     const activeBranchId = record.data.activeBranchId || 'main';
     const isWorkingTreeBranch =
-      branchId === 'main' || (opts.isFolder && opts.hasGit && activeBranchId === branchId);
+      opts.isFolder && opts.hasGit
+        ? activeBranchId === branchId
+        : branchId === 'main';
 
     let targetFiles: Record<string, string>;
     if (isWorkingTreeBranch) {
@@ -268,20 +278,99 @@ export class LocalProjectRepository implements ProjectRepository {
     return changedFiles;
   }
 
+  private isIgnoredBranchTreePath(relPath: string): boolean {
+    const parts = relPath.split('/');
+    if (parts.some((p) => p === '.git' || p === '.revyme' || p === 'node_modules' || p === '.next' || p === 'out' || p === 'dist')) {
+      return true;
+    }
+    if (
+      relPath === '.gitignore' ||
+      relPath === '.gitattributes' ||
+      relPath === '.DS_Store' ||
+      relPath === 'Thumbs.db' ||
+      relPath === '_meta/history.json' ||
+      relPath === '_meta/agent-chats.json' ||
+      relPath === 'public/uploads' ||
+      relPath.startsWith('public/uploads/')
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private async readGitBranchFiles(
+    projectDir: string,
+    targetBranch: string,
+    workingTreeFiles: Record<string, string>,
+  ): Promise<Record<string, string>> {
+    const files: Record<string, string> = {};
+    const treeRes = await runGit(
+      projectDir,
+      ['--literal-pathspecs', 'ls-tree', '-r', '-z', '--full-tree', `refs/heads/${targetBranch}`],
+      { allowNonZero: true },
+    );
+
+    if (treeRes.exitCode === 0 && treeRes.stdout) {
+      const entries = treeRes.stdout.split('\0').filter(Boolean);
+      for (const entry of entries) {
+        const tabIdx = entry.indexOf('\t');
+        if (tabIdx === -1) continue;
+        const meta = entry.slice(0, tabIdx).trim().split(/\s+/);
+        const objType = meta[1];
+        const sha = meta[2];
+        const relPath = entry.slice(tabIdx + 1);
+        if (objType !== 'blob' || !sha || !relPath || this.isIgnoredBranchTreePath(relPath)) {
+          continue;
+        }
+        const blobRes = await runGit(projectDir, ['cat-file', '-p', sha]);
+        files[relPath] = blobRes.stdout;
+      }
+    }
+
+    for (const [p, content] of Object.entries(workingTreeFiles)) {
+      if (p.startsWith('_meta/') && typeof content === 'string') {
+        files[p] = content;
+      }
+    }
+    return files;
+  }
+
   async getSnapshot(scope: Scope): Promise<Snapshot | null> {
     const record = getProject(scope.projectId, this.dataDir);
     if (!record) return null;
 
     const revision = typeof record.revision === 'number' ? record.revision : 1;
     const branchId = scope.branchId || 'main';
-    const activeBranchId = record.data?.activeBranchId || 'main';
-    const hasGit =
-      isFolderProject(scope.projectId, this.dataDir) &&
-      fs.existsSync(path.join(getProjectDir(scope.projectId, this.dataDir), '.git'));
+    const projectDir = isFolderProject(scope.projectId, this.dataDir)
+      ? getProjectDir(scope.projectId, this.dataDir)
+      : null;
+    const hasGit = Boolean(projectDir && fs.existsSync(path.join(projectDir, '.git')));
+    const gitHeader = hasGit && projectDir ? readGitBranchHeader(projectDir) : null;
+    const activeBranchId = gitHeader ? gitHeader.activeBranchId : (record.data?.activeBranchId || 'main');
+    const workingTreeFiles: Record<string, string> = record.data?.files || {};
 
     let filesMap: Record<string, string> = {};
-    if (branchId === 'main') {
-      filesMap = record.data?.files || {};
+    let mainFilesMap: Record<string, string> = workingTreeFiles;
+
+    if (hasGit && projectDir && gitHeader) {
+      if (!gitHeader.branchNames.includes(branchId)) {
+        return null;
+      }
+      if (branchId === activeBranchId) {
+        filesMap = workingTreeFiles;
+      } else {
+        filesMap = await this.readGitBranchFiles(projectDir, branchId, workingTreeFiles);
+      }
+
+      if (activeBranchId !== 'main') {
+        if (branchId === 'main') {
+          mainFilesMap = filesMap;
+        } else if (gitHeader.branchNames.includes('main')) {
+          mainFilesMap = await this.readGitBranchFiles(projectDir, 'main', workingTreeFiles);
+        }
+      }
+    } else if (branchId === 'main') {
+      filesMap = workingTreeFiles;
     } else {
       const branch = record.data?.branches?.[branchId];
       if (branch && branch.files) {
@@ -291,11 +380,9 @@ export class LocalProjectRepository implements ProjectRepository {
         for (const [p, content] of Object.entries(branch.files)) {
           if (!p.startsWith('_meta/') && typeof content === 'string') filesMap[p] = content;
         }
-        for (const [p, content] of Object.entries(record.data?.files || {})) {
+        for (const [p, content] of Object.entries(workingTreeFiles)) {
           if (p.startsWith('_meta/') && typeof content === 'string') filesMap[p] = content;
         }
-      } else if (hasGit && activeBranchId === branchId) {
-        filesMap = record.data?.files || {};
       } else {
         return null;
       }
@@ -307,7 +394,7 @@ export class LocalProjectRepository implements ProjectRepository {
       files: new Map(Object.entries(filesMap)),
       config: record.data?.settings || {},
       branches: record.data?.branches || {},
-      mainFiles: record.data?.files || {},
+      mainFiles: mainFilesMap,
       activeBranchId,
     };
   }
@@ -542,9 +629,122 @@ export class LocalProjectRepository implements ProjectRepository {
       }
 
       const hasGit = fs.existsSync(path.join(projectDir, '.git'));
-      const activeBranchId = existing?.data?.activeBranchId || 'main';
-      const isWorkingTreeBranch =
-        branchId === 'main' || (hasGit && activeBranchId === branchId);
+      const gitHeader = hasGit ? readGitBranchHeader(projectDir) : null;
+      const activeBranchId = gitHeader
+        ? gitHeader.activeBranchId
+        : (existing?.data?.activeBranchId || 'main');
+      const isWorkingTreeBranch = hasGit
+        ? activeBranchId === branchId
+        : branchId === 'main';
+
+      if (existsNow && !plan.projectAction && hasGit && !isWorkingTreeBranch) {
+        if (!gitHeader!.branchNames.includes(branchId)) {
+          throw new ConflictError('BRANCH_NOT_FOUND', `Branch "${branchId}" does not exist.`);
+        }
+        throw new ConflictError(
+          'BRANCH_MISMATCH',
+          `Expected branch "${branchId}", but repository is on "${activeBranchId}"`
+        );
+      }
+
+      // Git-backed branch lifecycle actions for folder projects with `.git/`
+      if (
+        existsNow &&
+        hasGit &&
+        plan.projectAction &&
+        (plan.projectAction.kind === 'branch.create' ||
+          plan.projectAction.kind === 'branch.switch' ||
+          plan.projectAction.kind === 'branch.delete' ||
+          plan.projectAction.kind === 'branch.apply')
+      ) {
+        const action = plan.projectAction;
+        let expectedBranchAfterAction: string | undefined;
+        let upsert: Record<string, string> = {};
+        let remove: string[] = [];
+        const changedFiles: string[] = [];
+
+        if (action.kind === 'branch.create') {
+          await createProjectBranch(projectId, action.id, action.from, this.dataDir);
+          expectedBranchAfterAction = action.id;
+        } else if (action.kind === 'branch.switch') {
+          await switchProjectBranch(projectId, action.id, this.dataDir);
+          expectedBranchAfterAction = action.id;
+        } else if (action.kind === 'branch.delete') {
+          if (activeBranchId === action.id && action.id !== 'main') {
+            await switchProjectBranch(projectId, 'main', this.dataDir);
+          }
+          await deleteProjectBranch(projectId, action.id, true, this.dataDir);
+        } else if (action.kind === 'branch.apply') {
+          if (activeBranchId !== 'main') {
+            await switchProjectBranch(projectId, 'main', this.dataDir);
+          }
+          expectedBranchAfterAction = 'main';
+          for (const change of action.mainChanges) {
+            changedFiles.push(change.path);
+            if (this.isFolderUploadPath(change.path)) {
+              continue;
+            }
+            if (change.content === null) {
+              remove.push(change.path);
+            } else {
+              upsert[change.path] = change.content;
+            }
+          }
+        }
+
+        let updatedRevision = currentRevision + 1;
+        try {
+          const updated = applyFolderFileDelta(
+            projectId,
+            { upsert, remove },
+            {
+              baseRevision: plan.baseRevision,
+              ...(expectedBranchAfterAction !== undefined
+                ? { expectedBranch: expectedBranchAfterAction }
+                : {}),
+            },
+            this.dataDir
+          );
+          if (typeof updated.revision === 'number') {
+            updatedRevision = updated.revision;
+          }
+        } catch (err: any) {
+          if (err?.code === 'REVISION_CONFLICT') {
+            throw new ConflictError('REVISION_CONFLICT', err.message);
+          }
+          if (err?.code === 'BRANCH_MISMATCH') {
+            throw new ConflictError('BRANCH_MISMATCH', err.message);
+          }
+          throw err;
+        }
+
+        if (action.kind === 'branch.apply') {
+          this.syncUploadChanges(projectId, action.mainChanges);
+          const statusRes = await runGit(projectDir, ['status', '--porcelain'], {
+            allowNonZero: true,
+          });
+          if (statusRes.exitCode === 0 && statusRes.stdout.trim()) {
+            await commitProjectChanges(
+              projectId,
+              { message: `Apply branch ${action.id} to main`, all: true },
+              this.dataDir
+            );
+          }
+        }
+
+        const receipt: Receipt = {
+          operationId: plan.operationId,
+          projectId,
+          branchId,
+          revision: updatedRevision,
+          planHash: plan.planHash,
+          changedFiles,
+          createdIds: [...plan.createdIds],
+        };
+        writeProjectLocalReceipt(projectId, plan.operationId, receipt, this.dataDir);
+        this.receiptsCache.set(`${projectId}:${plan.operationId}`, receipt);
+        return receipt;
+      }
 
       // Incremental delta path for pure file changes on existing folder working tree
       if (existsNow && !plan.projectAction && isWorkingTreeBranch) {
@@ -569,7 +769,10 @@ export class LocalProjectRepository implements ProjectRepository {
           const updated = applyFolderFileDelta(
             projectId,
             { upsert, remove },
-            { baseRevision: plan.baseRevision },
+            {
+              baseRevision: plan.baseRevision,
+              ...(hasGit ? { expectedBranch: branchId } : {}),
+            },
             this.dataDir
           );
           if (typeof updated.revision === 'number') {
@@ -578,6 +781,9 @@ export class LocalProjectRepository implements ProjectRepository {
         } catch (err: any) {
           if (err?.code === 'REVISION_CONFLICT') {
             throw new ConflictError('REVISION_CONFLICT', err.message);
+          }
+          if (err?.code === 'BRANCH_MISMATCH') {
+            throw new ConflictError('BRANCH_MISMATCH', err.message);
           }
           throw err;
         }
@@ -600,6 +806,10 @@ export class LocalProjectRepository implements ProjectRepository {
 
       // Full write path: new folder project initialization, non-main revyme-v2 branch, or projectAction
       const record = existing || this.createEmptyRecord(projectId);
+      if (hasGit && gitHeader) {
+        record.data ||= { format: 'revyme-v2', files: {} };
+        record.data.activeBranchId = activeBranchId;
+      }
       const changedFiles = this.applyChangesAndActionToRecord(record, plan, {
         isFolder: true,
         hasGit,
@@ -611,7 +821,7 @@ export class LocalProjectRepository implements ProjectRepository {
       record.fileCount = Object.keys(record.data.files).length;
 
       try {
-        writeFolderProject(record, this.dataDir);
+        writeFolderProject(record, this.dataDir, hasGit ? { expectedBranch: branchId } : undefined);
       } catch (err: any) {
         if (err?.code === 'BRANCH_MISMATCH') {
           throw new ConflictError('BRANCH_MISMATCH', err.message);
