@@ -10,8 +10,10 @@ describe('agent provider config', () => {
     expect(store.get(isAgentConfiguredAtom)).toBe(true);   // no key needed
   });
 
-  it('only the local CLI is keyless; every BYOK provider needs one', () => {
-    expect(providerNeedsKey('claude-cli')).toBe(false);
+  it('the local CLIs are keyless too; every BYOK provider needs one', () => {
+    for (const p of ['claude-cli', 'opencode', 'vibe'] as const) {
+      expect(providerNeedsKey(p)).toBe(false);
+    }
     for (const p of ['anthropic', 'openai', 'google', 'openrouter'] as const) {
       expect(providerNeedsKey(p)).toBe(true);
     }
@@ -23,8 +25,10 @@ describe('agent provider config', () => {
     expect(store.get(isAgentConfiguredAtom)).toBe(true);
   });
 
-  it('every provider has a default model except the CLI, which follows its own', () => {
+  it('every provider has a default model except the CLIs, which follow their own', () => {
     expect(DEFAULT_MODELS['claude-cli']).toBe('');
+    expect(DEFAULT_MODELS.opencode).toBe('');
+    expect(DEFAULT_MODELS.vibe).toBe('');
     for (const p of ['anthropic', 'openai', 'google', 'openrouter'] as const) {
       expect(DEFAULT_MODELS[p].length).toBeGreaterThan(0);
     }

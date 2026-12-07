@@ -3,12 +3,13 @@
 // From Simple Icons (simpleicons.org, CC0), v16.32.0: one 24×24 path each.
 // Claude and Gemini in their brand colours; OpenAI's mark is monochrome by
 // brand, so it takes the text colour (currentColor) and follows the theme.
+// Mistral in its orange; OpenCode's mark is a monochrome glyph (currentColor).
 
 import type { VibeModel } from '@/ai/vibe-models';
 
 type Vendor = VibeModel['vendor'];
 
-const MARKS: Record<Vendor, { d: string; color?: string; title: string }> = {
+const MARKS: Record<Vendor, { d: string; color?: string; title: string } | null> = {
   anthropic: {
     title: 'Claude',
     color: '#D97757',
@@ -23,6 +24,17 @@ const MARKS: Record<Vendor, { d: string; color?: string; title: string }> = {
     color: '#8E75B2',
     d: 'M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 2.19.93 3.81 2.55t2.55 3.81',
   },
+  mistral: {
+    title: 'Mistral',
+    color: '#FA520F',
+    d: 'M17.143 3.429v3.428h-3.429v3.429h-3.428V6.857H6.857V3.43H3.43v13.714H0v3.428h10.286v-3.428H6.857v-3.429h3.429v3.429h3.429v-3.429h3.428v3.429h-3.428v3.428H24v-3.428h-3.43V3.429z',
+  },
+  opencode: {
+    title: 'OpenCode',
+    d: 'M22 24H2V0h20zM17 4.8H7v14.4h10z',
+  },
+  // A provider with no mark of its own in this set: the header reads without one.
+  other: null,
 };
 
 export function VendorLogo({ vendor, size = 11, className = '' }: { vendor: Vendor; size?: number; className?: string }) {

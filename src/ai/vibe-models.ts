@@ -9,10 +9,12 @@
 import { trace } from '@/shared/debug-trace';
 
 export interface VibeModel {
-  /** OpenRouter model slug — sent verbatim in the freeform turn body. */
+  /** OpenRouter model slug — sent verbatim in the freeform turn body. On a
+   *  local engine (OpenCode, Vibe) it is the id that engine takes. */
   id: string;
   label: string;
-  vendor: 'anthropic' | 'openai' | 'google';
+  /** The model's maker on credits; the provider it comes through on OpenCode. */
+  vendor: 'anthropic' | 'openai' | 'google' | 'mistral' | 'opencode' | 'other';
   tier: 'fast' | 'standard' | 'best';
 }
 
@@ -61,6 +63,9 @@ export const VENDOR_LABELS: Record<VibeModel['vendor'], string> = {
   anthropic: 'Claude',
   openai: 'ChatGPT',
   google: 'Gemini',
+  mistral: 'Mistral',
+  opencode: 'OpenCode',
+  other: 'Other',
 };
 
 export interface VibeModelCatalog {
@@ -71,6 +76,71 @@ export interface VibeModelCatalog {
 }
 
 let catalogCache = new Map<string, Promise<VibeModelCatalog>>();
+const engineCache = new Map<string, Promise<VibeModelCatalog>>();
+
+/** Where to ask for a catalog: the configured service, then the local bridge,
+ *  then this origin (the bridge proxied behind the builder). */
+function catalogUrls(agent?: string): string[] {
+  const urls = [
+    agent ? `${AI_SERVICE_URL}/api/agent/models?agent=${encodeURIComponent(agent)}` : `${AI_SERVICE_URL}/api/freeform/models`,
+  ];
+  if (!AI_SERVICE_URL.includes('127.0.0.1:8082') && !AI_SERVICE_URL.includes('localhost:8082')) {
+    urls.push(agent ? `http://127.0.0.1:8082/api/agent/models?agent=${encodeURIComponent(agent)}` : 'http://127.0.0.1:8082/api/freeform/models');
+  }
+  if (typeof window !== 'undefined' && window.location.origin && !urls.some((u) => u.startsWith(window.location.origin))) {
+    urls.push(agent ? `${window.location.origin}/api/agent/models?agent=${encodeURIComponent(agent)}` : `${window.location.origin}/api/freeform/models`);
+  }
+  return urls;
+}
+
+/** One row of a fetched catalog, or null when it is not shaped like a model. */
+function toVibeModel(m: unknown): VibeModel | null {
+  if (!m || typeof m !== 'object') return null;
+  const { id, label, vendor, tier } = m as Record<string, unknown>;
+  if (typeof id !== 'string' || typeof label !== 'string') return null;
+  const vendors: VibeModel['vendor'][] = ['anthropic', 'openai', 'google', 'mistral', 'opencode', 'other'];
+  const tiers: VibeModel['tier'][] = ['fast', 'standard', 'best'];
+  return {
+    id,
+    label,
+    vendor: (vendors as string[]).includes(vendor as string) ? (vendor as VibeModel['vendor']) : 'other',
+    tier: (tiers as string[]).includes(tier as string) ? (tier as VibeModel['tier']) : 'standard',
+  };
+}
+
+export type LocalEngine = 'opencode' | 'vibe';
+
+/** A local engine's models (GET /api/agent/models?agent=<engine>). Unlike the
+ *  credit catalog there is no static mirror to fall back on: an engine the
+ *  service cannot list shows none of its own rather than Revyme's. An empty
+ *  list is a real answer (a CLI with no provider connected) and is kept; a
+ *  failed ask is not cached. */
+export async function fetchEngineModels(engine: LocalEngine, forceRefresh = false): Promise<VibeModelCatalog> {
+  if (forceRefresh) engineCache.delete(engine);
+  const existing = engineCache.get(engine);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    for (const u of catalogUrls(engine)) {
+      try {
+        const r = await fetch(u);
+        if (!r.ok) continue;
+        const d = (await r.json()) as { models?: unknown; defaultModel?: unknown };
+        const models = (Array.isArray(d.models) ? d.models : []).map(toVibeModel).filter((m): m is VibeModel => m !== null);
+        trace.action('engine-models:fetched', { engine, count: models.length, url: u });
+        return { models, defaultModel: typeof d.defaultModel === 'string' ? d.defaultModel : '' };
+      } catch {
+        // try next fallback url
+      }
+    }
+    trace.error('engine-models:fetch-failed', { engine });
+    engineCache.delete(engine); // retry next time — do not cache the failure
+    return { models: [], defaultModel: '' };
+  })();
+
+  engineCache.set(engine, promise);
+  return promise;
+}
 
 /** Fetch the live catalog dynamically per agent; on failure return the static
  *  mirror WITHOUT caching, so a later open retries the service. */
@@ -82,20 +152,8 @@ export function fetchVibeModels(agent?: string, forceRefresh = false): Promise<V
   const existing = catalogCache.get(cacheKey);
   if (existing) return existing;
 
-  const url = agent
-    ? `${AI_SERVICE_URL}/api/agent/models?agent=${encodeURIComponent(agent)}`
-    : `${AI_SERVICE_URL}/api/freeform/models`;
-
   const promise = (async () => {
-    const urls = [
-      agent ? `${AI_SERVICE_URL}/api/agent/models?agent=${encodeURIComponent(agent)}` : `${AI_SERVICE_URL}/api/freeform/models`,
-    ];
-    if (!AI_SERVICE_URL.includes('127.0.0.1:8082') && !AI_SERVICE_URL.includes('localhost:8082')) {
-      urls.push(agent ? `http://127.0.0.1:8082/api/agent/models?agent=${encodeURIComponent(agent)}` : 'http://127.0.0.1:8082/api/freeform/models');
-    }
-    if (typeof window !== 'undefined' && window.location.origin && !urls.some((u) => u.startsWith(window.location.origin))) {
-      urls.push(agent ? `${window.location.origin}/api/agent/models?agent=${encodeURIComponent(agent)}` : `${window.location.origin}/api/freeform/models`);
-    }
+    const urls = catalogUrls(agent);
 
     for (const u of urls) {
       try {
@@ -126,6 +184,7 @@ export function fetchVibeModels(agent?: string, forceRefresh = false): Promise<V
 /** Test seam. */
 export function resetVibeModelCache(): void {
   catalogCache.clear();
+  engineCache.clear();
 }
 
 /** Display label for a model id — falls back to the slug tail so an id the
@@ -140,7 +199,7 @@ export function vibeModelLabel(id: string | undefined, models: VibeModel[]): str
 
 /** Group models by vendor in a stable vendor order for the select popup. */
 export function groupByVendor(models: VibeModel[]): Array<{ vendor: VibeModel['vendor']; label: string; models: VibeModel[] }> {
-  const order: VibeModel['vendor'][] = ['anthropic', 'openai', 'google'];
+  const order: VibeModel['vendor'][] = ['anthropic', 'openai', 'google', 'mistral', 'opencode', 'other'];
   return order
     .map((vendor) => ({ vendor, label: VENDOR_LABELS[vendor], models: models.filter((m) => m.vendor === vendor) }))
     .filter((g) => g.models.length > 0);

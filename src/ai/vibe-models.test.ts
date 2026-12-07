@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 vi.mock('@/shared/debug-trace', () => ({ trace: { action: vi.fn(), fn: vi.fn(), error: vi.fn() } }));
 import {
-  fetchVibeModels, resetVibeModelCache, vibeModelLabel, groupByVendor,
+  fetchVibeModels, fetchEngineModels, resetVibeModelCache, vibeModelLabel, groupByVendor,
   FALLBACK_MODELS, FALLBACK_DEFAULT, type VibeModel,
 } from './vibe-models';
 
@@ -78,5 +78,46 @@ describe('fetchVibeModels', () => {
     const result = await fetchVibeModels();
     expect(result.models).toEqual(FALLBACK_MODELS);
     expect(result.defaultModel).toBe(FALLBACK_DEFAULT);
+  });
+});
+
+describe("fetchEngineModels (a local CLI's catalog)", () => {
+  beforeEach(() => resetVibeModelCache());
+  afterEach(() => vi.unstubAllGlobals());
+
+  const OPENCODE = [
+    { id: 'mistral/zai-glm-5-4', label: 'Zai GLM 5.4', vendor: 'mistral', tier: 'standard' },
+    { id: 'weird/thing', label: 'Thing', vendor: 'no-such-vendor', tier: 'best' },
+    { label: 'no id' },
+  ];
+
+  it('asks for that engine and keeps what it says, shaping what it can', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ models: OPENCODE, defaultModel: 'mistral/zai-glm-5-4' }) });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const catalog = await fetchEngineModels('opencode');
+    expect(fetchMock.mock.calls[0]![0]).toContain('/api/agent/models?agent=opencode');
+    expect(catalog.models.map((m) => m.id)).toEqual(['mistral/zai-glm-5-4', 'weird/thing']);
+    expect(catalog.models[1]).toMatchObject({ vendor: 'other', tier: 'best' });
+    expect(catalog.defaultModel).toBe('mistral/zai-glm-5-4');
+    // Cached for the session.
+    await fetchEngineModels('opencode');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await fetchEngineModels('opencode', true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('an empty list is a real answer — never the credit mirror', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ models: [], defaultModel: '' }) }));
+    expect(await fetchEngineModels('vibe')).toEqual({ models: [], defaultModel: '' });
+    expect(await fetchEngineModels('vibe')).toEqual({ models: [], defaultModel: '' });
+  });
+
+  it('a failed ask yields nothing and is retried next time', async () => {
+    const fetchMock = vi.fn().mockRejectedValue(new Error('down'));
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await fetchEngineModels('opencode')).toEqual({ models: [], defaultModel: '' });
+    expect(await fetchEngineModels('opencode')).toEqual({ models: [], defaultModel: '' });
+    expect(fetchMock).toHaveBeenCalled();
   });
 });

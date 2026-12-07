@@ -840,7 +840,7 @@ export default function AgentChat() {
     : null;
   const emptyMessage = configured
     ? copy.empty
-    : 'The agent runs on Revyme credits, which this AI service does not offer.';
+    : 'This AI service offers no engine the chat can run on.';
   const visiblePendingQueued = pendingQueued && queued?.nonce === pendingQueued.nonce && consumedQueuedNonce !== pendingQueued.nonce
     ? pendingQueued
     : null;
@@ -1004,7 +1004,7 @@ export default function AgentChat() {
             placeholder={configured ? copy.placeholder
               : reachable === false ? 'Can\u2019t reach the Revyme AI service — retrying…'
               : engines && engines.length === 0 ? 'No agent runs on this server'
-              : 'This AI service does not run Revyme credits'}
+              : 'This AI service runs no engine for the chat'}
             onScroll={(e) => { if (mirrorRef.current) mirrorRef.current.scrollTop = e.currentTarget.scrollTop; }}
             className={`relative block w-full resize-none bg-transparent px-3 py-2.5 text-xs leading-relaxed placeholder:text-[var(--text-tertiary)] focus:outline-none ${
               draftHasSkill ? 'scrollbar-hide text-transparent caret-[var(--text-primary)]' : 'text-[var(--text-primary)]'

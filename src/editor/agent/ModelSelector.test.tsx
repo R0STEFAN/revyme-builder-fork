@@ -7,11 +7,31 @@ import { ModelSelector, modelChoices, currentChoice } from './ModelSelector';
 import {
   agentConfigAtom, agentEnginesAtom, agentServiceReachableAtom, agentEffortAtom, effortFor, effortWire, type AgentProviderConfig,
 } from '@/code/stores/agent-chat-store';
-import { FALLBACK_MODELS, FALLBACK_DEFAULT, FALLBACK_RETIRED } from '@/ai/vibe-models';
+import { FALLBACK_MODELS, FALLBACK_DEFAULT, FALLBACK_RETIRED, type VibeModelCatalog } from '@/ai/vibe-models';
+
+/** What the local CLIs answer with (the bridge's own catalogs, in short). */
+const OPENCODE: VibeModelCatalog = {
+  models: [
+    { id: 'mistral/zai-glm-5-4', label: 'Zai GLM 5.4', vendor: 'mistral', tier: 'standard' },
+    { id: 'opencode/tinsel-alpha-free', label: 'Tinsel Alpha Free', vendor: 'opencode', tier: 'standard' },
+  ],
+  defaultModel: 'mistral/zai-glm-5-4',
+};
+const VIBE: VibeModelCatalog = {
+  models: [
+    { id: '', label: 'Vibe default', vendor: 'mistral', tier: 'standard' },
+    { id: 'mistral-large-4-0', label: 'Mistral Large 4', vendor: 'mistral', tier: 'standard' },
+  ],
+  defaultModel: '',
+};
 
 vi.mock('@/ai/vibe-models', async (orig) => {
   const real = await orig<typeof import('@/ai/vibe-models')>();
-  return { ...real, fetchVibeModels: vi.fn(async () => ({ models: real.FALLBACK_MODELS, defaultModel: real.FALLBACK_DEFAULT })) };
+  return {
+    ...real,
+    fetchVibeModels: vi.fn(async () => ({ models: real.FALLBACK_MODELS, defaultModel: real.FALLBACK_DEFAULT })),
+    fetchEngineModels: vi.fn(async (engine: string) => (engine === 'opencode' ? OPENCODE : VIBE)),
+  };
 });
 
 const CATALOG = { models: FALLBACK_MODELS, defaultModel: FALLBACK_DEFAULT, retired: FALLBACK_RETIRED };
@@ -46,6 +66,30 @@ describe('modelChoices', () => {
     // Picked Opus 4.8 before it left the catalog — still an Opus, not Flash.
     expect(currentChoice(rows, cfg('revyme', 'anthropic/claude-opus-4.8'), CATALOG)?.label).toBe('Claude Opus 5.5');
   });
+
+  it('an installed local CLI adds its models under one header of its own, after the credit vendors', () => {
+    const rows = modelChoices(['revyme', 'opencode', 'vibe'], CATALOG, { opencode: OPENCODE, vibe: VIBE });
+    expect([...new Set(rows.map((r) => r.group))]).toEqual(['Claude', 'ChatGPT', 'Gemini', 'OpenCode', 'Vibe (Mistral)']);
+    const openCode = rows.filter((r) => r.provider === 'opencode');
+    expect(openCode.map((r) => r.model)).toEqual(['mistral/zai-glm-5-4', 'opencode/tinsel-alpha-free']);
+    // The provider a model comes through, since the row itself does not say.
+    expect(openCode.map((r) => r.note)).toEqual(['mistral', 'opencode']);
+    const vibe = rows.filter((r) => r.provider === 'vibe');
+    expect(vibe.map((r) => r.label)).toEqual(['Vibe default', 'Mistral Large 4']);
+    expect(vibe[1]!.note).toBe('mistral-large-4-0');
+  });
+
+  it('a local CLI is listed only when the service runs it, and only once its models have arrived', () => {
+    expect(modelChoices(['revyme'], CATALOG, { opencode: OPENCODE }).some((r) => r.provider === 'opencode')).toBe(false);
+    expect(modelChoices(['revyme', 'opencode'], CATALOG).some((r) => r.provider === 'opencode')).toBe(false);
+    expect(modelChoices(['revyme', 'opencode'], CATALOG, { opencode: OPENCODE }).filter((r) => r.provider === 'opencode')).toHaveLength(2);
+  });
+
+  it('a local model the CLI no longer lists reads as that CLI\'s default', () => {
+    const rows = modelChoices(['revyme', 'opencode'], CATALOG, { opencode: OPENCODE });
+    expect(currentChoice(rows, cfg('opencode', 'gone/model'), CATALOG, { opencode: OPENCODE })?.model).toBe('mistral/zai-glm-5-4');
+    expect(currentChoice(rows, cfg('opencode', 'opencode/tinsel-alpha-free'), CATALOG, { opencode: OPENCODE })?.label).toBe('Tinsel Alpha Free');
+  });
 });
 
 describe('ModelSelector', () => {
@@ -74,11 +118,52 @@ describe('ModelSelector', () => {
     expect(screen.getByTestId('agent-model-select').textContent).toContain('Claude Sonnet 5');
   });
 
-  it('no credits on the service (the open-source builder): a disabled "No agent" chip', () => {
+  it('no engine at all on the service: a disabled "No agent" chip', () => {
     mount([], cfg('revyme', 'anthropic/claude-sonnet-5'));
     const chip = screen.getByTestId('agent-model-select') as HTMLButtonElement;
     expect(chip.disabled).toBe(true);
     expect(chip.textContent).toContain('No agent');
+  });
+
+  it('OpenCode installed: its models under an OpenCode header, each with its provider; picking one stores it and the chip shows it', async () => {
+    const store = mount(['revyme', 'opencode'], cfg('revyme', 'anthropic/claude-sonnet-5'));
+    fireEvent.click(screen.getByTestId('agent-model-select'));
+    const row = await screen.findByText('Zai GLM 5.4');
+    // The header carries the engine's own mark, not the model maker's.
+    const header = screen.getByText('OpenCode').parentElement!;
+    expect(header.querySelector('svg[data-vendor="opencode"]')).toBeTruthy();
+    expect(row.closest('button')!.textContent).toContain('mistral');
+    expect(screen.getByText('Tinsel Alpha Free').closest('button')!.textContent).toContain('opencode');
+    // The credit models are still there, above (the chip shows one of them too).
+    expect(screen.getAllByText('Claude Sonnet 5').length).toBeGreaterThan(0);
+    fireEvent.click(row);
+    expect(store.get(agentConfigAtom)).toEqual({ provider: 'opencode', model: 'mistral/zai-glm-5-4', apiKey: '' });
+    const chip = screen.getByTestId('agent-model-select');
+    expect(chip.textContent).toContain('Zai GLM 5.4');
+    expect(chip.querySelector('svg[data-vendor="mistral"]')).toBeTruthy();
+    expect(chip.getAttribute('title')).toContain('local OpenCode CLI');
+  });
+
+  it('Vibe installed: its default first, then its catalog, under a Mistral-marked header', async () => {
+    const store = mount(['revyme', 'vibe'], cfg('vibe'));
+    // The stored default needs no catalog to be shown.
+    expect(screen.getByTestId('agent-model-select').textContent).toContain('Default');
+    fireEvent.click(screen.getByTestId('agent-model-select'));
+    await screen.findByText('Mistral Large 4');
+    expect(screen.getByText('Vibe (Mistral)').parentElement!.querySelector('svg[data-vendor="mistral"]')).toBeTruthy();
+    fireEvent.click(screen.getByText('Mistral Large 4'));
+    expect(store.get(agentConfigAtom)).toEqual({ provider: 'vibe', model: 'mistral-large-4-0', apiKey: '' });
+    expect(screen.getByTestId('agent-model-select').textContent).toContain('Mistral Large 4');
+  });
+
+  it('a service with a local CLI but no credits still runs the chat, on that CLI alone', async () => {
+    mount(['opencode'], cfg('revyme', 'anthropic/claude-sonnet-5'));
+    const chip = screen.getByTestId('agent-model-select') as HTMLButtonElement;
+    expect(chip.disabled).toBe(false);
+    fireEvent.click(chip);
+    await screen.findByText('Zai GLM 5.4');
+    expect(screen.queryByText('Claude')).toBeNull();
+    expect(screen.getByText('OpenCode')).toBeTruthy();
   });
 });
 

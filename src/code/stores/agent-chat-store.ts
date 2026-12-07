@@ -10,6 +10,7 @@
 import { atom } from 'jotai';
 import { atomWithStorage } from 'jotai/utils';
 import type { ChangePart } from '@/code/project/change-parts';
+import type { LocalEngine } from '@/ai/vibe-models';
 
 export type AgentStatus = 'idle' | 'running' | 'error';
 
@@ -97,13 +98,28 @@ export interface AgentTurn {
 export interface AgentProviderConfig {
   /** `revyme` runs on REVYME CREDITS — the service's own key, billed to the
    *  workspace; the only engine on Revyme cloud (ai-generator
-   *  agent/engine-policy.ts). `claude-cli` runs the turn on the local Claude
-   *  Code SUBSCRIPTION via the `claude` binary — no key, no per-token cost.
-   *  Every other provider is BYOK: the key is sent with the request and never
-   *  stored server-side. Those two are for self-hosted / local installs. */
-  provider: 'revyme' | 'claude-cli' | 'anthropic' | 'openai' | 'google' | 'openrouter';
+   *  agent/engine-policy.ts). `opencode` and `vibe` run the turn on a LOCAL
+   *  CLI the user installed — OpenCode on its own providers and models,
+   *  Mistral Vibe on a Mistral account — with no key here and no credits.
+   *  `claude-cli` runs the turn on the local Claude Code SUBSCRIPTION via the
+   *  `claude` binary. Every other provider is BYOK: the key is sent with the
+   *  request and never stored server-side. All but `revyme` and the two
+   *  local CLIs are for self-hosted / local installs. */
+  provider: 'revyme' | 'opencode' | 'vibe' | 'claude-cli' | 'anthropic' | 'openai' | 'google' | 'openrouter';
   model: string;
   apiKey: string;
+}
+
+/** The engines the model select can run a turn on: credits, or a local CLI
+ *  the connected service found installed. */
+export type ChatEngine = 'revyme' | LocalEngine;
+
+export function isChatEngine(p: AgentProviderConfig['provider'] | null | undefined): p is ChatEngine {
+  return p === 'revyme' || p === 'opencode' || p === 'vibe';
+}
+
+export function isLocalEngine(p: AgentProviderConfig['provider'] | null | undefined): p is LocalEngine {
+  return p === 'opencode' || p === 'vibe';
 }
 
 export const agentStatusAtom = atom<AgentStatus>('idle');
@@ -195,6 +211,9 @@ export const DEFAULT_MODELS: Record<AgentProviderConfig['provider'], string> = {
   // A catalog id (ai-generator providers/model-catalog.ts) — the server clamps
   // anything else to its default, so credits can never run an arbitrary model.
   revyme: 'anthropic/claude-sonnet-5',
+  // A local CLI with no model asked for runs on the one its own config names.
+  opencode: '',
+  vibe: '',
   'claude-cli': '',                 // whatever the CLI is configured to use
   anthropic: 'claude-sonnet-4-6',
   openai: 'gpt-oss-120b-medium',
@@ -213,10 +232,11 @@ export const agentConfigAtom = atomWithStorage<AgentProviderConfig>('revyme.agen
 /**
  * The engines the CONNECTED AI SERVICE runs the agent on (GET
  * /api/agent/engines — ai-generator agent/engine-policy.ts): credits only on
- * Revyme cloud; credits (when keyed), the local CLI and pasted keys on a local
- * service; NOTHING when no service is reachable — the open-source builder
- * ships without one, so it has no agent to configure. Asked, not derived from
- * this build's flags: only the service knows what it will run.
+ * Revyme cloud; credits (when keyed), a local CLI (OpenCode, Mistral Vibe,
+ * Claude Code) and pasted keys on a local service; NOTHING when no service is
+ * reachable — the open-source builder ships without one, so it has no agent
+ * to configure. Asked, not derived from this build's flags: only the service
+ * knows what it will run, and which CLIs are installed.
  * `null` = not asked yet.
  */
 export const agentEnginesAtom = atom<AgentProviderConfig['provider'][] | null>(null);
@@ -226,19 +246,24 @@ export const agentEnginesAtom = atom<AgentProviderConfig['provider'][] | null>(n
 export const agentServiceReachableAtom = atom<boolean | null>(null);
 
 /**
- * The config a turn actually runs with: ALWAYS Revyme credits. The chat's
- * model select lists the credit models and nothing else — no local CLI, no
- * pasted keys, no settings behind it (owner, 2026-09-23); bringing your own
- * AI is the MCP connector, driven from the user's own client. A choice
- * stored before that (the old default was the local CLI) runs as credits on
- * the default model rather than on an engine nothing on screen names.
+ * The config a turn actually runs with: credits, or a local CLI — the two the
+ * model select lists (ModelSelector.tsx). No pasted keys and no settings
+ * behind it (owner, 2026-09-23); bringing your own AI is the MCP connector,
+ * driven from the user's own client. A choice stored before that (the old
+ * default was the local Claude Code CLI) or a pasted key runs as credits on
+ * the default model rather than on an engine nothing on screen names — and
+ * so does a local CLI this service does not run (one chosen on a local
+ * service, then the same browser on cloud).
+ * `offered`: the engines the service runs; not asked yet = take the stored
+ * engine as offered.
  */
-export function effectiveAgentConfig(c: AgentProviderConfig): AgentProviderConfig {
+export function effectiveAgentConfig(c: AgentProviderConfig, offered: AgentProviderConfig['provider'][] | null = null): AgentProviderConfig {
   if (c.provider === 'revyme') return c;
+  if (isLocalEngine(c.provider) && (!offered || offered.includes(c.provider))) return c;
   return { provider: 'revyme', model: DEFAULT_MODELS.revyme, apiKey: '' };
 }
 
-export const effectiveAgentConfigAtom = atom((get) => effectiveAgentConfig(get(agentConfigAtom)));
+export const effectiveAgentConfigAtom = atom((get) => effectiveAgentConfig(get(agentConfigAtom), get(agentEnginesAtom)));
 
 /**
  * How hard the model thinks before it answers — chosen PER MODEL in the
@@ -293,18 +318,18 @@ export function effortWire(effort: AgentEffort | null): 'low' | 'medium' | 'high
   return effort === 'low' || effort === 'medium' || effort === 'high' ? effort : undefined;
 }
 
-/** Providers that need no API key — credits use the platform's, the local
+/** Providers that need no API key — credits use the platform's, a local
  *  CLI supplies its own auth. */
 export function providerNeedsKey(p: AgentProviderConfig['provider']): boolean {
-  return p !== 'claude-cli' && p !== 'revyme';
+  return p !== 'claude-cli' && !isChatEngine(p);
 }
 
 export const isAgentConfiguredAtom = atom((get) => {
   // The service is down / not there: nothing can run until it answers.
   if (get(agentServiceReachableAtom) === false) return false;
-  // The service answered and does not run credits (none at all in the
-  // open-source build; a local one without an OpenRouter key): the chat,
-  // which runs on credits only, has nothing to run on.
+  // The service answered and runs none of the chat's engines (none at all in
+  // the open-source build; a local one with no key and no CLI installed): the
+  // chat has nothing to run on.
   const offered = get(agentEnginesAtom);
-  return !offered || offered.includes('revyme');
+  return !offered || offered.some(isChatEngine);
 });
