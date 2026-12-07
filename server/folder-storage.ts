@@ -19,6 +19,11 @@ const MAX_ECHO_ENTRIES = 4096;
 const LOCK_STALE_MS = 10_000;
 const LOCK_MAX_ATTEMPTS = 250;
 const LOCK_RETRY_DELAY_MS = 20;
+const LOCK_CONTENTION_CODES = new Set(['EEXIST', 'EPERM', 'EACCES']);
+
+function normalizeMetaKey(rawRelPath: string): string {
+  return rawRelPath.replace(/\\/g, '/').replace(/^\.\//, '');
+}
 
 const writtenEchoes = new Map<string, string>();
 
@@ -217,6 +222,7 @@ export async function withProjectFileLock<T>(
 ): Promise<T> {
   const lockDir = path.join(projectDir, '.revyme', 'local');
   const lockPath = path.join(lockDir, '.lock-commit');
+  const lockToken = `${process.pid}:${Date.now()}:${crypto.randomUUID()}`;
   fs.mkdirSync(lockDir, { recursive: true });
 
   let acquired = false;
@@ -224,25 +230,23 @@ export async function withProjectFileLock<T>(
     try {
       const fd = fs.openSync(lockPath, 'wx');
       try {
-        fs.writeSync(fd, `${process.pid}:${Date.now()}`, 0, 'utf8');
+        fs.writeSync(fd, lockToken, 0, 'utf8');
       } finally {
         fs.closeSync(fd);
       }
       acquired = true;
       break;
     } catch (err: any) {
-      if (err?.code !== 'EEXIST') {
+      if (!LOCK_CONTENTION_CODES.has(err?.code)) {
         throw err;
       }
       try {
         const stat = fs.statSync(lockPath);
         if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
           fs.unlinkSync(lockPath);
-          continue;
         }
       } catch {
-        // Lock disappeared concurrently; retry immediately
-        continue;
+        // Lock disappeared or remained locked concurrently; fall through to sleep before retrying
       }
       await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_DELAY_MS));
     }
@@ -256,7 +260,7 @@ export async function withProjectFileLock<T>(
     return await fn();
   } finally {
     try {
-      if (fs.existsSync(lockPath)) {
+      if (fs.existsSync(lockPath) && fs.readFileSync(lockPath, 'utf8') === lockToken) {
         fs.unlinkSync(lockPath);
       }
     } catch {
@@ -651,6 +655,13 @@ export function writeFolderProjectToDir(
 
   const rawFiles: Record<string, unknown> =
     record.data?.files && typeof record.data.files === 'object' ? record.data.files : {};
+  const normalizedMetaFiles = new Map<string, string>();
+  for (const [rawRelPath, content] of Object.entries(rawFiles)) {
+    const normMeta = normalizeMetaKey(rawRelPath);
+    if (normMeta in LOCAL_META_FILE_MAP && typeof content === 'string') {
+      normalizedMetaFiles.set(normMeta, content);
+    }
+  }
 
   // Handle _meta/* local-only files and move any stale working-tree _meta/* copies out
   for (const [virtualPath, localName] of Object.entries(LOCAL_META_FILE_MAP)) {
@@ -664,7 +675,7 @@ export function writeFolderProjectToDir(
         // ignore cleanup
       }
     }
-    const content = rawFiles[virtualPath];
+    const content = normalizedMetaFiles.get(virtualPath);
     if (typeof content === 'string') {
       const hash = sha256Bytes(content, 'utf8');
       hashes.set(virtualPath, hash);
@@ -682,7 +693,7 @@ export function writeFolderProjectToDir(
 
   // Write changed source files
   for (const [rawRelPath, content] of Object.entries(rawFiles)) {
-    if (rawRelPath in LOCAL_META_FILE_MAP) continue;
+    if (normalizeMetaKey(rawRelPath) in LOCAL_META_FILE_MAP) continue;
     if (typeof content !== 'string') continue;
     const relPath = sanitizeRelativeProjectPath(rawRelPath);
     if (relPath === 'public/uploads' || relPath.startsWith('public/uploads/')) continue;
@@ -833,8 +844,9 @@ export function applyFolderFileDelta(
   if (delta.upsert) {
     for (const [rawRel, content] of Object.entries(delta.upsert)) {
       if (typeof content !== 'string') continue;
-      if (rawRel in LOCAL_META_FILE_MAP) {
-        const localPath = path.join(localDir, LOCAL_META_FILE_MAP[rawRel]);
+      const normMeta = normalizeMetaKey(rawRel);
+      if (normMeta in LOCAL_META_FILE_MAP) {
+        const localPath = path.join(localDir, LOCAL_META_FILE_MAP[normMeta]);
         writeTextIfChangedSync(localPath, content, true);
         continue;
       }
@@ -848,8 +860,9 @@ export function applyFolderFileDelta(
 
   if (delta.remove) {
     for (const rawRel of delta.remove) {
-      if (rawRel in LOCAL_META_FILE_MAP) {
-        const localPath = path.join(localDir, LOCAL_META_FILE_MAP[rawRel]);
+      const normMeta = normalizeMetaKey(rawRel);
+      if (normMeta in LOCAL_META_FILE_MAP) {
+        const localPath = path.join(localDir, LOCAL_META_FILE_MAP[normMeta]);
         if (fs.existsSync(localPath)) {
           fs.unlinkSync(localPath);
         }
@@ -1036,12 +1049,17 @@ function ensureWorkspaceFoldersMigrated(customRoot?: string): string {
       if (Array.isArray(parsed)) {
         for (const item of parsed) {
           if (item && typeof item.id === 'string') {
+            const trimmedId = item.id.trim();
+            const safeFolderId = sanitizeId(trimmedId);
+            if (!trimmedId || !safeFolderId || !/[a-zA-Z0-9]/.test(safeFolderId)) {
+              continue;
+            }
             const folder: ProjectFolder = {
-              id: item.id,
+              id: trimmedId,
               name: typeof item.name === 'string' ? item.name : 'Folder',
               createdAt: typeof item.createdAt === 'number' ? item.createdAt : Date.now(),
             };
-            writeJsonAtomicSync(path.join(workspaceFoldersDir, `${sanitizeId(folder.id)}.json`), folder);
+            writeJsonAtomicSync(path.join(workspaceFoldersDir, `${safeFolderId}.json`), folder);
           }
         }
       }
@@ -1140,7 +1158,7 @@ export function setFolderProjectFolder(
   return true;
 }
 
-function readFolderUploadsMeta(projectDir: string, projectId: string): Record<string, UploadMeta> {
+export function readFolderUploadsMeta(projectDir: string, projectId: string): Record<string, UploadMeta> {
   const pubUploadsDir = path.join(projectDir, 'public', 'uploads');
   const metaPath = path.join(projectDir, '.revyme', 'local', 'uploads-meta.json');
   const meta = readJsonIfValid<Record<string, UploadMeta>>(metaPath) || {};
@@ -1188,7 +1206,7 @@ export function resolveFolderUploadPath(
   customRoot?: string,
   projectId?: string
 ): string | null {
-  const safeName = path.basename(filename).split('?')[0];
+  const safeName = path.basename(filename.split(/[?#]/)[0]);
   if (!safeName || safeName === '.' || safeName === '..') {
     return null;
   }
@@ -1341,7 +1359,7 @@ export function deleteFolderUpload(
   customRoot?: string,
   projectId?: string
 ): boolean {
-  const safeName = path.basename(filename).split('?')[0];
+  const safeName = path.basename(filename.split(/[?#]/)[0]);
   const resolved = resolveFolderUploadPath(safeName, customRoot, projectId);
   if (!resolved) return false;
 

@@ -255,6 +255,50 @@ describe('server/folder-storage', () => {
     expect(loaded.data.files['_meta/agent-chats.json']).toBe('{"sessions":[{"id":"c1"}]}');
   });
 
+  it('normalizes backslash _meta paths to .revyme/local/ in both full write and delta apply', () => {
+    const projectDir = getProjectDir('site-meta-backslash', tempRoot);
+    writeFolderProject(
+      makeRecord('site-meta-backslash', {
+        revision: 2,
+        data: {
+          format: 'revyme-v1',
+          files: {
+            'app/page.tsx': 'export default () => <div />;',
+            '_meta\\history.json': '{"undoStack":[{"id":"bs1"}]}',
+            '.\\_meta\\agent-chats.json': '{"sessions":[{"id":"bs-chat"}]}',
+          },
+        },
+      }),
+      tempRoot
+    );
+
+    expect(fs.existsSync(path.join(projectDir, '_meta', 'history.json'))).toBe(false);
+    expect(fs.existsSync(path.join(projectDir, '_meta', 'agent-chats.json'))).toBe(false);
+    expect(fs.readFileSync(path.join(projectDir, '.revyme', 'local', 'history.json'), 'utf8')).toBe(
+      '{"undoStack":[{"id":"bs1"}]}'
+    );
+    expect(fs.readFileSync(path.join(projectDir, '.revyme', 'local', 'agent-chats.json'), 'utf8')).toBe(
+      '{"sessions":[{"id":"bs-chat"}]}'
+    );
+
+    const loaded = readFolderProject('site-meta-backslash', tempRoot)!;
+    expect(loaded.data.files['_meta/history.json']).toBe('{"undoStack":[{"id":"bs1"}]}');
+    expect(loaded.data.files['_meta/agent-chats.json']).toBe('{"sessions":[{"id":"bs-chat"}]}');
+
+    const deltaUpdated = applyFolderFileDelta(
+      'site-meta-backslash',
+      {
+        upsert: { '_meta\\history.json': '{"undoStack":[{"id":"bs2"}]}' },
+        remove: ['_meta\\agent-chats.json'],
+      },
+      { baseRevision: 2 },
+      tempRoot
+    );
+    expect(fs.existsSync(path.join(projectDir, '_meta', 'history.json'))).toBe(false);
+    expect(deltaUpdated.data.files['_meta/history.json']).toBe('{"undoStack":[{"id":"bs2"}]}');
+    expect(deltaUpdated.data.files['_meta/agent-chats.json']).toBeUndefined();
+  });
+
   it('skips rewriting unchanged files via SHA-256 diff to preserve mtimeMs and records echoes', () => {
     const record1 = makeRecord('site-diff', {
       data: {
@@ -419,11 +463,59 @@ describe('server/folder-storage', () => {
     expect(fs.existsSync(lockPath)).toBe(false);
   });
 
+  it('prevents an expired first lock holder from deleting a stale-recovered second holder lock', async () => {
+    const projectDir = getProjectDir('site-lock-owner', tempRoot);
+    const lockPath = path.join(projectDir, '.revyme', 'local', '.lock-commit');
+
+    let releaseFirst!: () => void;
+    const firstDone = new Promise<void>((r) => { releaseFirst = r; });
+    let firstAcquired!: () => void;
+    const firstAcquiredPromise = new Promise<void>((r) => { firstAcquired = r; });
+
+    let releaseSecond!: () => void;
+    const secondDone = new Promise<void>((r) => { releaseSecond = r; });
+    let secondAcquired!: () => void;
+    const secondAcquiredPromise = new Promise<void>((r) => { secondAcquired = r; });
+
+    const firstTask = withProjectFileLock(projectDir, async () => {
+      firstAcquired();
+      await firstDone;
+    });
+    await firstAcquiredPromise;
+
+    // Backdate first holder's lock so second holder treats it as stale and recovers it
+    const oldTime = new Date(Date.now() - 20_000);
+    fs.utimesSync(lockPath, oldTime, oldTime);
+
+    let secondTokenSeen = '';
+    const secondTask = withProjectFileLock(projectDir, async () => {
+      secondTokenSeen = fs.readFileSync(lockPath, 'utf8');
+      secondAcquired();
+      await secondDone;
+    });
+    await secondAcquiredPromise;
+
+    // Now let the expired first holder exit its finally block while second holder still holds the lock
+    releaseFirst();
+    await firstTask;
+
+    expect(fs.existsSync(lockPath)).toBe(true);
+    expect(fs.readFileSync(lockPath, 'utf8')).toBe(secondTokenSeen);
+
+    releaseSecond();
+    await secondTask;
+    expect(fs.existsSync(lockPath)).toBe(false);
+  });
+
   it('manages per-file workspace folders with one-time legacy folders.json auto-import', () => {
     const legacyFoldersFile = path.join(tempRoot, 'folders.json');
     fs.writeFileSync(
       legacyFoldersFile,
-      JSON.stringify([{ id: 'folder-legacy', name: 'Legacy Folder', createdAt: 1000 }], null, 2),
+      JSON.stringify([
+        { id: '', name: 'Empty', createdAt: 900 },
+        { id: '---', name: 'Punct', createdAt: 950 },
+        { id: 'folder-legacy', name: 'Legacy Folder', createdAt: 1000 },
+      ], null, 2),
       'utf8'
     );
 
@@ -465,6 +557,9 @@ describe('server/folder-storage', () => {
     );
 
     expect(resolveFolderUploadPath(savedAsset.filename, tempRoot)).toBe(
+      path.join(getProjectDir('site-media', tempRoot), 'public', 'uploads', savedAsset.filename)
+    );
+    expect(resolveFolderUploadPath(`${savedAsset.filename}?foo=/bar#baz`, tempRoot)).toBe(
       path.join(getProjectDir('site-media', tempRoot), 'public', 'uploads', savedAsset.filename)
     );
     expect(resolveFolderUploadPath(thumbFile, tempRoot)).toBe(

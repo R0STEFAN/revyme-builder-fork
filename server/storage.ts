@@ -15,6 +15,7 @@ import {
   listFolderUploads,
   listWorkspaceFolders,
   readFolderProject,
+  readFolderUploadsMeta,
   renameWorkspaceFolder,
   resolveFolderUploadPath,
   saveFolderUpload,
@@ -503,6 +504,9 @@ export function duplicateProject(
   const targetIsLegacy = options?.storageMode === 'legacy' || (!sourceIsFolder && Boolean(options));
 
   const meta = readUploadsMeta(customRoot);
+  const sourceFolderMeta = sourceIsFolder
+    ? readFolderUploadsMeta(getProjectDir(sourceId, customRoot), sanitizeId(sourceId))
+    : {};
   const referenced = new Set<string>();
   const scan = (value: unknown): void => {
     if (typeof value === 'string') {
@@ -569,7 +573,7 @@ export function duplicateProject(
 
         const ext = path.extname(target).toLowerCase();
         const stat = fs.statSync(to);
-        const info = meta[filename];
+        const info = sourceFolderMeta[filename] ?? meta[filename];
         stagingUploadsMeta[target] = {
           key: target,
           filename: target,
@@ -641,7 +645,7 @@ export function duplicateProject(
   };
   try {
     for (const filename of referenced) {
-      const info = meta[filename];
+      const info = sourceFolderMeta[filename] ?? meta[filename];
       const from = getUploadFilePath(filename, customRoot, source.id);
       if (!info || !from || !fs.existsSync(from)) throw new Error(`Cannot duplicate missing uploaded asset: ${filename}`);
       const stableId = options ? crypto.createHash('sha256')
@@ -1010,7 +1014,7 @@ export function getUploadFilePath(filename: string, customRoot?: string, project
   }
 
   const { uploadsDir } = getDataDirs(customRoot);
-  const safeName = path.basename(filename).split('?')[0];
+  const safeName = path.basename(filename.split(/[?#]/)[0]);
   const fullPath = path.join(uploadsDir, safeName);
 
   if (fs.existsSync(fullPath)) {
@@ -1024,7 +1028,7 @@ export function getUploadFilePath(filename: string, customRoot?: string, project
  */
 export function getThumbnailFilePath(filename: string, customRoot?: string): string | null {
   const { thumbnailsDir } = getDataDirs(customRoot);
-  const safeName = path.basename(filename).split('?')[0];
+  const safeName = path.basename(filename.split(/[?#]/)[0]);
   const thumbPath = path.join(thumbnailsDir, `${safeName}.webp`);
 
   if (fs.existsSync(thumbPath)) {
@@ -1039,7 +1043,7 @@ export function getThumbnailFilePath(filename: string, customRoot?: string): str
  */
 export async function ensureThumbnail(filename: string, customRoot?: string, projectId?: string): Promise<string | null> {
   const { thumbnailsDir } = getDataDirs(customRoot);
-  const safeName = path.basename(filename).split('?')[0];
+  const safeName = path.basename(filename.split(/[?#]/)[0]);
   const originalPath = getUploadFilePath(safeName, customRoot, projectId);
 
   if (!originalPath || !fs.existsSync(originalPath)) {
@@ -1154,7 +1158,7 @@ export function listUploads(type?: 'image' | 'video', customRoot?: string, proje
 
 export function deleteUpload(filename: string, customRoot?: string, projectId?: string): boolean {
   const { uploadsDir, thumbnailsDir } = getDataDirs(customRoot);
-  const safeName = path.basename(filename).split('?')[0];
+  const safeName = path.basename(filename.split(/[?#]/)[0]);
   const filePath = path.join(uploadsDir, safeName);
   const thumbPath = path.join(thumbnailsDir, `${safeName}.webp`);
   let deleted = deleteFolderUpload(safeName, customRoot, projectId);

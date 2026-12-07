@@ -272,6 +272,26 @@ describe('Self-host storage', () => {
     expect(getUploadFilePath(up.filename, TEST_DATA_DIR)).toBeNull();
   });
 
+  it('preserves originalName metadata when duplicating a folder-backed project upload', () => {
+    saveProject('folder-src', { files: {} }, 'Folder Src', TEST_DATA_DIR);
+    const up = saveUpload('My Custom Banner.png', Buffer.from('banner-bytes'), TEST_DATA_DIR, 'folder-src');
+    saveProject(
+      'folder-src',
+      { files: { 'app/page.tsx': `<img src="${up.url}" />` } },
+      'Folder Src',
+      TEST_DATA_DIR,
+      null,
+      null,
+      2
+    );
+
+    const copy = duplicateProject('folder-src', 'Folder Copy', TEST_DATA_DIR)!;
+    const copiedUploads = listUploads(undefined, TEST_DATA_DIR, copy.id);
+    expect(copiedUploads.length).toBe(1);
+    expect(copiedUploads[0].name).toBe('My Custom Banner.png');
+    expect(copiedUploads[0].type).toBe('image');
+  });
+
   it('deletes a project', () => {
     saveProject('to-delete', { files: {} }, 'Temp Site', TEST_DATA_DIR);
     expect(listProjects(TEST_DATA_DIR).length).toBe(1);
