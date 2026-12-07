@@ -16,6 +16,8 @@ scripts/*
 !scripts/check-lint.cjs
 !scripts/check-lint.baseline.txt
 !scripts/check-strings.cjs
+!scripts/migrate-projects-to-folders.ts
+!scripts/migrate-projects-to-folders.test.ts
 
 # generated / local
 debug-code-before.jsx

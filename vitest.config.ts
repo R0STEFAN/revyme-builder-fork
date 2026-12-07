@@ -38,9 +38,11 @@ export default defineConfig({
     include: [
       'src/**/*.test.{ts,tsx}',
       'server/**/*.test.{ts,tsx}',
+      'scripts/**/*.test.ts',
       'packages/**/*.test.{ts,tsx}',
       'e2e/**/*.spec.ts',
       'evaluations/**/*.test.ts',
+      ...(process.env.REVYME_INCLUDE_AUDITS === '1' ? ['docs/audits/*.test.ts'] : []),
     ],
     exclude: [
       ...(HAS_RUNTIME_SRC ? [] : RUNTIME_DEPENDENT_TESTS),

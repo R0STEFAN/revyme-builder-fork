@@ -139,9 +139,7 @@ export default function SelfHostDashboard() {
           if (data.method === 'navigateToBuilder' || data.method === 'openEditor') {
             let url = data.params?.url;
             if (!url || url === '/builder') {
-              const currentList = (projectsRef.current || []).filter(
-                (p) => !p.id.startsWith('test-') && !p.id.includes('fifo')
-              );
+              const currentList = projectsRef.current || [];
               if (currentList.length > 0 && currentList[0]?.id) {
                 url = `/builder/${encodeURIComponent(currentList[0].id)}`;
               } else {
