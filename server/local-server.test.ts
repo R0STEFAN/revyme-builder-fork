@@ -9,6 +9,11 @@ const TEST_DIR = path.resolve(process.cwd(), '.test-local-server', 'unit');
 const TEST_BUILDS_DIR = path.join(TEST_DIR, 'builds');
 const TEST_STORAGE_DIR = path.join(TEST_DIR, 'storage');
 
+function restoreDataDir(prevEnv: string | undefined): void {
+  if (prevEnv === undefined) delete process.env.REVYME_DATA_DIR;
+  else process.env.REVYME_DATA_DIR = prevEnv;
+}
+
 interface MockChildProcess extends EventEmitter {
   pid: number;
   stdout: EventEmitter;
@@ -36,8 +41,11 @@ describe('LocalServerManager', () => {
   let mockSpawn: ReturnType<typeof vi.fn>;
   let mockExec: ReturnType<typeof vi.fn>;
   let mockExecSync: ReturnType<typeof vi.fn>;
+  let prevSuiteDataDir: string | undefined;
 
   beforeEach(() => {
+    prevSuiteDataDir = process.env.REVYME_DATA_DIR;
+    process.env.REVYME_DATA_DIR = TEST_STORAGE_DIR;
     mockSpawn = vi.fn();
     mockExec = vi.fn((cmd: string, cb: any) => {
       cb?.(null, '', '');
@@ -72,6 +80,7 @@ describe('LocalServerManager', () => {
 
   afterEach(() => {
     manager.dispose();
+    restoreDataDir(prevSuiteDataDir);
     vi.restoreAllMocks();
     try {
       if (fs.existsSync(TEST_DIR)) {
@@ -299,7 +308,7 @@ describe('LocalServerManager', () => {
         expect(fs.existsSync(pubApiUploads)).toBe(true);
         expect(fs.existsSync(pubUploads)).toBe(true);
       } finally {
-        process.env.REVYME_DATA_DIR = prevEnv;
+        restoreDataDir(prevEnv);
       }
     });
 
@@ -356,7 +365,7 @@ describe('LocalServerManager', () => {
         expect(fs.existsSync(variantPath)).toBe(true);
         expect(fs.statSync(variantPath).mtimeMs).toBe(oldVariantStat.mtimeMs);
       } finally {
-        process.env.REVYME_DATA_DIR = prevEnv;
+        restoreDataDir(prevEnv);
       }
     });
 
@@ -412,7 +421,7 @@ describe('LocalServerManager', () => {
         // foreign-cms-img MUST NOT be included because it belongs to proj-cms and is not referenced
         expect(fs.existsSync(path.join(pubUploads, upForeign.filename))).toBe(false);
       } finally {
-        process.env.REVYME_DATA_DIR = prevEnv;
+        restoreDataDir(prevEnv);
       }
     });
 
@@ -445,7 +454,7 @@ describe('LocalServerManager', () => {
         expect(fs.existsSync(path.join(pubUploads, 'old-cms-640w.webp'))).toBe(false);
         expect(fs.existsSync(path.join(pubUploads, 'thumbnail-proj-cms.jpg'))).toBe(false);
       } finally {
-        process.env.REVYME_DATA_DIR = prevEnv;
+        restoreDataDir(prevEnv);
       }
     });
   });
@@ -528,7 +537,7 @@ describe('LocalServerManager', () => {
         const targetDir = manager.getBuildDir('proj-stored');
         expect(fs.existsSync(path.join(targetDir, 'app/page.tsx'))).toBe(true);
       } finally {
-        process.env.REVYME_DATA_DIR = prevEnv;
+        restoreDataDir(prevEnv);
       }
     });
 
@@ -560,7 +569,7 @@ describe('LocalServerManager', () => {
         const targetDir = manager.getBuildDir('proj-stored-branch');
         expect(fs.readFileSync(path.join(targetDir, 'app/page.tsx'), 'utf-8')).toContain('Redesign');
       } finally {
-        process.env.REVYME_DATA_DIR = prevEnv;
+        restoreDataDir(prevEnv);
       }
     });
 

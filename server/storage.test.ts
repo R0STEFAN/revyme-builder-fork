@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  getDataDirs,
   listProjects,
   getProject,
   saveProject,
@@ -384,5 +385,20 @@ describe('Self-host storage', () => {
     expect(fs.existsSync(thumbPath!)).toBe(false);
     expect(getUploadFilePath(upload.filename, TEST_DATA_DIR)).toBeNull();
     expect(getThumbnailFilePath(upload.filename, TEST_DATA_DIR)).toBeNull();
+  });
+
+  it('throws REFUSING_UNISOLATED_TEST_DATA_DIR when getDataDirs() is called unisolated under Vitest', () => {
+    const prevDataDir = process.env.REVYME_DATA_DIR;
+    const prevAllow = process.env.REVYME_ALLOW_REAL_DATA_IN_TEST;
+    delete process.env.REVYME_DATA_DIR;
+    delete process.env.REVYME_ALLOW_REAL_DATA_IN_TEST;
+    try {
+      expect(() => getDataDirs()).toThrow(/REFUSING_UNISOLATED_TEST_DATA_DIR/);
+    } finally {
+      if (prevDataDir === undefined) delete process.env.REVYME_DATA_DIR;
+      else process.env.REVYME_DATA_DIR = prevDataDir;
+      if (prevAllow === undefined) delete process.env.REVYME_ALLOW_REAL_DATA_IN_TEST;
+      else process.env.REVYME_ALLOW_REAL_DATA_IN_TEST = prevAllow;
+    }
   });
 });

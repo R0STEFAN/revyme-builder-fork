@@ -58,6 +58,16 @@ export interface ProjectVersionRecord extends ProjectVersionSummary {
  * Default: ./data relative to current working directory, or REVYME_DATA_DIR env var.
  */
 export function getDataDirs(customRoot?: string) {
+  if (
+    !customRoot &&
+    !process.env.REVYME_DATA_DIR &&
+    process.env.VITEST === 'true' &&
+    process.env.REVYME_ALLOW_REAL_DATA_IN_TEST !== '1'
+  ) {
+    throw new Error(
+      'REFUSING_UNISOLATED_TEST_DATA_DIR: Tests must pass customRoot or set process.env.REVYME_DATA_DIR to a temp directory.'
+    );
+  }
   const root = customRoot || process.env.REVYME_DATA_DIR || path.resolve(process.cwd(), 'data');
   const projectsDir = path.join(root, 'projects');
   const uploadsDir = path.join(root, 'uploads');

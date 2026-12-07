@@ -1,5 +1,8 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { selfHostApiPlugin } from './api-plugin';
 import { LocalServerManager, type LocalServerStatus } from './local-server';
 import { saveUploadExact } from './storage';
@@ -148,11 +151,22 @@ function createDispatcher(plugin: ReturnType<typeof selfHostApiPlugin>, serverOv
 describe('selfHostApiPlugin - Local Server REST API', () => {
   let mockManager: LocalServerManager;
   let dispatch: ReturnType<typeof createDispatcher>;
+  let testDataDir: string;
+  let prevDataDir: string | undefined;
 
   beforeEach(() => {
+    prevDataDir = process.env.REVYME_DATA_DIR;
+    testDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'revyme-api-plugin-test-'));
+    process.env.REVYME_DATA_DIR = testDataDir;
     mockManager = createMockManager();
     const plugin = selfHostApiPlugin({ manager: mockManager, autoStartMcpHttp: false });
     dispatch = createDispatcher(plugin);
+  });
+
+  afterEach(() => {
+    if (prevDataDir === undefined) delete process.env.REVYME_DATA_DIR;
+    else process.env.REVYME_DATA_DIR = prevDataDir;
+    fs.rmSync(testDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   it('rebuilds the automation middleware from the current SSR module for each request', async () => {

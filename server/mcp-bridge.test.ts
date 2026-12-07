@@ -57,8 +57,13 @@ function createMockReqRes(opts: {
 
 describe('McpBridge', () => {
   let bridge: McpBridge;
+  let testDataDir: string;
+  let prevDataDir: string | undefined;
 
   beforeEach(() => {
+    prevDataDir = process.env.REVYME_DATA_DIR;
+    testDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'revyme-mcp-bridge-test-'));
+    process.env.REVYME_DATA_DIR = testDataDir;
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('fetch failed ECONNREFUSED')));
     bridge = new McpBridge({ requestTimeoutMs: 1000 });
   });
@@ -66,6 +71,9 @@ describe('McpBridge', () => {
   afterEach(async () => {
     vi.unstubAllGlobals();
     await bridge.stopHttpServer();
+    if (prevDataDir === undefined) delete process.env.REVYME_DATA_DIR;
+    else process.env.REVYME_DATA_DIR = prevDataDir;
+    fs.rmSync(testDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   describe('Basic Editor Communication', () => {
