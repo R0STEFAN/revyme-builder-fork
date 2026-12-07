@@ -18,7 +18,10 @@ export type SectionCategory =
   | 'cta'
   | 'pricing'
   | 'testimonials'
-  | 'footer';
+  | 'footer'
+  /** Base layouts — structural starting points an agent adapts (see
+   *  sections-library/axes.ts), not finished sections. */
+  | 'layout';
 
 export interface SectionBlueprint {
   /** Stable library id (kebab-case). Also the insert-panel item suffix. */
@@ -40,4 +43,18 @@ export interface SectionBlueprint {
    *  it when nothing is selected and the section lands as a canvas node,
    *  where the root's `width: 100%` has no parent to resolve against). */
   canvasSize: { width: string; height: string };
+  /** Base layout this blueprint demonstrates (`stack`, `columns`, …). Set
+   *  on the `layout` category; its source may carry the authoring-only
+   *  `responsive={{…}}` attribute, lowered to @media bands on insert. */
+  baseLayout?: string;
+  /** Variation axes the blueprint demonstrates (axis id → option value). */
+  axes?: Record<string, string>;
+  /** Named content slots, in order. Each is the suffix of a data-id in the
+   *  source (`<root>-heading` → `heading`). */
+  slots?: string[];
+  /** The `responsive={{…}}` attributes of `source` as data: literal data-id →
+   *  raw breakpoint key (`tablet`, `mobile`, `md`, `sm`) → styles. Reader for
+   *  the editor insert path, which does not run ingestion; derived from the
+   *  same tree as the source and checked against it in CI. */
+  responsiveOverrides?: Record<string, Record<string, Record<string, string>>>;
 }

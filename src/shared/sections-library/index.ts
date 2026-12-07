@@ -9,15 +9,40 @@ import { headerEditorial } from './blueprints/header-editorial';
 import { headerGlass } from './blueprints/header-glass';
 import { heroEditorial } from './blueprints/hero-editorial';
 import { heroTypewall } from './blueprints/hero-typewall';
+import { LAYOUT_BLUEPRINTS } from './blueprints/layouts';
 
 export type { SectionBlueprint, SectionCategory } from './types';
+export {
+  BASE_LAYOUTS,
+  BASE_LAYOUT_IDS,
+  isBaseLayoutId,
+  VARIATION_AXES,
+  getVariationAxis,
+  isValidAxisChoice,
+  formatLayoutGuide,
+  LAYOUT_GUIDE_MAX_LENGTH,
+  type AxisId,
+  type AxisChoices,
+  type AxisOption,
+  type VariationAxis,
+} from './axes';
+export { listSectionPatterns, type SectionPattern } from './patterns';
+export { referencedTokens, missingDesignTokens, missingTokensMessage } from './tokens';
 
 export const SECTION_BLUEPRINTS: SectionBlueprint[] = [
   headerEditorial,
   headerGlass,
   heroEditorial,
   heroTypewall,
+  ...LAYOUT_BLUEPRINTS,
 ];
+
+/** Blueprints built on a base layout: token-driven, and their source may carry
+ *  the authoring-only `responsive={{…}}` attribute. These insert through the
+ *  fragment ingestion path — see README.md for how each path lowers it. */
+export function isLayoutBlueprint(blueprint: SectionBlueprint): boolean {
+  return blueprint.baseLayout !== undefined;
+}
 
 const BY_ID = new Map(SECTION_BLUEPRINTS.map((b) => [b.id, b]));
 

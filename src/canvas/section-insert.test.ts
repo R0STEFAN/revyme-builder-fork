@@ -12,11 +12,99 @@ vi.mock('@/code/project/preset-ops', () => ({
   ensureGoogleFontImport: vi.fn(),
 }));
 
-import { blueprintToClipboardNodes, blueprintToToolbarItem, insertSectionBlueprint } from './section-insert';
+import { blueprintToClipboardNodes, blueprintToFragmentTree, blueprintToToolbarItem, breakpointBandWidth, insertSectionBlueprint } from './section-insert';
 import { insertNodes } from '@/canvas/insertion-bridge';
 import { loadGoogleFont } from '@/shared/font-loader';
 import { ensureGoogleFontImport } from '@/code/project/preset-ops';
-import { SECTION_BLUEPRINTS, getSectionBlueprint } from '@/shared/sections-library';
+import { SECTION_BLUEPRINTS, getSectionBlueprint, isLayoutBlueprint } from '@/shared/sections-library';
+
+const LAYOUTS = SECTION_BLUEPRINTS.filter(isLayoutBlueprint);
+
+describe('base layouts on the editor insert path', () => {
+  it('carries the responsive overrides as paste bands keyed by the page breakpoints', () => {
+    const nodes = blueprintToClipboardNodes(getSectionBlueprint('layout-columns')!);
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const root = byId.get('section-layout-columns')!;
+    // Band widths come from the active page's viewports (the standard set when
+    // none is declared) - the same source the in-app breakpoint tools use.
+    expect(root.responsiveBands).toEqual([
+      { maxWidth: breakpointBandWidth('tablet'), styles: { paddingTop: 'var(--space-section-medium-md)', paddingBottom: 'var(--space-section-medium-md)' } },
+      { maxWidth: breakpointBandWidth('mobile'), styles: { paddingTop: 'var(--space-section-medium-sm)', paddingBottom: 'var(--space-section-medium-sm)' } },
+    ]);
+    expect(root.responsiveBands![0].maxWidth).toBeGreaterThan(root.responsiveBands![1].maxWidth);
+    expect(byId.get('lay-columns')!.responsiveBands).toEqual([{ maxWidth: breakpointBandWidth('mobile'), styles: { gridTemplateColumns: '1fr' } }]);
+    // A node with no overrides carries no bands.
+    expect(byId.get('lay-columns-copy-heading')!.responsiveBands).toBeUndefined();
+  });
+
+  it('never lets the `responsive` attribute reach a node (the page parser drops it)', () => {
+    for (const blueprint of LAYOUTS) {
+      for (const node of blueprintToClipboardNodes(blueprint)) {
+        expect(node.attrs?.responsive, `${blueprint.id}: ${node.id}`).toBeUndefined();
+      }
+    }
+  });
+
+  it('resolves every layout override to a band width (tablet / mobile / md / sm / px)', () => {
+    expect(breakpointBandWidth('md')).toBe(breakpointBandWidth('tablet'));
+    expect(breakpointBandWidth('sm')).toBe(breakpointBandWidth('mobile'));
+    expect(breakpointBandWidth('tablet')).toBeGreaterThan(breakpointBandWidth('mobile'));
+    expect(breakpointBandWidth('768')).toBe(768);
+    // A page with its own viewports wins over the standard set.
+    const viewports = [
+      { id: 'desktop', label: 'Desktop', width: 1200, isPrimary: true, order: 0, x: 0, y: 0 },
+      { id: 'tablet', label: 'Tablet', width: 768, isPrimary: false, order: 1, x: 0, y: 0 },
+    ];
+    expect(breakpointBandWidth('tablet', viewports)).toBe(768);
+    expect(breakpointBandWidth('Tablet', viewports)).toBe(768);
+    expect(breakpointBandWidth('810', viewports)).toBe(810);
+    for (const blueprint of LAYOUTS) {
+      for (const breakpoints of Object.values(blueprint.responsiveOverrides ?? {})) {
+        for (const key of Object.keys(breakpoints)) expect(Number.isFinite(breakpointBandWidth(key))).toBe(true);
+      }
+    }
+  });
+
+  it('inserts through the paste pipe with the bands on the payload', () => {
+    vi.clearAllMocks();
+    expect(insertSectionBlueprint('layout-grid')).toEqual(['new-root-id']);
+    const payload = vi.mocked(insertNodes).mock.calls[0][0];
+    const items = payload.find((n) => n.id === 'lay-grid-items')!;
+    expect(items.responsiveBands).toEqual([
+      { maxWidth: breakpointBandWidth('tablet'), styles: { gridTemplateColumns: 'repeat(2, 1fr)' } },
+      { maxWidth: breakpointBandWidth('mobile'), styles: { gridTemplateColumns: '1fr' } },
+    ]);
+    // Layouts reference fonts through the typography tokens: nothing to load.
+    expect(loadGoogleFont).not.toHaveBeenCalled();
+  });
+
+  it('builds an insert_fragment tree with fresh ids, the overrides attached, and no root order', () => {
+    const blueprint = getSectionBlueprint('layout-columns-reverse')!;
+    const first = blueprintToFragmentTree(blueprint, ['root']);
+    const second = blueprintToFragmentTree(blueprint, ['root']);
+    type Tree = typeof first;
+    const flatten = (node: Tree): Tree[] => [node, ...(node.children ?? []).flatMap(flatten)];
+    const idsA = flatten(first).map((n) => n.id);
+    const idsB = flatten(second).map((n) => n.id);
+    expect(new Set(idsA).size).toBe(idsA.length);
+    expect(idsA.some((id) => idsB.includes(id))).toBe(false);
+    expect(idsA).not.toContain('root');
+    expect(first.tag).toBe('section');
+    expect(first.styles.order).toBeUndefined();
+    expect(first.styles.flex).toBe('0 0 auto');
+    expect(first.responsive).toEqual(blueprint.responsiveOverrides!['section-layout-columns-reverse']);
+    // Reversed columns: the visual leads on desktop, mobile puts the copy back on top.
+    const visual = flatten(first).find((n) => n.name === 'Visual')!;
+    const copy = flatten(first).find((n) => n.name === 'Copy')!;
+    expect(visual.styles.order).toBe('0');
+    expect(visual.responsive).toEqual({ mobile: { order: '1' } });
+    expect(copy.styles.order).toBe('1');
+    expect(copy.responsive).toEqual({ mobile: { order: '0' } });
+    // Pinned layers keep their carrier attribute.
+    const card = flatten(blueprintToFragmentTree(getSectionBlueprint('layout-card')!));
+    expect(card.find((n) => n.name === 'Overlay')?.attrs?.['data-pinned']).toBe('true');
+  });
+});
 
 describe('blueprintToClipboardNodes', () => {
   for (const blueprint of SECTION_BLUEPRINTS) {
@@ -57,7 +145,8 @@ describe('blueprintToToolbarItem', () => {
     it(`${blueprint.id}: drag item with the blueprint's root shape and px ghost`, () => {
       const item = blueprintToToolbarItem(blueprint.id)!;
       expect(item).toBeTruthy();
-      expect(item.elementType).toBe('div');
+      // Base layouts are `<section>` roots; the art-directed blueprints are divs.
+      expect(item.elementType).toBe(blueprint.category === 'layout' ? 'section' : 'div');
       expect(item.name).toBeTruthy();
       // Flow order belongs to the drop context, never the catalogue item.
       expect(item.defaultStyles.order).toBeUndefined();
