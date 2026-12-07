@@ -23,6 +23,7 @@ import { isComponentFileAtom } from '@/code/stores/store';
 import { LiveDropdown } from './LiveDropdown';
 import { LocalServerDropdown } from './LocalServerDropdown';
 import { ExportDropdown, type ExportFormat } from './ExportDropdown';
+import GitChip from '../git/GitChip';
 import ExportConfirmModal, { TRANSFORMATIVE_FORMATS } from '../ui/ExportConfirmModal';
 import { exportProject } from './export-project';
 import { useIsClosedSource } from '@/code/stores/closed-source-store';
@@ -282,14 +283,23 @@ export default function RightHeader({ previewMode, onTogglePreview }: Props) {
   }, []);
 
   return (
-    <div
-      className={`h-[52px] fixed top-0 right-0 flex items-center px-2 ${
-        settingsOpen ? 'z-[10001]' : 'z-[9999]'
-      }`}
-      // Sits on the right ChromeIsland (12px margins) — the island backdrop
-      // carries surface/glass/outer border and the cut corners.
-      style={{ width: 260, top: 0, right: 0, isolation: "isolate" }}
-    >
+    <>
+      {!CLOUD_ENABLED && !settingsOpen && (
+        <div
+          className="h-[52px] fixed top-0 flex items-center z-[9998]"
+          style={{ right: 268, top: 0 }}
+        >
+          <GitChip />
+        </div>
+      )}
+      <div
+        className={`h-[52px] fixed top-0 right-0 flex items-center px-2 ${
+          settingsOpen ? 'z-[10001]' : 'z-[9999]'
+        }`}
+        // Sits on the right ChromeIsland (12px margins) — the island backdrop
+        // carries surface/glass/outer border and the cut corners.
+        style={{ width: 260, top: 0, right: 0, isolation: "isolate" }}
+      >
       {/* Settings / Export / Live each `flex-1` so the row fills the
           260 px header width with tight 3 px gaps; Play stays compact at
           its intrinsic icon-only width (no flex-1) per the spec. */}
@@ -477,6 +487,7 @@ export default function RightHeader({ previewMode, onTogglePreview }: Props) {
         confirmLabel={publishError?.upgradable ? 'See plans' : 'Try again'}
         cancelLabel={publishError?.upgradable ? 'Not now' : 'Close'}
       />
-    </div>
+      </div>
+    </>
   );
 }

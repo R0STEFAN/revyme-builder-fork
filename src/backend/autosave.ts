@@ -6,7 +6,7 @@ import { CLOUD_ENABLED } from '@/shared/cloud-flag';
 import { backend } from './index';
 import { getProjectId } from './project-id';
 import { saveStatusAtom, saveConflictAtom } from './save-store';
-import { getBaseRevision, adoptForOverwrite } from './save-revision';
+import { getBaseRevision, adoptForOverwrite, setLoadedRevision } from './save-revision';
 import { clearPendingRecoverySnapshot } from './local-backend';
 import type { ProjectData } from './types';
 import { projectFS, projectVersionAtom } from '../code/project/project-fs';
@@ -25,6 +25,41 @@ let registeredSnapshotReinitializer: SnapshotReinitializer | null = null;
 /** Register the full canvas/bridge snapshot re-initializer once mounted. */
 export function registerSnapshotReinitializer(fn: SnapshotReinitializer | null): void {
   registeredSnapshotReinitializer = fn;
+}
+
+/**
+ * Re-initialize live builder state from a fresh ProjectData snapshot via the
+ * registered bridge re-initializer, falling back to a direct ProjectFS reload
+ * when running headless or before the canvas bridge has mounted.
+ */
+export function invokeRegisteredSnapshotReinitializer(
+  projectId: string,
+  data: ProjectData,
+  revision: number | null,
+  options?: { clearPendingAutosave?: boolean },
+): boolean {
+  if (registeredSnapshotReinitializer) {
+    registeredSnapshotReinitializer(projectId, data, revision, options);
+    return true;
+  }
+  if (data?.files) {
+    const activeBranchId = projectFS.getActiveBranchId();
+    projectFS.loadSnapshot(new Map(Object.entries(data.files)));
+    if (data.branches) {
+      projectFS.hydrateBranches(data.branches, activeBranchId);
+    }
+  }
+  if (options?.clearPendingAutosave !== false) {
+    cancelPendingAutosave();
+  }
+  const store = getStore();
+  store.set(saveConflictAtom, null);
+  store.set(saveStatusAtom, 'saved');
+  if (revision !== null) {
+    setLoadedRevision(revision);
+  }
+  store.set(projectVersionAtom, (v) => v + 1);
+  return false;
 }
 
 const DEBOUNCE_MS = 2000;
