@@ -86,7 +86,7 @@ describe('Self-host storage', () => {
     expect(all.length).toBe(2);
   });
 
-  it('preserves linkSync no-overwrite semantics and leaves no .tmp artifacts when duplicating with options', () => {
+  it('preserves folder atomic staging no-overwrite semantics and leaves no .tmp artifacts when duplicating with options', () => {
     const saved = saveProject('origin-opts', { files: { 'index.tsx': 'code' } }, 'Original', TEST_DATA_DIR);
     const origin = {
       sourceProjectId: 'origin-opts',
@@ -108,7 +108,7 @@ describe('Self-host storage', () => {
       origin,
     });
     expect(copy?.id).toBe('dup-opts');
-    expect(fs.readdirSync(path.join(TEST_DATA_DIR, 'projects')).filter((f) => f.includes('.tmp.'))).toEqual([]);
+    expect(fs.readdirSync(path.join(TEST_DATA_DIR, 'projects')).filter((f) => f.includes('.tmp'))).toEqual([]);
 
     expect(() =>
       duplicateProject('origin-opts', 'Copy Again', TEST_DATA_DIR, {
@@ -117,16 +117,21 @@ describe('Self-host storage', () => {
         origin,
       })
     ).toThrow(/PROJECT_ALREADY_EXISTS/);
-    expect(fs.readdirSync(path.join(TEST_DATA_DIR, 'projects')).filter((f) => f.includes('.tmp.'))).toEqual([]);
+    expect(fs.readdirSync(path.join(TEST_DATA_DIR, 'projects')).filter((f) => f.includes('.tmp'))).toEqual([]);
 
-    // Verify linkSync EEXIST race guard does not overwrite a concurrently created target
-    const origLinkSync = fs.linkSync;
-    const targetFile = path.join(TEST_DATA_DIR, 'projects', 'dup-race.json');
-    vi.spyOn(fs, 'linkSync').mockImplementation((existingPath, newPath) => {
-      if (String(newPath) === targetFile) {
-        fs.writeFileSync(targetFile, JSON.stringify({ id: 'dup-race', name: 'Preexisting' }), 'utf8');
+    // Verify atomic folder staging EEXIST race guard does not overwrite a concurrently created target
+    const origRenameSync = fs.renameSync;
+    const targetDir = path.join(TEST_DATA_DIR, 'projects', 'dup-race');
+    vi.spyOn(fs, 'renameSync').mockImplementation((srcPath, dstPath) => {
+      if (String(dstPath) === targetDir) {
+        fs.mkdirSync(path.join(targetDir, '.revyme'), { recursive: true });
+        fs.writeFileSync(
+          path.join(targetDir, '.revyme', 'project.json'),
+          JSON.stringify({ id: 'dup-race', name: 'Preexisting', format: 'revyme-v1', settings: {} }),
+          'utf8'
+        );
       }
-      return origLinkSync(existingPath, newPath);
+      return origRenameSync(srcPath, dstPath);
     });
 
     expect(() =>
@@ -137,6 +142,75 @@ describe('Self-host storage', () => {
       })
     ).toThrow(/EEXIST/);
     expect(getProject('dup-race', TEST_DATA_DIR)?.name).toBe('Preexisting');
+    expect(fs.readdirSync(path.join(TEST_DATA_DIR, 'projects')).filter((f) => f.includes('.tmp'))).toEqual([]);
+  });
+
+  it('preserves legacy .json linkSync no-overwrite semantics and fallback CRUD for pre-existing legacy projects', () => {
+    const saved = saveProject(
+      'origin-legacy',
+      { files: { 'index.tsx': 'legacy-code' } },
+      'Original Legacy',
+      TEST_DATA_DIR,
+      null,
+      null,
+      undefined,
+      { storageMode: 'legacy' }
+    );
+    expect(fs.existsSync(path.join(TEST_DATA_DIR, 'projects', 'origin-legacy.json'))).toBe(true);
+    expect(fs.existsSync(path.join(TEST_DATA_DIR, 'projects', 'origin-legacy', '.revyme', 'project.json'))).toBe(false);
+
+    // Updating an existing legacy project continues writing legacy .json
+    const updated = saveProject(
+      'origin-legacy',
+      { files: { 'index.tsx': 'legacy-code-v2' } },
+      'Original Legacy',
+      TEST_DATA_DIR,
+      null,
+      null,
+      saved.revision
+    );
+    expect(updated.revision).toBe(3);
+    expect(getProject('origin-legacy', TEST_DATA_DIR)?.data.files['index.tsx']).toBe('legacy-code-v2');
+
+    const origin = {
+      sourceProjectId: 'origin-legacy',
+      operationId: 'op-leg-1',
+      planHash: 'hash-leg-1',
+      receipt: {
+        operationId: 'op-leg-1',
+        kind: 'duplicate_project' as const,
+        projectId: 'dup-legacy',
+        planHash: 'hash-leg-1',
+        status: 'committed' as const,
+        createdAt: new Date().toISOString(),
+      },
+    };
+
+    const copy = duplicateProject('origin-legacy', 'Copy Legacy', TEST_DATA_DIR, {
+      targetId: 'dup-legacy',
+      baseRevision: updated.revision ?? 3,
+      origin,
+    });
+    expect(copy?.id).toBe('dup-legacy');
+    expect(fs.existsSync(path.join(TEST_DATA_DIR, 'projects', 'dup-legacy.json'))).toBe(true);
+
+    const origLinkSync = fs.linkSync;
+    const targetFile = path.join(TEST_DATA_DIR, 'projects', 'dup-race-legacy.json');
+    vi.spyOn(fs, 'linkSync').mockImplementation((existingPath, newPath) => {
+      if (String(newPath) === targetFile) {
+        fs.writeFileSync(targetFile, JSON.stringify({ id: 'dup-race-legacy', name: 'Preexisting Legacy' }), 'utf8');
+      }
+      return origLinkSync(existingPath, newPath);
+    });
+
+    expect(() =>
+      duplicateProject('origin-legacy', 'Race Legacy', TEST_DATA_DIR, {
+        targetId: 'dup-race-legacy',
+        baseRevision: updated.revision ?? 3,
+        origin: { ...origin, operationId: 'op-leg-2' },
+      })
+    ).toThrow(/EEXIST/);
+    expect(getProject('dup-race-legacy', TEST_DATA_DIR)?.name).toBe('Preexisting Legacy');
     expect(fs.readdirSync(path.join(TEST_DATA_DIR, 'projects')).filter((f) => f.includes('.tmp.'))).toEqual([]);
   });
 
@@ -170,15 +244,32 @@ describe('Self-host storage', () => {
     expect(fs.readdirSync(path.join(TEST_DATA_DIR, 'uploads'))).toEqual([upload.filename]);
   });
 
-  it('copies the dashboard thumbnail without exposing it as a media upload', () => {
+  it('copies the dashboard thumbnail into folder public/uploads without exposing it as a media upload', () => {
     saveProject('origin', { files: {} }, 'Original', TEST_DATA_DIR);
     const source = saveProjectThumbnail('origin', 'data:image/png;base64,aW1hZ2U=', TEST_DATA_DIR)!;
+    expect(fs.existsSync(path.join(TEST_DATA_DIR, 'projects', 'origin', 'public', 'uploads', 'thumbnail-origin.png'))).toBe(true);
     const copy = duplicateProject('origin', 'Copy', TEST_DATA_DIR)!;
     expect(copy.previewImage).not.toBe(source.previewImage);
     expect(copy.previewImage).toContain(`thumbnail-${copy.id}.png`);
     expect(listUploads(undefined, TEST_DATA_DIR, copy.id)).toEqual([]);
     expect(deleteProject('origin', TEST_DATA_DIR)).toBe(true);
-    expect(fs.existsSync(path.join(TEST_DATA_DIR, 'uploads', `thumbnail-${copy.id}.png`))).toBe(true);
+    const copyThumbPath = path.join(TEST_DATA_DIR, 'projects', copy.id, 'public', 'uploads', `thumbnail-${copy.id}.png`);
+    expect(fs.existsSync(copyThumbPath)).toBe(true);
+    expect(getUploadFilePath(`thumbnail-${copy.id}.png`, TEST_DATA_DIR)).toBe(copyThumbPath);
+  });
+
+  it('stores folder-backed project uploads inside public/uploads/ and resolves them without projectId', () => {
+    saveProject('folder-media', { files: { 'app/page.tsx': '<main />' } }, 'Media Site', TEST_DATA_DIR);
+    const up = saveUpload('hero-photo.png', Buffer.from('folder-png-bytes'), TEST_DATA_DIR, 'folder-media');
+
+    const expectedPath = path.join(TEST_DATA_DIR, 'projects', 'folder-media', 'public', 'uploads', up.filename);
+    expect(fs.existsSync(expectedPath)).toBe(true);
+    expect(fs.existsSync(path.join(TEST_DATA_DIR, 'uploads', up.filename))).toBe(false);
+    expect(getUploadFilePath(up.filename, TEST_DATA_DIR)).toBe(expectedPath);
+    expect(listUploads(undefined, TEST_DATA_DIR, 'folder-media').map((u) => u.key)).toEqual([up.filename]);
+    expect(getProject('folder-media', TEST_DATA_DIR)?.data.files[up.filename]).toBeUndefined();
+    expect(deleteUpload(up.filename, TEST_DATA_DIR)).toBe(true);
+    expect(getUploadFilePath(up.filename, TEST_DATA_DIR)).toBeNull();
   });
 
   it('deletes a project', () => {

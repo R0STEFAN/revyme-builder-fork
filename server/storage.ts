@@ -3,7 +3,26 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import sharp from 'sharp';
 import type { Receipt } from '../packages/automation-core/src/contracts';
-import { writeFileAtomicSync, writeJsonAtomicSync, writeTempAndPublishSync } from './fs-atomic';
+import { renameWithRetrySync, writeFileAtomicSync, writeJsonAtomicSync, writeTempAndPublishSync } from './fs-atomic';
+import {
+  deleteFolderProject,
+  deleteFolderUpload,
+  deleteWorkspaceFolder,
+  getFolderProjectBytes,
+  getProjectDir,
+  isFolderProject,
+  listFolderProjects,
+  listFolderUploads,
+  listWorkspaceFolders,
+  readFolderProject,
+  renameWorkspaceFolder,
+  resolveFolderUploadPath,
+  saveFolderUpload,
+  saveWorkspaceFolder,
+  setFolderProjectFolder,
+  writeFolderProject,
+  writeFolderProjectToDir,
+} from './folder-storage';
 
 // Disable sharp cache so Windows file locks on thumbnail files are released immediately after processing
 sharp.cache(false);
@@ -93,21 +112,26 @@ export function getDataDirs(customRoot?: string) {
 }
 
 /**
- * List all projects from the filesystem.
+ * List all projects from the filesystem (folder projects + unmigrated legacy .json projects).
  */
 export function listProjects(customRoot?: string): ProjectSummary[] {
   const { projectsDir } = getDataDirs(customRoot);
-  const files = fs.readdirSync(projectsDir);
-  const summaries: ProjectSummary[] = [];
+  const folderSummaries = listFolderProjects(customRoot);
+  const seenIds = new Set(folderSummaries.map((s) => s.id));
+  const summaries: ProjectSummary[] = [...folderSummaries];
 
+  const files = fs.readdirSync(projectsDir);
   for (const file of files) {
     if (!file.endsWith('.json') || file.includes('.tmp.')) continue;
     const filePath = path.join(projectsDir, file);
     try {
       const raw = fs.readFileSync(filePath, 'utf-8');
       const parsed = JSON.parse(raw);
+      const id = parsed.id || file.replace(/\.json$/, '');
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
       summaries.push({
-        id: parsed.id || file.replace(/\.json$/, ''),
+        id,
         name: parsed.name || 'Untitled Website',
         fileCount: parsed.fileCount ?? (parsed.data?.files ? Object.keys(parsed.data.files).length : 0),
         createdAt: parsed.createdAt || Date.now(),
@@ -128,6 +152,10 @@ export function listProjects(customRoot?: string): ProjectSummary[] {
  * Get full project by ID.
  */
 export function getProject(id: string, customRoot?: string): ProjectRecord | null {
+  if (isFolderProject(id, customRoot)) {
+    return readFolderProject(id, customRoot);
+  }
+
   const { projectsDir } = getDataDirs(customRoot);
   const safeId = sanitizeId(id);
   const filePath = path.join(projectsDir, `${safeId}.json`);
@@ -159,7 +187,7 @@ export function getProject(id: string, customRoot?: string): ProjectRecord | nul
 }
 
 /**
- * Save project data to disk atomically.
+ * Save project data to disk atomically (folder-backed by default, legacy .json only for existing legacy projects or explicit storageMode: 'legacy').
  */
 export function saveProject(
   id: string,
@@ -168,11 +196,15 @@ export function saveProject(
   customRoot?: string,
   folderId?: string | null,
   previewImage?: string | null,
-  baseRevision?: number | null
+  baseRevision?: number | null,
+  options?: { expectedBranch?: string; storageMode?: 'folder' | 'legacy' }
 ): ProjectRecord {
   const { projectsDir } = getDataDirs(customRoot);
   const safeId = sanitizeId(id);
   const filePath = path.join(projectsDir, `${safeId}.json`);
+  const folderExists = isFolderProject(safeId, customRoot);
+  const legacyExists = fs.existsSync(filePath);
+  const useLegacy = !folderExists && (legacyExists || options?.storageMode === 'legacy');
 
   let createdAt = Date.now();
   let existingName = 'Untitled Website';
@@ -183,7 +215,21 @@ export function saveProject(
   let existingDuplicateOrigin: ProjectRecord['duplicateOrigin'];
   let requiresRevision = false;
 
-  if (fs.existsSync(filePath)) {
+  if (folderExists) {
+    const existing = readFolderProject(safeId, customRoot);
+    if (existing) {
+      if (existing.createdAt) createdAt = existing.createdAt;
+      if (existing.name) existingName = existing.name;
+      if (existing.folderId !== undefined) existingFolderId = existing.folderId;
+      if (existing.previewImage !== undefined) existingPreviewImage = existing.previewImage;
+      if (typeof existing.revision === 'number') {
+        existingRevision = existing.revision;
+        requiresRevision = true;
+      }
+      if (existing.receipts) existingReceipts = existing.receipts;
+      existingDuplicateOrigin = existing.duplicateOrigin;
+    }
+  } else if (legacyExists) {
     try {
       const existing = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
       if (existing.createdAt) createdAt = existing.createdAt;
@@ -234,9 +280,13 @@ export function saveProject(
     ...(existingDuplicateOrigin ? { duplicateOrigin: existingDuplicateOrigin } : {}),
   };
 
-  // Atomic write via temp file
-  writeJsonAtomicSync(filePath, record);
+  if (useLegacy) {
+    // Atomic write via temp file
+    writeJsonAtomicSync(filePath, record);
+    return record;
+  }
 
+  writeFolderProject(record, customRoot, { expectedBranch: options?.expectedBranch });
   return record;
 }
 
@@ -253,6 +303,7 @@ export function saveProjectThumbnail(
   const project = getProject(id, customRoot);
   if (!project) return null;
 
+  const isFolder = isFolderProject(safeId, customRoot);
   let previewUrl = dataUrl;
 
   const match = dataUrl.match(/^data:image\/([a-zA-Z+]+);base64,(.+)$/);
@@ -260,36 +311,66 @@ export function saveProjectThumbnail(
     const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
     const buffer = Buffer.from(match[2], 'base64');
     const filename = `thumbnail-${safeId}.${ext}`;
-    const filePath = path.join(uploadsDir, filename);
+    const destDir = isFolder ? path.join(getProjectDir(safeId, customRoot), 'public', 'uploads') : uploadsDir;
+    const filePath = path.join(destDir, filename);
     writeFileAtomicSync(filePath, buffer);
     previewUrl = `/api/uploads/${filename}?t=${Date.now()}`;
   }
 
-  const filePath = path.join(projectsDir, `${safeId}.json`);
   const record: ProjectRecord = {
     ...project,
     previewImage: previewUrl,
     updatedAt: Date.now(),
   };
 
-  writeJsonAtomicSync(filePath, record);
+  if (isFolder) {
+    writeFolderProject(record, customRoot);
+    return record;
+  }
 
+  const filePath = path.join(projectsDir, `${safeId}.json`);
+  writeJsonAtomicSync(filePath, record);
   return record;
 }
 
 /**
- * Delete a project by ID.
+ * Delete a project by ID (folder project and/or legacy .json).
  */
 export function deleteProject(id: string, customRoot?: string): boolean {
   const { root, projectsDir, versionsDir, uploadsDir, thumbnailsDir } = getDataDirs(customRoot);
   const safeId = sanitizeId(id);
   const filePath = path.join(projectsDir, `${safeId}.json`);
+  const isFolder = isFolderProject(safeId, customRoot);
+  const hasLegacy = fs.existsSync(filePath);
 
-  if (!fs.existsSync(filePath)) {
+  if (!isFolder && !hasLegacy) {
     return false;
   }
 
-  fs.unlinkSync(filePath);
+  // Collect folder upload filenames before removing projectDir so cached WebP thumbnails are also purged
+  const folderUploadNames: string[] = [];
+  if (isFolder) {
+    const pubUploads = path.join(getProjectDir(safeId, customRoot), 'public', 'uploads');
+    if (fs.existsSync(pubUploads)) {
+      try {
+        for (const fn of fs.readdirSync(pubUploads)) {
+          folderUploadNames.push(fn);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    deleteFolderProject(safeId, customRoot);
+  }
+
+  if (hasLegacy) {
+    fs.unlinkSync(filePath);
+  }
+
+  const workspaceEntry = path.join(projectsDir, '.revyme-workspace', 'projects', `${safeId}.json`);
+  if (fs.existsSync(workspaceEntry)) {
+    try { fs.unlinkSync(workspaceEntry); } catch {}
+  }
 
   const projectVersionsDir = path.join(versionsDir, safeId);
   if (fs.existsSync(projectVersionsDir)) {
@@ -317,7 +398,15 @@ export function deleteProject(id: string, customRoot?: string): boolean {
     }
   }
 
-  // Also clean up thumbnail file if exists
+  // Clean up cached thumbnails for folder project's public/uploads
+  for (const fn of folderUploadNames) {
+    const thumbCache = path.join(thumbnailsDir, `${fn}.webp`);
+    if (fs.existsSync(thumbCache)) {
+      try { fs.unlinkSync(thumbCache); } catch {}
+    }
+  }
+
+  // Also clean up thumbnail file if exists in legacy uploadsDir
   try {
     for (const ext of ['png', 'jpg', 'jpeg', 'webp']) {
       const thumbUpload = path.join(uploadsDir, `thumbnail-${safeId}.${ext}`);
@@ -333,12 +422,12 @@ export function deleteProject(id: string, customRoot?: string): boolean {
     // ignore
   }
 
-  // Clean up any uploaded assets tagged to this project
+  // Clean up any uploaded assets tagged to this project in legacy uploadsDir
   try {
     const meta = readUploadsMeta(customRoot);
     let metaChanged = false;
     for (const [fn, item] of Object.entries(meta)) {
-      if (item.projectId === id) {
+      if (item.projectId === id || item.projectId === safeId) {
         const uPath = path.join(uploadsDir, fn);
         if (fs.existsSync(uPath)) {
           try { fs.unlinkSync(uPath); } catch {}
@@ -382,13 +471,19 @@ export function deleteProjects(
 
 
 /**
- * Duplicate an existing project.
+ * Duplicate an existing project (supports both folder-backed and legacy .json projects).
  */
 export function duplicateProject(
   sourceId: string,
   newName?: string,
   customRoot?: string,
-  options?: { targetId: string; baseRevision: number; folderId?: string | null; origin: NonNullable<ProjectRecord['duplicateOrigin']> }
+  options?: {
+    targetId: string;
+    baseRevision: number;
+    folderId?: string | null;
+    origin: NonNullable<ProjectRecord['duplicateOrigin']>;
+    storageMode?: 'folder' | 'legacy';
+  }
 ): ProjectRecord | null {
   const source = getProject(sourceId, customRoot);
   if (!source) return null;
@@ -398,8 +493,15 @@ export function duplicateProject(
   if (options && source.revision !== options.baseRevision) throw new Error('REVISION_CONFLICT: Source project changed before duplication');
   const duplicateName = newName || `${source.name} (Copy)`;
   const { uploadsDir, uploadsMetaFile, projectsDir } = getDataDirs(customRoot);
-  const targetPath = path.join(projectsDir, `${newId}.json`);
-  if (fs.existsSync(targetPath)) throw new Error('PROJECT_ALREADY_EXISTS: Duplicate target already exists');
+  const targetLegacyPath = path.join(projectsDir, `${newId}.json`);
+  const targetProjectDir = getProjectDir(newId, customRoot);
+  if (fs.existsSync(targetLegacyPath) || fs.existsSync(targetProjectDir)) {
+    throw new Error('PROJECT_ALREADY_EXISTS: Duplicate target already exists');
+  }
+
+  const sourceIsFolder = isFolderProject(sourceId, customRoot);
+  const targetIsLegacy = options?.storageMode === 'legacy' || (!sourceIsFolder && Boolean(options));
+
   const meta = readUploadsMeta(customRoot);
   const referenced = new Set<string>();
   const scan = (value: unknown): void => {
@@ -410,9 +512,128 @@ export function duplicateProject(
   };
   scan(source.data);
   scan(source.previewImage);
+  if (sourceIsFolder) {
+    const sourcePubUploads = path.join(getProjectDir(sourceId, customRoot), 'public', 'uploads');
+    if (fs.existsSync(sourcePubUploads)) {
+      for (const fn of fs.readdirSync(sourcePubUploads)) {
+        if (!/\.tmp\.\d+\.[0-9a-f-]+$/i.test(fn)) {
+          referenced.add(fn);
+        }
+      }
+    }
+  }
   for (const [filename, info] of Object.entries(meta)) if (info.projectId === source.id) referenced.add(filename);
 
   const remap = new Map<string, string>();
+  const rewrite = (value: any, jsonFile = false): any => {
+    if (typeof value === 'string') {
+      if (remap.has(value)) return remap.get(value)!;
+      const rewritten = value.replace(/(\/(?:api\/)?uploads\/(?:thumb\/)?)([a-zA-Z0-9_.-]+)/g,
+        (match, prefix: string, filename: string) => remap.has(filename) ? prefix + remap.get(filename) : match);
+      if (jsonFile) {
+        try {
+          JSON.parse(rewritten);
+          return rewritten.replace(/"(?:\\.|[^"\\])*"/g, token => {
+            const decoded = JSON.parse(token);
+            return remap.has(decoded) ? JSON.stringify(remap.get(decoded)) : token;
+          });
+        } catch { /* retain non-JSON content unchanged apart from URLs */ }
+      }
+      return rewritten;
+    }
+    if (Array.isArray(value)) return value.map(item => rewrite(item));
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, rewrite(item, key.endsWith('.json'))]));
+    return value;
+  };
+
+  if (!targetIsLegacy) {
+    const stagingDir = path.join(projectsDir, `.revyme-tmp-dup-${newId}-${process.pid}-${crypto.randomUUID()}`);
+    const stagingUploadsDir = path.join(stagingDir, 'public', 'uploads');
+    const stagingUploadsMeta: Record<string, UploadMeta> = {};
+    const videoExts = new Set(['.mp4', '.webm', '.mov', '.m4v', '.ogg']);
+
+    try {
+      for (const filename of referenced) {
+        const from = getUploadFilePath(filename, customRoot, source.id);
+        if (!from || !fs.existsSync(from)) throw new Error(`Cannot duplicate missing uploaded asset: ${filename}`);
+        const stableId = options ? crypto.createHash('sha256')
+          .update(JSON.stringify([source.id, newId, options.origin.operationId, options.origin.planHash, filename])).digest('hex').slice(0, 32)
+          : crypto.randomUUID();
+        const target = filename.startsWith(`thumbnail-${source.id}.`)
+          ? `thumbnail-${newId}${path.extname(filename)}`
+          : `copy-${stableId}${path.extname(filename)}`;
+        fs.mkdirSync(stagingUploadsDir, { recursive: true });
+        const to = path.join(stagingUploadsDir, target);
+        fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
+        remap.set(filename, target);
+
+        const ext = path.extname(target).toLowerCase();
+        const stat = fs.statSync(to);
+        const info = meta[filename];
+        stagingUploadsMeta[target] = {
+          key: target,
+          filename: target,
+          projectId: newId,
+          originalName: info?.originalName || filename,
+          size: stat.size,
+          type: info?.type || (videoExts.has(ext) ? 'video' : 'image'),
+          createdAt: new Date().toISOString(),
+        };
+      }
+
+      const duplicateData = rewrite(source.data);
+      const duplicateFolder = options?.folderId === undefined ? source.folderId ?? null : options.folderId;
+      if (options && getProject(sourceId, customRoot)?.revision !== options.baseRevision) {
+        throw new Error('REVISION_CONFLICT: Source project changed during duplication');
+      }
+
+      const now = Date.now();
+      const record: ProjectRecord = {
+        id: newId,
+        name: duplicateName,
+        fileCount: Object.keys(duplicateData?.files ?? {}).length,
+        createdAt: now,
+        updatedAt: now,
+        data: duplicateData,
+        folderId: duplicateFolder,
+        previewImage: rewrite(source.previewImage),
+        revision: options ? 1 : 2,
+        receipts: {},
+        ...(options ? { duplicateOrigin: options.origin } : {}),
+      };
+
+      writeFolderProjectToDir(stagingDir, record, customRoot, { skipWorkspaceEntry: true });
+      if (Object.keys(stagingUploadsMeta).length > 0) {
+        writeJsonAtomicSync(path.join(stagingDir, '.revyme', 'local', 'uploads-meta.json'), stagingUploadsMeta);
+      }
+
+      renameWithRetrySync(stagingDir, targetProjectDir, (src, dst) => {
+        if (fs.existsSync(dst)) {
+          const err: any = new Error(`EEXIST: target project already exists: ${dst}`);
+          err.code = 'EEXIST';
+          throw err;
+        }
+        try {
+          fs.renameSync(src, dst);
+        } catch (err: any) {
+          if (fs.existsSync(dst)) {
+            const eexist: any = new Error(`EEXIST: target project already exists: ${dst}`);
+            eexist.code = 'EEXIST';
+            throw eexist;
+          }
+          throw err;
+        }
+      });
+
+      setFolderProjectFolder(newId, duplicateFolder, customRoot);
+      return record;
+    } finally {
+      if (fs.existsSync(stagingDir)) {
+        try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
+      }
+    }
+  }
+
   const copied: string[] = [];
   let metadataWritten = false;
   const writeMetaAtomically = () => {
@@ -421,8 +642,8 @@ export function duplicateProject(
   try {
     for (const filename of referenced) {
       const info = meta[filename];
-      const from = path.join(uploadsDir, filename);
-      if (!info || !fs.existsSync(from)) throw new Error(`Cannot duplicate missing uploaded asset: ${filename}`);
+      const from = getUploadFilePath(filename, customRoot, source.id);
+      if (!info || !from || !fs.existsSync(from)) throw new Error(`Cannot duplicate missing uploaded asset: ${filename}`);
       const stableId = options ? crypto.createHash('sha256')
         .update(JSON.stringify([source.id, newId, options.origin.operationId, options.origin.planHash, filename])).digest('hex').slice(0, 32)
         : crypto.randomUUID();
@@ -442,43 +663,23 @@ export function duplicateProject(
       remap.set(filename, target);
       meta[target] = { ...info, key: target, filename: target, projectId: newId, createdAt: new Date().toISOString() };
     }
-    const rewrite = (value: any, jsonFile = false): any => {
-      if (typeof value === 'string') {
-        if (remap.has(value)) return remap.get(value)!;
-        const rewritten = value.replace(/(\/(?:api\/)?uploads\/(?:thumb\/)?)([a-zA-Z0-9_.-]+)/g,
-          (match, prefix: string, filename: string) => remap.has(filename) ? prefix + remap.get(filename) : match);
-        if (jsonFile) {
-          try {
-            JSON.parse(rewritten);
-            return rewritten.replace(/"(?:\\.|[^"\\])*"/g, token => {
-              const decoded = JSON.parse(token);
-              return remap.has(decoded) ? JSON.stringify(remap.get(decoded)) : token;
-            });
-          } catch { /* retain non-JSON content unchanged apart from URLs */ }
-        }
-        return rewritten;
-      }
-      if (Array.isArray(value)) return value.map(item => rewrite(item));
-      if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, rewrite(item, key.endsWith('.json'))]));
-      return value;
-    };
     if (copied.length) {
       writeMetaAtomically();
       metadataWritten = true;
     }
     const duplicateData = rewrite(source.data);
     const duplicateFolder = options?.folderId === undefined ? source.folderId ?? null : options.folderId;
-    if (!options) return saveProject(newId, duplicateData, duplicateName, customRoot, duplicateFolder, rewrite(source.previewImage));
+    if (!options) return saveProject(newId, duplicateData, duplicateName, customRoot, duplicateFolder, rewrite(source.previewImage), undefined, { storageMode: 'legacy' });
     if (getProject(sourceId, customRoot)?.revision !== options.baseRevision) throw new Error('REVISION_CONFLICT: Source project changed during duplication');
     const now = Date.now();
     const record: ProjectRecord = { id: newId, name: duplicateName, fileCount: Object.keys(duplicateData?.files ?? {}).length,
       createdAt: now, updatedAt: now, data: duplicateData, folderId: duplicateFolder,
       previewImage: rewrite(source.previewImage), revision: 1, receipts: {}, duplicateOrigin: options.origin };
     writeTempAndPublishSync(
-      targetPath,
+      targetLegacyPath,
       JSON.stringify(record, null, 2),
       (tmpPath) => {
-        fs.linkSync(tmpPath, targetPath); // publish without ever overwriting an existing project
+        fs.linkSync(tmpPath, targetLegacyPath); // publish without ever overwriting an existing project
       },
       'utf8'
     );
@@ -498,64 +699,42 @@ export function duplicateProject(
 }
 
 /**
- * List all folders from folders.json.
+ * List all folders from `.revyme-workspace/folders/` (auto-importing legacy `folders.json` once if needed).
  */
 export function listFolders(customRoot?: string): ProjectFolder[] {
-  const { foldersFile } = getDataDirs(customRoot);
-  if (!fs.existsSync(foldersFile)) {
-    return [];
-  }
-  try {
-    const raw = fs.readFileSync(foldersFile, 'utf-8');
-    const folders = JSON.parse(raw);
-    return Array.isArray(folders) ? folders : [];
-  } catch (err) {
-    console.error('[Revyme Storage] Failed to read folders:', err);
-    return [];
-  }
+  return listWorkspaceFolders(customRoot);
 }
 
 /**
- * Save a new folder to folders.json.
+ * Save a new folder to `.revyme-workspace/folders/`.
  */
 export function saveFolder(name: string, customRoot?: string): ProjectFolder {
-  const { foldersFile } = getDataDirs(customRoot);
-  const folders = listFolders(customRoot);
-  const id = `folder-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const newFolder: ProjectFolder = {
-    id,
-    name: name.trim() || 'New Folder',
-    createdAt: Date.now(),
-  };
-  folders.push(newFolder);
-  writeJsonAtomicSync(foldersFile, folders);
-  return newFolder;
+  return saveWorkspaceFolder(name, customRoot);
 }
 
 /**
- * Rename an existing folder in folders.json.
+ * Rename an existing folder in `.revyme-workspace/folders/`.
  */
 export function renameFolder(id: string, name: string, customRoot?: string): ProjectFolder | null {
-  const { foldersFile } = getDataDirs(customRoot);
-  const folders = listFolders(customRoot);
-  const idx = folders.findIndex((f) => f.id === id);
-  if (idx === -1) return null;
-  folders[idx].name = name.trim() || folders[idx].name;
-  writeJsonAtomicSync(foldersFile, folders);
-  return folders[idx];
+  return renameWorkspaceFolder(id, name, customRoot);
 }
 
 /**
- * Delete a folder from folders.json and unassign all projects in it.
+ * Delete a folder and unassign all folder-backed and legacy projects in it.
  */
 export function deleteFolder(id: string, customRoot?: string): boolean {
-  const { foldersFile, projectsDir } = getDataDirs(customRoot);
-  const folders = listFolders(customRoot);
-  const nextFolders = folders.filter((f) => f.id !== id);
-  if (nextFolders.length === folders.length) return false;
-  writeJsonAtomicSync(foldersFile, nextFolders);
+  if (!deleteWorkspaceFolder(id, customRoot)) return false;
 
-  // Unassign projects that belonged to this folder
+  const { projectsDir } = getDataDirs(customRoot);
+
+  // Unassign folder-backed projects
+  for (const proj of listFolderProjects(customRoot)) {
+    if (proj.folderId === id) {
+      setFolderProjectFolder(proj.id, null, customRoot);
+    }
+  }
+
+  // Unassign legacy .json projects that belonged to this folder
   try {
     const files = fs.readdirSync(projectsDir);
     for (const file of files) {
@@ -587,6 +766,10 @@ export function setProjectFolder(
   folderId: string | null,
   customRoot?: string
 ): boolean {
+  if (isFolderProject(projectId, customRoot)) {
+    return setFolderProjectFolder(projectId, folderId, customRoot);
+  }
+
   const { projectsDir } = getDataDirs(customRoot);
   const safeId = sanitizeId(projectId);
   const filePath = path.join(projectsDir, `${safeId}.json`);
@@ -721,6 +904,14 @@ export function saveUpload(
   customRoot?: string,
   projectId = 'local'
 ): { filename: string; url: string; size: number; key: string; thumbnailUrl?: string } {
+  if (projectId && projectId !== 'local' && isFolderProject(projectId, customRoot)) {
+    const res = saveFolderUpload(projectId, originalFilename, buffer, false, customRoot);
+    if (res.thumbnailUrl) {
+      ensureThumbnail(res.filename, customRoot, projectId).catch(() => {});
+    }
+    return res;
+  }
+
   const { uploadsDir } = getDataDirs(customRoot);
   const safeBase = path.basename(originalFilename).replace(/[^a-zA-Z0-9._-]/g, '_');
   const ext = path.extname(safeBase) || '.bin';
@@ -767,6 +958,14 @@ export function saveUploadExact(
   customRoot?: string,
   projectId = 'local'
 ): { filename: string; url: string; thumbnailUrl?: string; size: number; key: string } {
+  if (projectId && projectId !== 'local' && isFolderProject(projectId, customRoot)) {
+    const res = saveFolderUpload(projectId, filename, buffer, true, customRoot);
+    if (res.thumbnailUrl) {
+      ensureThumbnail(res.filename, customRoot, projectId).catch(() => {});
+    }
+    return res;
+  }
+
   const { uploadsDir } = getDataDirs(customRoot);
   const safeName = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_');
   const filePath = path.join(uploadsDir, safeName);
@@ -802,11 +1001,16 @@ export function saveUploadExact(
 }
 
 /**
- * Get upload file path if it exists safely.
+ * Get upload file path if it exists safely (checks folder project `public/uploads/` first, then legacy `uploads/`).
  */
-export function getUploadFilePath(filename: string, customRoot?: string): string | null {
+export function getUploadFilePath(filename: string, customRoot?: string, projectId?: string): string | null {
+  const folderUpload = resolveFolderUploadPath(filename, customRoot, projectId);
+  if (folderUpload) {
+    return folderUpload;
+  }
+
   const { uploadsDir } = getDataDirs(customRoot);
-  const safeName = path.basename(filename);
+  const safeName = path.basename(filename).split('?')[0];
   const fullPath = path.join(uploadsDir, safeName);
 
   if (fs.existsSync(fullPath)) {
@@ -833,12 +1037,12 @@ export function getThumbnailFilePath(filename: string, customRoot?: string): str
  * Generate (if needed) and return the absolute filesystem path to the thumbnail for the given file.
  * Returns null if the original file does not exist or if image processing fails (e.g. SVG or corrupt image).
  */
-export async function ensureThumbnail(filename: string, customRoot?: string): Promise<string | null> {
-  const { uploadsDir, thumbnailsDir } = getDataDirs(customRoot);
+export async function ensureThumbnail(filename: string, customRoot?: string, projectId?: string): Promise<string | null> {
+  const { thumbnailsDir } = getDataDirs(customRoot);
   const safeName = path.basename(filename).split('?')[0];
-  const originalPath = path.join(uploadsDir, safeName);
+  const originalPath = getUploadFilePath(safeName, customRoot, projectId);
 
-  if (!fs.existsSync(originalPath)) {
+  if (!originalPath || !fs.existsSync(originalPath)) {
     return null;
   }
 
@@ -890,55 +1094,76 @@ export interface UploadRecord {
 
 export function listUploads(type?: 'image' | 'video', customRoot?: string, projectId?: string): UploadRecord[] {
   const { uploadsDir } = getDataDirs(customRoot);
-  if (!fs.existsSync(uploadsDir)) return [];
-  const meta = readUploadsMeta(customRoot);
-  const files = fs.readdirSync(uploadsDir);
-  const videoExts = new Set(['.mp4', '.webm', '.mov', '.m4v', '.ogg']);
   const records: UploadRecord[] = [];
-  for (const file of files) {
-    // Project preview screenshots for dashboard cards must not appear in project media manager
-    if (file.startsWith('thumbnail-') || /\.tmp\.\d+\.[0-9a-f-]+$/i.test(file)) continue;
-    const filePath = path.join(uploadsDir, file);
-    try {
-      const stat = fs.statSync(filePath);
-      if (!stat.isFile()) continue;
-      const fileMeta = meta[file];
-      const fileProjectId = fileMeta?.projectId || 'local';
-      if (projectId && fileProjectId !== projectId) continue;
+  const seenKeys = new Set<string>();
 
-      const ext = path.extname(file).toLowerCase();
-      const isVideo = videoExts.has(ext);
-      const fileType: 'image' | 'video' = isVideo ? 'video' : 'image';
-      if (type && fileType !== type) continue;
-      records.push({
-        key: file,
-        url: `/api/uploads/${file}`,
-        thumbnailUrl: fileType === 'image' ? `/api/uploads/thumb/${file}` : undefined,
-        name: fileMeta?.originalName || file,
-        size: stat.size,
-        type: fileType,
-        createdAt: fileMeta?.createdAt || stat.mtime.toISOString(),
-        projectId: fileProjectId,
-      });
-    } catch {
-      // ignore
+  if (projectId) {
+    if (isFolderProject(projectId, customRoot)) {
+      for (const rec of listFolderUploads(projectId, type, customRoot)) {
+        seenKeys.add(rec.key);
+        records.push(rec);
+      }
+    }
+  } else {
+    for (const proj of listFolderProjects(customRoot)) {
+      for (const rec of listFolderUploads(proj.id, type, customRoot)) {
+        if (!seenKeys.has(rec.key)) {
+          seenKeys.add(rec.key);
+          records.push(rec);
+        }
+      }
+    }
+  }
+
+  if (fs.existsSync(uploadsDir)) {
+    const meta = readUploadsMeta(customRoot);
+    const files = fs.readdirSync(uploadsDir);
+    const videoExts = new Set(['.mp4', '.webm', '.mov', '.m4v', '.ogg']);
+    for (const file of files) {
+      // Project preview screenshots for dashboard cards must not appear in project media manager
+      if (file.startsWith('thumbnail-') || /\.tmp\.\d+\.[0-9a-f-]+$/i.test(file) || seenKeys.has(file)) continue;
+      const filePath = path.join(uploadsDir, file);
+      try {
+        const stat = fs.statSync(filePath);
+        if (!stat.isFile()) continue;
+        const fileMeta = meta[file];
+        const fileProjectId = fileMeta?.projectId || 'local';
+        if (projectId && fileProjectId !== projectId) continue;
+
+        const ext = path.extname(file).toLowerCase();
+        const isVideo = videoExts.has(ext);
+        const fileType: 'image' | 'video' = isVideo ? 'video' : 'image';
+        if (type && fileType !== type) continue;
+        records.push({
+          key: file,
+          url: `/api/uploads/${file}`,
+          thumbnailUrl: fileType === 'image' ? `/api/uploads/thumb/${file}` : undefined,
+          name: fileMeta?.originalName || file,
+          size: stat.size,
+          type: fileType,
+          createdAt: fileMeta?.createdAt || stat.mtime.toISOString(),
+          projectId: fileProjectId,
+        });
+      } catch {
+        // ignore
+      }
     }
   }
   return records.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 }
 
-export function deleteUpload(filename: string, customRoot?: string): boolean {
+export function deleteUpload(filename: string, customRoot?: string, projectId?: string): boolean {
   const { uploadsDir, thumbnailsDir } = getDataDirs(customRoot);
   const safeName = path.basename(filename).split('?')[0];
   const filePath = path.join(uploadsDir, safeName);
   const thumbPath = path.join(thumbnailsDir, `${safeName}.webp`);
-  let deleted = false;
+  let deleted = deleteFolderUpload(safeName, customRoot, projectId);
   if (fs.existsSync(filePath)) {
     try {
       fs.unlinkSync(filePath);
       deleted = true;
     } catch {
-      deleted = false;
+      // ignore
     }
   }
   if (fs.existsSync(thumbPath)) {
@@ -963,6 +1188,7 @@ export function getStorageInfo(customRoot?: string, projectId?: string): { used:
   const limit = 10 * 1024 * 1024 * 1024; // 10 GB
 
   if (projectId) {
+    totalBytes += getFolderProjectBytes(projectId, customRoot);
     const meta = readUploadsMeta(customRoot);
     for (const [fn, item] of Object.entries(meta)) {
       if (item.projectId === projectId) {
