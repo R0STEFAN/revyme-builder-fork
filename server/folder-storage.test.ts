@@ -597,4 +597,34 @@ describe('server/folder-storage', () => {
     ).toBe(false);
     expect(deleteFolderProject('site-media', tempRoot)).toBe(false);
   });
+
+  it('stores _meta/page-camera.json in .revyme/local and keeps ?t= preview timestamps out of .revyme/project.json', () => {
+    writeFolderProject(
+      makeRecord('site-meta-preview', {
+        previewImage: '/api/uploads/thumbnail-site-meta-preview.jpg?t=1700000123456',
+        data: {
+          format: 'revyme-v1',
+          files: {
+            'app/page.tsx': 'export default function P(){ return null; }\n',
+            '_meta/page-camera.json': '{"app/page.tsx":{"x":12,"y":24,"scale":1}}',
+          },
+        },
+      }),
+      tempRoot
+    );
+
+    const projectDir = getProjectDir('site-meta-preview', tempRoot);
+    expect(fs.existsSync(path.join(projectDir, '.revyme', 'local', 'page-camera.json'))).toBe(true);
+    expect(fs.existsSync(path.join(projectDir, '_meta', 'page-camera.json'))).toBe(false);
+
+    const projectMetaRaw = fs.readFileSync(path.join(projectDir, '.revyme', 'project.json'), 'utf8');
+    expect(JSON.parse(projectMetaRaw).previewImage).toBe('/api/uploads/thumbnail-site-meta-preview.jpg');
+
+    const loaded = readFolderProject('site-meta-preview', tempRoot)!;
+    expect(loaded.previewImage).toBe('/api/uploads/thumbnail-site-meta-preview.jpg?t=1700000123456');
+    expect(loaded.data.files['_meta/page-camera.json']).toBe('{"app/page.tsx":{"x":12,"y":24,"scale":1}}');
+
+    const listed = listFolderProjects(tempRoot).find((p) => p.id === 'site-meta-preview');
+    expect(listed?.previewImage).toBe('/api/uploads/thumbnail-site-meta-preview.jpg?t=1700000123456');
+  });
 });

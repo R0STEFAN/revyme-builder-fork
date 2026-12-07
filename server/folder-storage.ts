@@ -14,6 +14,7 @@ const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.ogg']);
 const LOCAL_META_FILE_MAP: Record<string, string> = {
   '_meta/history.json': 'history.json',
   '_meta/agent-chats.json': 'agent-chats.json',
+  '_meta/page-camera.json': 'page-camera.json',
 };
 const MAX_ECHO_ENTRIES = 4096;
 const LOCK_STALE_MS = 10_000;
@@ -354,11 +355,33 @@ function readJsonIfValid<T>(filePath: string): T | null {
   }
 }
 
+function splitPreviewImageVersion(previewImage: string | null | undefined): {
+  baseUrl: string | null;
+  version?: number;
+} {
+  if (!previewImage) return { baseUrl: previewImage ?? null };
+  const match = /^(.*)\?t=(\d+)$/.exec(previewImage);
+  if (!match) return { baseUrl: previewImage };
+  return { baseUrl: match[1], version: Number(match[2]) };
+}
+
+function formatPreviewImage(
+  baseUrl: string | null | undefined,
+  version: number | undefined
+): string | null {
+  if (!baseUrl) return baseUrl ?? null;
+  if (version !== undefined && !baseUrl.includes('?')) {
+    return `${baseUrl}?t=${version}`;
+  }
+  return baseUrl;
+}
+
 function readStateJson(projectDir: string, fallbackUpdatedAt: number): {
   revision: number;
   updatedAt: number;
   persistenceRevision?: number;
   activeBranchId?: string;
+  previewVersion?: number;
 } {
   const statePath = path.join(projectDir, '.revyme', 'local', 'state.json');
   const parsed = readJsonIfValid<Record<string, any>>(statePath);
@@ -367,6 +390,7 @@ function readStateJson(projectDir: string, fallbackUpdatedAt: number): {
     updatedAt: typeof parsed?.updatedAt === 'number' ? parsed.updatedAt : fallbackUpdatedAt,
     persistenceRevision: typeof parsed?.persistenceRevision === 'number' ? parsed.persistenceRevision : undefined,
     activeBranchId: typeof parsed?.activeBranchId === 'string' ? parsed.activeBranchId : undefined,
+    previewVersion: typeof parsed?.previewVersion === 'number' ? parsed.previewVersion : undefined,
   };
 }
 
@@ -377,9 +401,11 @@ function writeStateJson(
     updatedAt: number;
     persistenceRevision?: number;
     activeBranchId?: string;
+    previewVersion?: number;
   }
 ): void {
   const statePath = path.join(projectDir, '.revyme', 'local', 'state.json');
+  const existing = readJsonIfValid<Record<string, unknown>>(statePath) || {};
   const payload: Record<string, unknown> = {
     revision: state.revision,
     updatedAt: state.updatedAt,
@@ -389,6 +415,15 @@ function writeStateJson(
   }
   if (state.activeBranchId !== undefined) {
     payload.activeBranchId = state.activeBranchId;
+  }
+  const previewVersion =
+    state.previewVersion !== undefined
+      ? state.previewVersion
+      : typeof existing.previewVersion === 'number'
+        ? existing.previewVersion
+        : undefined;
+  if (previewVersion !== undefined) {
+    payload.previewVersion = previewVersion;
   }
   writeJsonAtomicSync(statePath, payload);
 }
@@ -554,9 +589,11 @@ export function readFolderProject(projectId: string, customRoot?: string): Proje
 
   for (const [virtualPath, localName] of Object.entries(LOCAL_META_FILE_MAP)) {
     const localPath = path.join(projectDir, '.revyme', 'local', localName);
-    if (fs.existsSync(localPath)) {
+    const workingTreePath = path.join(projectDir, virtualPath);
+    const sourcePath = fs.existsSync(localPath) ? localPath : fs.existsSync(workingTreePath) ? workingTreePath : null;
+    if (sourcePath) {
       try {
-        files[virtualPath] = fs.readFileSync(localPath, 'utf8');
+        files[virtualPath] = fs.readFileSync(sourcePath, 'utf8');
       } catch {
         // ignore
       }
@@ -582,16 +619,14 @@ export function readFolderProject(projectId: string, customRoot?: string): Proje
     const gitHeader = readGitBranchHeader(projectDir);
     data.activeBranchId = gitHeader.activeBranchId;
     const mainId = meta.mainBranchId || 'main';
-    if (gitHeader.branchNames.length > 1) {
-      const branchHeaders: Record<string, { status: string }> = {};
-      for (const b of gitHeader.branchNames) {
-        if (b !== mainId) {
-          branchHeaders[b] = { status: 'clean' };
-        }
+    const branchHeaders: Record<string, { status: string; git: true }> = {};
+    for (const b of gitHeader.branchNames) {
+      if (b !== mainId) {
+        branchHeaders[b] = { status: 'clean', git: true };
       }
-      if (Object.keys(branchHeaders).length > 0) {
-        data.branches = branchHeaders;
-      }
+    }
+    if (Object.keys(branchHeaders).length > 0) {
+      data.branches = branchHeaders;
     }
   } else {
     const legacyBranches = readLegacyBranches(projectDir);
@@ -611,7 +646,7 @@ export function readFolderProject(projectId: string, customRoot?: string): Proje
     updatedAt: state.updatedAt,
     data,
     folderId: meta.folderId ?? null,
-    previewImage: meta.previewImage ?? null,
+    previewImage: formatPreviewImage(meta.previewImage, state.previewVersion),
     revision: state.revision,
     receipts,
     ...(duplicateOrigin ? { duplicateOrigin } : {}),
@@ -726,13 +761,14 @@ export function writeFolderProjectToDir(
   // Tracked stable project metadata (never volatile revision/updatedAt/receipts/fileCount)
   const projectJsonPath = path.join(projectDir, '.revyme', 'project.json');
   const existingProjectMeta = readJsonIfValid<Record<string, any>>(projectJsonPath) || {};
+  const previewSplit = splitPreviewImageVersion(record.previewImage ?? null);
   const projectMeta: Record<string, unknown> = {
     id: safeId,
     name: record.name || 'Untitled Website',
     folderId: record.folderId ?? null,
     format: record.data?.format || existingProjectMeta.format || 'revyme-v1',
     settings: record.data?.settings ?? {},
-    previewImage: record.previewImage ?? null,
+    previewImage: previewSplit.baseUrl,
     createdAt: record.createdAt || existingProjectMeta.createdAt || Date.now(),
     mainBranchId: record.data?.mainBranchId ?? existingProjectMeta.mainBranchId ?? 'main',
   };
@@ -756,6 +792,7 @@ export function writeFolderProjectToDir(
     updatedAt: typeof record.updatedAt === 'number' ? record.updatedAt : Date.now(),
     persistenceRevision,
     activeBranchId,
+    previewVersion: previewSplit.version,
   });
 
   if (record.receipts && Object.keys(record.receipts).length > 0) {
@@ -848,6 +885,15 @@ export function applyFolderFileDelta(
       if (normMeta in LOCAL_META_FILE_MAP) {
         const localPath = path.join(localDir, LOCAL_META_FILE_MAP[normMeta]);
         writeTextIfChangedSync(localPath, content, true);
+        const staleWorkingPath = path.join(projectDir, normMeta);
+        if (fs.existsSync(staleWorkingPath)) {
+          try {
+            fs.unlinkSync(staleWorkingPath);
+            pruneEmptyParentDirs(path.dirname(staleWorkingPath), projectDir);
+          } catch {
+            // ignore cleanup
+          }
+        }
         continue;
       }
       const rel = sanitizeRelativeProjectPath(rawRel);
@@ -978,7 +1024,7 @@ export function listFolderProjects(customRoot?: string): ProjectSummary[] {
         createdAt: typeof meta.createdAt === 'number' ? meta.createdAt : Math.floor(stat.birthtimeMs || stat.mtimeMs),
         updatedAt: state.updatedAt,
         folderId: meta.folderId ?? null,
-        previewImage: meta.previewImage ?? null,
+        previewImage: formatPreviewImage(meta.previewImage, state.previewVersion),
       });
     } catch {
       // skip invalid folder project

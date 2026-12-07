@@ -200,6 +200,8 @@ export interface BranchData {
   order: number;
   /** Last branch-map write (tree relative time). Null until first edit. */
   lastEditedAt: number | null;
+  /** True when branches live in on-disk Git and active branch edits live in `this.files`. */
+  gitBacked?: boolean;
 }
 
 export interface BranchInfo {
@@ -243,8 +245,27 @@ function parseBranchRecords(rawBranches: unknown): Map<string, BranchData> {
       trace.action('project-fs:envelope-branch-skipped', { id, reason: 'not-an-object' });
       continue;
     }
-    const rec = raw as { files?: unknown; baseSnapshot?: unknown; status?: unknown; parentId?: unknown; order?: unknown; lastEditedAt?: unknown; createdAt?: unknown };
+    const rec = raw as { files?: unknown; baseSnapshot?: unknown; status?: unknown; parentId?: unknown; order?: unknown; lastEditedAt?: unknown; createdAt?: unknown; git?: unknown };
+    const status: BranchStatus = rec.status === 'dirty' || rec.status === 'conflict' ? rec.status : 'clean';
+    const parentId = typeof rec.parentId === 'string' && rec.parentId !== MAIN_BRANCH_ID ? rec.parentId : MAIN_BRANCH_ID;
+    const order = typeof rec.order === 'number' && Number.isFinite(rec.order) ? rec.order : 0;
+    const createdAt = typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt) ? rec.createdAt : Date.now();
+    const lastEditedAt = typeof rec.lastEditedAt === 'number' && Number.isFinite(rec.lastEditedAt) ? rec.lastEditedAt : null;
+
     if (!rec.files || typeof rec.files !== 'object') {
+      if (rec.git === true) {
+        branches.set(id, {
+          files: new Map(),
+          baseSnapshot: new Map(),
+          status,
+          createdAt,
+          parentId,
+          order,
+          lastEditedAt,
+          gitBacked: true,
+        });
+        continue;
+      }
       trace.action('project-fs:envelope-branch-skipped', { id, reason: 'missing-files' });
       continue;
     }
@@ -259,11 +280,6 @@ function parseBranchRecords(rawBranches: unknown): Map<string, BranchData> {
         if (typeof v === 'string') base.set(k, v);
       }
     }
-    const status: BranchStatus = rec.status === 'dirty' || rec.status === 'conflict' ? rec.status : 'clean';
-    const parentId = typeof rec.parentId === 'string' && rec.parentId !== MAIN_BRANCH_ID ? rec.parentId : MAIN_BRANCH_ID;
-    const order = typeof rec.order === 'number' && Number.isFinite(rec.order) ? rec.order : 0;
-    const createdAt = typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt) ? rec.createdAt : Date.now();
-    const lastEditedAt = typeof rec.lastEditedAt === 'number' && Number.isFinite(rec.lastEditedAt) ? rec.lastEditedAt : null;
     branches.set(id, { files: withoutShared(bFiles), baseSnapshot: withoutShared(base), status, createdAt, parentId, order, lastEditedAt });
   }
   return branches;
@@ -320,7 +336,9 @@ export class InMemoryProjectFS implements ProjectFS {
    *  `this.files` and behaviour is byte-identical to before branching existed. */
   private activeFiles(): Map<string, string> {
     if (this.activeBranchId === MAIN_BRANCH_ID) return this.files;
-    return this.branches.get(this.activeBranchId)?.files ?? this.files;
+    const b = this.branches.get(this.activeBranchId);
+    if (!b || b.gitBacked) return this.files;
+    return b.files;
   }
 
   /** The map a PATH lives in: main for editor state (`isSharedAcrossBranches`),
@@ -463,7 +481,9 @@ export class InMemoryProjectFS implements ProjectFS {
   /** Get all ACTIVE-branch files as a snapshot (for serialization/export):
    *  the branch's website plus main's shared editor state. */
   getSnapshot(): Map<string, string> {
-    if (this.activeBranchId === MAIN_BRANCH_ID) return new Map(this.files);
+    if (this.activeBranchId === MAIN_BRANCH_ID || this.branches.get(this.activeBranchId)?.gitBacked) {
+      return new Map(this.files);
+    }
     const out = new Map(this.activeFiles());
     for (const [k, v] of this.files) if (isSharedAcrossBranches(k)) out.set(k, v);
     return out;
@@ -478,7 +498,7 @@ export class InMemoryProjectFS implements ProjectFS {
       this.files = new Map(files);
     } else {
       const b = this.branches.get(this.activeBranchId);
-      if (b) b.files = withoutShared(files); else this.files = new Map(files);
+      if (b && !b.gitBacked) b.files = withoutShared(files); else this.files = new Map(files);
     }
     // One-time NATIVE migration: upgrade the old seed reset (box-sizing only +
     // html/body margins) to the universal margin/padding reset the editor
@@ -734,7 +754,9 @@ export class InMemoryProjectFS implements ProjectFS {
     const b = this.branches.get(this.activeBranchId);
     if (!b) return;
     b.lastEditedAt = Date.now();
-    b.status = mapsEqual(b.files, b.baseSnapshot) ? 'clean' : 'dirty';
+    if (!b.gitBacked) {
+      b.status = mapsEqual(b.files, b.baseSnapshot) ? 'clean' : 'dirty';
+    }
   }
 
   getActiveBranchId(): string {
@@ -762,7 +784,11 @@ export class InMemoryProjectFS implements ProjectFS {
   readBranchFiles(branchId: string, opts: { shared?: boolean } = {}): Map<string, string> | null {
     if (branchId === MAIN_BRANCH_ID) return opts.shared ? new Map(this.files) : withoutShared(this.files);
     const b = this.branches.get(branchId);
-    return b ? new Map(b.files) : null;
+    if (!b) return null;
+    if (b.gitBacked && branchId === this.activeBranchId) {
+      return opts.shared ? new Map(this.files) : withoutShared(this.files);
+    }
+    return new Map(b.files);
   }
 
   /** Direct read of a branch's merge base. Null for main (base is itself) or unknown. */
@@ -827,13 +853,17 @@ export class InMemoryProjectFS implements ProjectFS {
   /** Direct read of one branch file. Null when branch/file unknown. */
   readBranchFile(branchId: string, path: string): string | null {
     if (branchId === MAIN_BRANCH_ID || isSharedAcrossBranches(path)) return this.files.get(path) ?? null;
-    return this.branches.get(branchId)?.files.get(path) ?? null;
+    const b = this.branches.get(branchId);
+    if (b?.gitBacked && branchId === this.activeBranchId) return this.files.get(path) ?? null;
+    return b?.files.get(path) ?? null;
   }
 
   /** Branch file existence probe (import resolvers, scoped drains). */
   branchFileExists(branchId: string, path: string): boolean {
     if (branchId === MAIN_BRANCH_ID || isSharedAcrossBranches(path)) return this.files.has(path);
-    return this.branches.get(branchId)?.files.has(path) ?? false;
+    const b = this.branches.get(branchId);
+    if (b?.gitBacked && branchId === this.activeBranchId) return this.files.has(path);
+    return b?.files.has(path) ?? false;
   }
 
   /** Direct delete in a branch map (merge/file ops). Unknown branch → no-op + trace. */
@@ -1068,8 +1098,12 @@ export class InMemoryProjectFS implements ProjectFS {
     if (this.branches.size === 0) {
       return { format: 'revyme-v1', files };
     }
-    const branches: Record<string, { files: Record<string, string>; baseSnapshot: Record<string, string>; status: BranchStatus; parentId: string | null; order: number; createdAt: number; lastEditedAt: number | null }> = {};
+    const branches: Record<string, any> = {};
     for (const [id, b] of this.branches) {
+      if (b.gitBacked) {
+        branches[id] = { status: b.status, git: true };
+        continue;
+      }
       branches[id] = {
         files: Object.fromEntries(b.files),
         baseSnapshot: Object.fromEntries(b.baseSnapshot),
@@ -1125,7 +1159,7 @@ export class InMemoryProjectFS implements ProjectFS {
    */
   hydrateBranches(rawBranches: unknown, wantActive: unknown): void {
     const parsed = parseBranchRecords(rawBranches);
-    for (const [id, b] of parsed) this.branches.set(id, b);
+    this.branches = parsed;
     const active = typeof wantActive === 'string' ? wantActive : MAIN_BRANCH_ID;
     this.activeBranchId = active === MAIN_BRANCH_ID || this.branches.has(active) ? active : MAIN_BRANCH_ID;
     trace.action('project-fs:branches-hydrated', { branches: parsed.size, active: this.activeBranchId });

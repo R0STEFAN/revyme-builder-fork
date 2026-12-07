@@ -85,6 +85,7 @@ let nextSaveMeta: { source: 'manual' | 'autosave' | 'restore'; label?: string } 
 function isRevisionConflictError(err: unknown): err is Error & { currentRevision?: number } {
   if (!err || typeof err !== 'object') return false;
   const e = err as { code?: unknown; status?: unknown; message?: unknown };
+  if (e.code === 'BRANCH_MISMATCH') return false;
   return (
     e.code === 'REVISION_CONFLICT' ||
     e.status === 409 ||

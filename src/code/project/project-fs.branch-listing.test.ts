@@ -102,4 +102,22 @@ describe('_meta/ (chats, comments, cameras, folders) lives on main whatever bran
     expect(projectFS.readFile('_meta/page-camera.json')).toBe('{"x":2}');
     expect(projectFS.readBranchBase('b')!.has('_meta/agent-chats.json')).toBe(false);
   });
+
+  it('preserves Git-backed active non-main branch headers across loadSnapshot, hydrateBranches, readBranchFiles, and toEnvelope', () => {
+    projectFS.loadSnapshot(new Map([
+      ['app/page.tsx', 'export default function NavbarPage() { return <nav>v2</nav>; }'],
+      ['_meta/page-camera.json', '{"x":5,"y":10}'],
+    ]));
+    projectFS.hydrateBranches({ navbar: { status: 'clean', git: true } }, 'navbar');
+
+    expect(projectFS.getActiveBranchId()).toBe('navbar');
+    expect(projectFS.readFile('app/page.tsx')).toContain('NavbarPage');
+    expect(projectFS.readBranchFiles('navbar')!.get('app/page.tsx')).toContain('NavbarPage');
+    expect(projectFS.readBranchFiles('navbar', { shared: true })!.has('_meta/page-camera.json')).toBe(true);
+
+    const env = projectFS.toEnvelope();
+    expect(env.format).toBe('revyme-v2');
+    expect(env.activeBranchId).toBe('navbar');
+    expect((env.branches as Record<string, any>)?.navbar).toEqual({ status: 'clean', git: true });
+  });
 });

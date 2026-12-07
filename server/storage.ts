@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import sharp from 'sharp';
 import type { Receipt } from '../packages/automation-core/src/contracts';
-import { renameWithRetrySync, writeFileAtomicSync, writeJsonAtomicSync, writeTempAndPublishSync } from './fs-atomic';
+import { renameWithRetrySync, sha256Bytes, writeFileAtomicSync, writeJsonAtomicSync, writeTempAndPublishSync } from './fs-atomic';
 import {
   deleteFolderProject,
   deleteFolderUpload,
@@ -314,8 +314,22 @@ export function saveProjectThumbnail(
     const filename = `thumbnail-${safeId}.${ext}`;
     const destDir = isFolder ? path.join(getProjectDir(safeId, customRoot), 'public', 'uploads') : uploadsDir;
     const filePath = path.join(destDir, filename);
-    writeFileAtomicSync(filePath, buffer);
-    previewUrl = `/api/uploads/${filename}?t=${Date.now()}`;
+    const nextHash = sha256Bytes(buffer);
+    let unchanged = false;
+    if (fs.existsSync(filePath)) {
+      try {
+        unchanged = sha256Bytes(fs.readFileSync(filePath)) === nextHash;
+      } catch {
+        unchanged = false;
+      }
+    }
+    if (!unchanged) {
+      writeFileAtomicSync(filePath, buffer);
+    }
+    previewUrl =
+      unchanged && project.previewImage
+        ? project.previewImage
+        : `/api/uploads/${filename}?t=${Date.now()}`;
   }
 
   const record: ProjectRecord = {
