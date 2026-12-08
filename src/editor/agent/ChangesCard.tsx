@@ -169,10 +169,12 @@ export function rowsForCard(
 
     if (path === TOKENS_PATH) {
       const styles = (file.parts ?? []).filter((p) => p.unit === 'style');
-      // The file changed but no token did (a comment, a rule we do not model):
+      const classes = (file.parts ?? []).filter((p) => p.unit === 'class');
+      // The file changed but no token or class rule did (a comment, a rule we do not model):
       // still worth one row, just without a count.
-      if (styles.length === 0) rows.push({ kind: 'styles', key: 'styles:other', group: 'other', count: 0, names: [] });
+      if (styles.length === 0 && classes.length === 0) rows.push({ kind: 'styles', key: 'styles:other', group: 'other', count: 0, names: [] });
       for (const p of styles) rows.push({ kind: 'styles', key: `styles:${p.group ?? 'other'}`, group: p.group ?? 'other', count: p.count, names: p.names });
+      for (const p of classes) rows.push({ kind: 'styles', key: 'styles:class', group: 'class', count: p.count, names: p.names });
       continue;
     }
 
@@ -217,7 +219,7 @@ export function rowsForCard(
 
 const STYLE_GROUP_LABEL: Record<string, string> = {
   color: 'Colors', typography: 'Typography', spacing: 'Spacing', margin: 'Margins', radius: 'Radius',
-  shadow: 'Shadows', border: 'Borders', image: 'Images', video: 'Videos', other: 'Styles',
+  shadow: 'Shadows', border: 'Borders', image: 'Images', video: 'Videos', class: 'Classes', other: 'Styles',
 };
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -232,13 +234,15 @@ export function describeRow(row: CardRow, names: { file: (path: string) => strin
       const bits = [row.items > 0 ? plural(row.items, 'Item') : '', row.fields > 0 ? plural(row.fields, 'Field') : ''].filter(Boolean);
       return { label: names.collection(row.slug), detail: bits.join(' · ') || 'Collection' };
     }
-    case 'styles':
+    case 'styles': {
+      const isClass = row.group === 'class';
       return {
         // ONE style is named ("color-brand"); several are named by their kind.
         label: row.count === 1 && row.names[0] ? row.names[0] : (STYLE_GROUP_LABEL[row.group] ?? STYLE_GROUP_LABEL.other),
-        detail: row.count > 0 ? plural(row.count, 'Style') : '',
+        detail: row.count > 0 ? plural(row.count, isClass ? 'Class' : 'Style', isClass ? 'Classes' : 'Styles') : '',
         title: row.names.length > 0 ? row.names.join(', ') + (row.count > row.names.length ? ', …' : '') : undefined,
       };
+    }
     case 'translations':
       return { label: `Translations · ${row.locale}`, detail: row.count > 0 ? plural(row.count, 'String') : '' };
     case 'code-component':

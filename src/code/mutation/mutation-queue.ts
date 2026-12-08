@@ -221,7 +221,14 @@ import { removeDanglingConnectionsInCode, healDriftedConnectionHandlersInCode } 
 import { setSketchAnimInCode, removeSketchAnimInCode } from '../sketch/sketch-anim-gen';
 import { projectFS, projectVersionAtom, installBuiltInCodeComponent } from '../project/project-fs';
 import { ensureDefaultImportInCode } from '../generation/cursor-gen';
-import { clearCanvasStyles, refreshCanvasTokens } from '@/canvas/node-ops';
+import { clearCanvasStyles, refreshCanvasTokens, refreshCanvasClasses } from '@/canvas/node-ops';
+import {
+  setNodeClassNameInCode,
+  updateClassRuleInCode,
+  removeClassRuleInCode,
+  updatePageStyleClassRuleInCode,
+} from '../generation/class-style-gen';
+import { cssRulesVersionAtom } from '../stores/css-rules-store';
 import type { PresetToken } from '@/shared/types';
 
 function ensureComponentImportsForNode(code: string, node: any): string {
@@ -680,6 +687,13 @@ export type Mutation =
    *  the <style> block so the node's inline backgroundImage stays the Fill
    *  control's channel. */
   | { type: 'updateSelectCaretRule'; nodeId: string; cssBody: string | null }
+  // ─── CSS Class & Class Rule mutations ───────────────────────────────────
+  /** Set or clear the static `className` attribute on a JSX element. */
+  | { type: 'setNodeClasses'; nodeId: string; className: string }
+  /** Create or update a CSS class rule in `app/globals.css` or a page `<style>` block. */
+  | { type: 'updateClassRule'; filePath: string; selector: string; styles: Record<string, string>; vpWidth?: number; layer?: string; keepEmpty?: boolean }
+  /** Remove a CSS class rule from `app/globals.css` or a page `<style>` block. */
+  | { type: 'removeClassRule'; filePath: string; selector: string; vpWidth?: number }
   ;
 
 // ─── Queue State ───────────────────────────────────────────────────────────
@@ -903,22 +917,45 @@ const IMPORT_AFFECTING_TYPES = new Set([
  *  are slider-hot (a preset color drag flushes per tick, and presetUsageAtom's
  *  full-project scan hangs off the version) → trailing debounce, matching the
  *  edit panels' own debouncedBump cadence. */
-const GLOBALS_CSS_ADD_REMOVE_TYPES = new Set<Mutation['type']>(['addPresetToken', 'removePresetToken']);
-const GLOBALS_CSS_VALUE_TYPES = new Set<Mutation['type']>(['updatePresetToken', 'setDarkTokenValue']);
+const GLOBALS_CSS_ADD_REMOVE_TYPES = new Set<Mutation['type']>(['addPresetToken', 'removePresetToken', 'removeClassRule']);
+const GLOBALS_CSS_VALUE_TYPES = new Set<Mutation['type']>(['updatePresetToken', 'setDarkTokenValue', 'updateClassRule']);
 let _globalsCssBumpTimer: ReturnType<typeof setTimeout> | null = null;
+
+function isGlobalsCssAddRemove(m: Mutation): boolean {
+  if (!GLOBALS_CSS_ADD_REMOVE_TYPES.has(m.type)) return false;
+  return m.type === 'removeClassRule' ? m.filePath === 'app/globals.css' : true;
+}
+
+function isGlobalsCssValue(m: Mutation): boolean {
+  if (!GLOBALS_CSS_VALUE_TYPES.has(m.type)) return false;
+  return m.type === 'updateClassRule' ? m.filePath === 'app/globals.css' : true;
+}
 
 function bumpVersionForGlobalsCssMutations(mutations: Mutation[]): void {
   const bump = () => {
     getDefaultStore().set(projectVersionAtom, (v) => v + 1);
     refreshCanvasTokens();
+    refreshCanvasClasses?.();
   };
-  if (mutations.some((m) => GLOBALS_CSS_ADD_REMOVE_TYPES.has(m.type))) {
+  const hasAddRemove = mutations.some(isGlobalsCssAddRemove);
+  const hasValue = mutations.some(isGlobalsCssValue);
+  const hasClassRuleChange = mutations.some(
+    (m) => (m.type === 'updateClassRule' || m.type === 'removeClassRule') && m.filePath === 'app/globals.css',
+  );
+
+  if (hasAddRemove) {
     if (_globalsCssBumpTimer !== null) { clearTimeout(_globalsCssBumpTimer); _globalsCssBumpTimer = null; }
     trace.action('mutation-queue:globals-css-bump', { immediate: true });
     bump();
     return;
   }
-  if (mutations.some((m) => GLOBALS_CSS_VALUE_TYPES.has(m.type))) {
+  if (hasValue) {
+    if (hasClassRuleChange) {
+      // Keep cssRulesIndexAtom and the live canvas stylesheet fresh immediately while
+      // leaving the heavy projectVersionAtom whole-project scan debounced.
+      getDefaultStore().set(cssRulesVersionAtom, (v) => v + 1);
+      refreshCanvasClasses?.();
+    }
     if (_globalsCssBumpTimer !== null) clearTimeout(_globalsCssBumpTimer);
     _globalsCssBumpTimer = setTimeout(() => {
       _globalsCssBumpTimer = null;
@@ -1228,7 +1265,7 @@ export function flushNow(scope?: QueueScope): void {
     // `updateStyles`, which IS fully imperative, so the gate re-arms the skip.
     onBeforeFlush?.(queue.map((m) => m.type));
 
-    const mutations = coalesceMoves(queue.splice(0));
+    const mutations = coalesceClassRules(coalesceMoves(queue.splice(0)));
     const codeBefore = currentCode; // pre-mutation baseline for the syntax gate
     const needsSyntaxGate = mutations.some(m =>
       SYNC_SYNTAX_GATED_TYPES.has(m.type) ||
@@ -2208,6 +2245,58 @@ export function coalesceMoves(mutations: Mutation[]): Mutation[] {
   return out;
 }
 
+/**
+ * Coalesce consecutive `updateClassRule` entries sharing `(filePath, selector, vpWidth)`
+ * (and `layer`) into a single merged mutation so rapid edits don't re-parse CSS repeatedly.
+ * @internal Exported for testing.
+ */
+export function coalesceClassRules(mutations: Mutation[]): Mutation[] {
+  const out: Mutation[] = [];
+  for (const m of mutations) {
+    const prev = out[out.length - 1];
+    if (
+      m.type === 'updateClassRule' &&
+      prev?.type === 'updateClassRule' &&
+      prev.filePath === m.filePath &&
+      prev.selector.trim().replace(/\s+/g, ' ') === m.selector.trim().replace(/\s+/g, ' ') &&
+      prev.vpWidth === m.vpWidth &&
+      prev.layer === m.layer
+    ) {
+      out[out.length - 1] = {
+        ...prev,
+        ...m,
+        styles: { ...prev.styles, ...m.styles },
+        keepEmpty: m.keepEmpty ?? prev.keepEmpty,
+      };
+      continue;
+    }
+    out.push(m);
+  }
+  if (out.length !== mutations.length) {
+    trace.action('mutation-queue:coalesced-class-rules', {
+      before: mutations.length,
+      after: out.length,
+    });
+  }
+  return out;
+}
+
+function removePageStyleClassRule(pageCode: string, selector: string, vpWidth?: number): string {
+  const styleBlockRegex = /(<style\b[^>]*>\s*\{[`'])([\s\S]*?)([`']\}\s*<\/style>)/s;
+  const match = styleBlockRegex.exec(pageCode);
+  if (!match) return pageCode;
+  const [fullMatch, prefix, existingCSS, suffix] = match;
+  const nextCSS = removeClassRuleInCode(existingCSS, selector, vpWidth);
+  if (nextCSS === existingCSS) return pageCode;
+  return (
+    pageCode.slice(0, match.index) +
+    prefix +
+    nextCSS +
+    suffix +
+    pageCode.slice(match.index + fullMatch.length)
+  );
+}
+
 function reglideInsertedParents(code: string, mutations: Mutation[]): string {
   const pids = new Set<string>();
   for (const m of mutations) {
@@ -2254,7 +2343,7 @@ function processQueue(): void {
   // a page switch" bug, 2026-07-19).
   onBeforeFlush?.(queue.map((m) => m.type));
 
-  let mutations = coalesceMoves(queue.splice(0)); // take all queued mutations, collapse redundant moves
+  let mutations = coalesceClassRules(coalesceMoves(queue.splice(0))); // take all queued mutations, collapse redundant moves/class-rule updates
 
   // FPS: while a slider/drag is live, peel off `updateScrollAnim` regens (each
   // reparses the whole file + cascades a full re-render — death at 60 ticks/sec).
@@ -3956,6 +4045,54 @@ function applyMutationCore(code: string, mutation: Mutation): string {
       case 'setDarkTokenValue':
         setDarkTokenValue(mutation.tokenName, mutation.darkValue);
         return code;
+
+      // ─── CSS Class & Class Rule mutations ───────────────────────────────────
+      case 'setNodeClasses':
+        return setNodeClassNameInCode(code, mutation.nodeId, mutation.className);
+      case 'updateClassRule': {
+        if (mutation.filePath === 'app/globals.css') {
+          const css = projectFS.readFile('app/globals.css') ?? '';
+          const next = updateClassRuleInCode(css, mutation.selector, mutation.styles, {
+            mediaMaxWidth: mutation.vpWidth,
+            layer: mutation.layer,
+            keepEmpty: mutation.keepEmpty,
+          });
+          if (next !== css) projectFS.writeFile('app/globals.css', next);
+          return code;
+        }
+        if (mutation.filePath !== _activeFilePath) {
+          const targetCode = projectFS.readFile(mutation.filePath);
+          if (targetCode != null) {
+            const nextTarget = updatePageStyleClassRuleInCode(targetCode, mutation.selector, mutation.styles, {
+              mediaMaxWidth: mutation.vpWidth,
+              keepEmpty: mutation.keepEmpty,
+            });
+            if (nextTarget !== targetCode) projectFS.writeFile(mutation.filePath, nextTarget);
+            return code;
+          }
+        }
+        return updatePageStyleClassRuleInCode(code, mutation.selector, mutation.styles, {
+          mediaMaxWidth: mutation.vpWidth,
+          keepEmpty: mutation.keepEmpty,
+        });
+      }
+      case 'removeClassRule': {
+        if (mutation.filePath === 'app/globals.css') {
+          const css = projectFS.readFile('app/globals.css') ?? '';
+          const next = removeClassRuleInCode(css, mutation.selector, mutation.vpWidth);
+          if (next !== css) projectFS.writeFile('app/globals.css', next);
+          return code;
+        }
+        if (mutation.filePath !== _activeFilePath) {
+          const targetCode = projectFS.readFile(mutation.filePath);
+          if (targetCode != null) {
+            const nextTarget = removePageStyleClassRule(targetCode, mutation.selector, mutation.vpWidth);
+            if (nextTarget !== targetCode) projectFS.writeFile(mutation.filePath, nextTarget);
+            return code;
+          }
+        }
+        return removePageStyleClassRule(code, mutation.selector, mutation.vpWidth);
+      }
 
       // ─── Overlay mutations ──────────────────────────────────────────────────
       case 'createOverlay':

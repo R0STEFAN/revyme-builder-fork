@@ -35,6 +35,14 @@ describe('styles (design tokens in globals.css)', () => {
   test('a brand-new globals.css: every token is a change', () => {
     expect(partsForFile(TOKENS_PATH, undefined, CSS('#6366f1'))!.reduce((n, p) => n + p.count, 0)).toBe(3);
   });
+
+  test('added, modified, and removed .class rules report a class change part', () => {
+    const before = CSS('#6366f1') + `\n.hero-card { padding: 24px; }\n.old-pill { opacity: 0.5; }\n`;
+    const after = CSS('#6366f1') + `\n.hero-card { padding: 32px; }\n.hero-card:hover { transform: translateY(-2px); }\n`;
+    expect(partsForFile(TOKENS_PATH, before, after)).toEqual([
+      { unit: 'class', count: 3, names: ['.hero-card', '.hero-card:hover', '.old-pill'] },
+    ]);
+  });
 });
 
 describe('a CMS collection', () => {

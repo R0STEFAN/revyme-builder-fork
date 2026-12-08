@@ -95,6 +95,20 @@ describe('rowsForCard — what a turn is announced as', () => {
     expect(rowsForCard([f('app/globals.css')])).toEqual([{ kind: 'styles', key: 'styles:other', group: 'other', count: 0, names: [] }]);
   });
 
+  test('globals.css class rule changes render a dedicated Classes row', () => {
+    const rows = rowsForCard([
+      f('app/globals.css', { parts: [{ unit: 'class', count: 2, names: ['.hero-card', '.hero-card:hover'] }] }),
+    ]);
+    expect(rows).toEqual([
+      { kind: 'styles', key: 'styles:class', group: 'class', count: 2, names: ['.hero-card', '.hero-card:hover'] },
+    ]);
+    expect(describeRow(rows[0], { file: (p) => p, collection: (s) => s })).toEqual({
+      label: 'Classes',
+      detail: '2 Classes',
+      title: '.hero-card, .hero-card:hover',
+    });
+  });
+
   test('translations are a row per locale', () => {
     const rows = rowsForCard([f('messages/fr.json', { parts: [{ unit: 'string', count: 12, names: [] }] })]);
     expect(rows).toEqual([{ kind: 'translations', key: 'messages:fr', locale: 'fr', count: 12 }]);

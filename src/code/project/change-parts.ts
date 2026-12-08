@@ -12,8 +12,9 @@
 // thinks in: styles, items, fields, strings. Pure: text in, parts out.
 
 import { parsePresetTokens } from '@/code/generation/preset-gen';
+import { parseCssClassRules } from '@/code/parsing/css-rules-parser';
 
-export type ChangeUnit = 'style' | 'item' | 'field' | 'string';
+export type ChangeUnit = 'style' | 'class' | 'item' | 'field' | 'string';
 
 export interface ChangePart {
   unit: ChangeUnit;
@@ -62,6 +63,33 @@ function tokenParts(before: string | undefined, after: string | undefined): Chan
     byGroup.set(group, [...(byGroup.get(group) ?? []), name]);
   }
   return [...byGroup].map(([group, names]) => part('style', names, group));
+}
+
+function classRuleParts(before: string | undefined, after: string | undefined): ChangePart[] {
+  const index = (css: string | undefined) => {
+    const byKey = new Map<string, string>();
+    const selectorByKey = new Map<string, string>();
+    for (const r of css ? parseCssClassRules(css, TOKENS_PATH, 'globals') : []) {
+      byKey.set(r.key, JSON.stringify(r.styles));
+      selectorByKey.set(r.key, r.selector);
+    }
+    return { byKey, selectorByKey };
+  };
+  const a = index(before);
+  const b = index(after);
+  const keys = changedKeys(a.byKey, b.byKey);
+  if (keys.length === 0) return [];
+
+  const uniqueNames: string[] = [];
+  const seen = new Set<string>();
+  for (const key of keys) {
+    const sel = b.selectorByKey.get(key) ?? a.selectorByKey.get(key) ?? key;
+    if (!seen.has(sel)) {
+      seen.add(sel);
+      uniqueNames.push(sel);
+    }
+  }
+  return [{ unit: 'class', count: keys.length, names: uniqueNames.slice(0, NAMES_CAP) }];
 }
 
 function parseJson(text: string | undefined): unknown {
@@ -128,7 +156,7 @@ function stringParts(before: string | undefined, after: string | undefined): Cha
 export function partsForFile(path: string, before: string | undefined, after: string | undefined): ChangePart[] | undefined {
   try {
     let parts: ChangePart[] | null = null;
-    if (path === TOKENS_PATH) parts = tokenParts(before, after);
+    if (path === TOKENS_PATH) parts = [...tokenParts(before, after), ...classRuleParts(before, after)];
     else if (COLLECTION_SCHEMA.test(path)) parts = fieldParts(before, after);
     else if (COLLECTION_ITEMS.test(path)) parts = itemParts(before, after);
     else if (MESSAGES.test(path)) parts = stringParts(before, after);
