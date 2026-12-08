@@ -600,6 +600,7 @@ export function checkFile(
     // (a state machine). `setVariant`+timers exempt; `set*('')` (clear
     // actions) and event-driven args stay legal.
     JSXAttribute(path: NodePath<t.JSXAttribute>) {
+      if (isCodeComponent) return;
       const name = t.isJSXIdentifier(path.node.name) ? path.node.name.name : '';
       if (!/^on[A-Z]/.test(name)) return;
       const val = path.node.value;

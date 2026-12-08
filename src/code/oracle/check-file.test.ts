@@ -1724,6 +1724,22 @@ export default function Page() {
     const ok = page(`    <button data-id="reset-1" data-name="Reset" style={{ position: 'relative' }} onClick={() => setIdx(0)}>reset</button>`);
     expect(codes(checkFile(ok, { kind: 'page' }))).not.toContain('HANDLER_CONTENT_STATE');
   });
+
+  it('ALLOWS React state handlers inside code components (black-box widgets)', () => {
+    const cc = `'use client';
+import React, { useState } from 'react';
+import { withResponsiveProps } from '@revyme/runtime';
+/** @defaultWidth 100% */
+/** @defaultHeight auto */
+/** @controls { "title": { "type": "text", "label": "Title", "default": "Archive" } } */
+function Gallery({ title = 'Archive', style }: { title?: string; style?: React.CSSProperties }) {
+  const [cat, setCat] = useState('all');
+  const [idx, setIdx] = useState<number | null>(null);
+  return <div style={{ ...style }}><button onClick={() => { setCat('portrait'); setIdx(0); }}>{title}</button></div>;
+}
+export default withResponsiveProps(Gallery);`;
+    expect(codes(checkFile(cc, { kind: 'code-component' }))).not.toContain('HANDLER_CONTENT_STATE');
+  });
 });
 
 
