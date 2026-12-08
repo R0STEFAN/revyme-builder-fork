@@ -27,7 +27,7 @@ import {
   ClipPathControl, TransformControl, FilterControl, BackdropFilterControl, ZIndexControl,
   VariantTransitionControl,
   PointerEventsControl, UserSelectControl, BackfaceControl, MixBlendModeControl, FormStateControl,
-  GroupFillControl, RotateControl,
+  TransitionControl, GroupFillControl, RotateControl,
 } from './atoms';
 import { PseudoElementControl, isFormControlOwnedPseudo } from './atoms/PseudoElementControl';
 import { DYNAMIC_STYLES, type DynamicStyleSpec } from './dynamic-styles';
@@ -371,6 +371,7 @@ export default function StylesTool() {
           {visibleIds.has('zIndex') && <ZIndexControl />}
           {visibleIds.has('pointerEvents') && <PointerEventsControl />}
           {visibleIds.has('userSelect') && <UserSelectControl />}
+          {visibleIds.has('transition') && <TransitionControl />}
           {(hasPseudo || forceShowPseudo) && <PseudoElementControl openSignal={openPseudoSignal} />}
         </>
       )}

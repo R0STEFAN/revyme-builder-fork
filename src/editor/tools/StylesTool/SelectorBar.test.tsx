@@ -1,0 +1,256 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { render, screen, fireEvent } from '@testing-library/react';
+import { Provider, createStore } from 'jotai';
+import React from 'react';
+import { SelectorBar } from './SelectorBar';
+import { styleTargetAtom, styleStatePreviewAtom } from '@/code/stores/style-target-store';
+import { stableCodeAtom, nodesAtom } from '@/code/stores/store';
+import { activeFilePathAtom } from '@/code/project/active-file-store';
+import { resetProjectFS } from '@/code/project/project-fs';
+import { activeLocaleAtom } from '@/code/stores/locale-store';
+import { setActiveBridge, type CanvasBridge } from '@/canvas/canvas-bridge';
+
+const { queueMutationMock, mockState } = vi.hoisted(() => ({
+  queueMutationMock: vi.fn(),
+  mockState: { override: null as Record<string, any> | null },
+}));
+
+vi.mock('@/code/mutation/mutation-queue', async (orig) => {
+  const actual = await orig<typeof import('@/code/mutation/mutation-queue')>();
+  return { ...actual, queueMutation: (...args: any[]) => queueMutationMock(...args) };
+});
+
+vi.mock('../../controls/ControlProvider', () => ({
+  useControl: () =>
+    mockState.override ?? {
+      nodeId: 'card-1',
+      node: {
+        id: 'card-1',
+        type: 'div',
+        name: 'Card',
+        className: 'hero-card glass',
+        classList: ['hero-card', 'glass'],
+        styles: { padding: '24px' },
+        children: [],
+        parentId: 'root',
+      },
+      styles: { padding: '24px' },
+      styleTarget: { kind: 'inline' },
+      setStyleTarget: vi.fn(),
+    },
+}));
+
+describe('SelectorBar', () => {
+  let bridgeStub: Partial<CanvasBridge>;
+
+  beforeEach(() => {
+    mockState.override = null;
+    queueMutationMock.mockReset();
+    bridgeStub = {
+      setAttribute: vi.fn(),
+      setLiveSelectorCSS: vi.fn(),
+      patchStyles: vi.fn(),
+    };
+    setActiveBridge(bridgeStub as CanvasBridge);
+    resetProjectFS(
+      new Map([
+        ['app/globals.css', '.hero-card { padding: 24px; }\n.hero-card:hover { opacity: 0.9; }\n.btn-primary { color: #fff; }\n'],
+        [
+          'app/page.client.tsx',
+          `'use client';
+export default function Page() {
+  return (
+    <div data-id="root" style={{ width: '100%' }}>
+      <div data-id="card-1" className="hero-card glass" style={{ padding: '24px' }}>
+        <img data-id="img-1" className="card-thumb" src="/a.png" />
+      </div>
+      <div data-id="card-2" className="hero-card" />
+    </div>
+  );
+}`,
+        ],
+        ['i18n/config.json', JSON.stringify({ defaultLocale: 'en', locales: [{ code: 'en', label: 'English' }, { code: 'uk', label: 'Ukrainian' }] })],
+      ]),
+    );
+  });
+
+  function setupStore() {
+    const store = createStore();
+    store.set(activeFilePathAtom, 'app/page.client.tsx');
+    store.set(
+      stableCodeAtom,
+      `'use client';
+export default function Page() {
+  return (
+    <div data-id="root" style={{ width: '100%' }}>
+      <div data-id="card-1" className="hero-card glass" style={{ padding: '24px' }}>
+        <img data-id="img-1" className="card-thumb" src="/a.png" />
+      </div>
+      <div data-id="card-2" className="hero-card" />
+    </div>
+  );
+}`,
+    );
+    store.get(nodesAtom);
+    return store;
+  }
+
+  it('renders Inline chip, class chips, add-class input, and state tabs', () => {
+    const store = setupStore();
+    render(
+      <Provider store={store}>
+        <SelectorBar />
+      </Provider>,
+    );
+
+    expect(screen.getByRole('button', { name: /Inline/i })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /\.hero-card/i })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /\.glass/i })).toBeTruthy();
+    expect(screen.getByPlaceholderText(/Add class/i)).toBeTruthy();
+    expect(screen.getByRole('button', { name: ':hover' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '::before' })).toBeTruthy();
+  });
+
+  it('selects a class and toggles :hover state on click', () => {
+    const store = setupStore();
+    render(
+      <Provider store={store}>
+        <SelectorBar />
+      </Provider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /\.hero-card/i }));
+    expect(store.get(styleTargetAtom)).toMatchObject({ kind: 'class', classes: ['hero-card'] });
+
+    fireEvent.click(screen.getByRole('button', { name: ':hover' }));
+    expect(store.get(styleTargetAtom)).toMatchObject({ kind: 'class', classes: ['hero-card'], pseudo: 'hover' });
+  });
+
+  it('supports Shift+click combo class selection preserving node.classList order and removing classes via ×', () => {
+    const store = setupStore();
+    render(
+      <Provider store={store}>
+        <SelectorBar />
+      </Provider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /\.glass/i }));
+    expect(store.get(styleTargetAtom)).toMatchObject({ kind: 'class', classes: ['glass'] });
+
+    fireEvent.click(screen.getByRole('button', { name: /\.hero-card/i }), { shiftKey: true });
+    expect(store.get(styleTargetAtom)).toMatchObject({ kind: 'class', classes: ['hero-card', 'glass'] });
+
+    fireEvent.click(screen.getByRole('button', { name: /Remove class hero-card/i }));
+    expect(queueMutationMock).toHaveBeenCalledWith({
+      type: 'setNodeClasses',
+      nodeId: 'card-1',
+      className: 'glass',
+    });
+  });
+
+  it('validates + Add class, creates empty rule with keepEmpty, and activates it on Enter', () => {
+    const store = setupStore();
+    render(
+      <Provider store={store}>
+        <SelectorBar />
+      </Provider>,
+    );
+
+    const input = screen.getByPlaceholderText(/Add class/i);
+    fireEvent.change(input, { target: { value: '123-invalid' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(queueMutationMock).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: 'featured-card' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    expect(queueMutationMock).toHaveBeenCalledWith({
+      type: 'setNodeClasses',
+      nodeId: 'card-1',
+      className: 'hero-card glass featured-card',
+    });
+    expect(queueMutationMock).toHaveBeenCalledWith({
+      type: 'updateClassRule',
+      filePath: 'app/globals.css',
+      selector: '.featured-card',
+      styles: {},
+      keepEmpty: true,
+    });
+    expect(store.get(styleTargetAtom)).toMatchObject({
+      kind: 'class',
+      classes: ['featured-card'],
+      filePath: 'app/globals.css',
+    });
+  });
+
+  it('shows fuzzy suggestions from projectClassNamesAtom, element count tooltip, and sub-selector picker', () => {
+    const store = setupStore();
+    mockState.override = {
+      nodeId: 'card-1',
+      node: {
+        id: 'card-1',
+        type: 'div',
+        name: 'Card',
+        className: 'hero-card glass',
+        classList: ['hero-card', 'glass'],
+        classNameExpression: 'active ? "hero-card" : "card"',
+        styles: { padding: '24px' },
+        children: ['img-1'],
+        parentId: 'root',
+      },
+      styles: { padding: '24px' },
+      styleTarget: { kind: 'inline' },
+      setStyleTarget: vi.fn(),
+    };
+
+    render(
+      <Provider store={store}>
+        <SelectorBar />
+      </Provider>,
+    );
+
+    expect(screen.getByText(/Dynamic classes/i)).toBeTruthy();
+    const heroBtn = screen.getByRole('button', { name: /\.hero-card/i });
+    expect(heroBtn.getAttribute('title')).toContain('Affects 2 elements on this page');
+
+    const input = screen.getByPlaceholderText(/Add class/i);
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: 'btn' } });
+    expect(screen.getByRole('button', { name: /\.btn-primary/i })).toBeTruthy();
+
+    fireEvent.click(heroBtn);
+    const subSelect = screen.getByLabelText(/Sub-selector/i) as HTMLSelectElement;
+    expect(Array.from(subSelect.options).map((o) => o.value)).toContain('> img');
+    fireEvent.change(subSelect, { target: { value: '> img' } });
+    expect(store.get(styleTargetAtom)).toMatchObject({
+      kind: 'class',
+      classes: ['hero-card'],
+      descendant: '> img',
+    });
+  });
+
+  it('toggles data-hover-preview via getCanvasBridge().setAttribute and supports secondary locale langScoped toggle', () => {
+    const store = setupStore();
+    store.set(activeLocaleAtom, 'uk');
+    store.set(styleStatePreviewAtom, true);
+
+    render(
+      <Provider store={store}>
+        <SelectorBar />
+      </Provider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /\.hero-card/i }));
+    expect(screen.getByText(/Global class — applies to all locales/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /uk/i }));
+    expect(store.get(styleTargetAtom)).toMatchObject({
+      kind: 'class',
+      classes: ['hero-card'],
+      langScoped: true,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: ':hover' }));
+    expect(bridgeStub.setAttribute).toHaveBeenCalledWith('card-1', '', 'data-hover-preview', 'true');
+  });
+});

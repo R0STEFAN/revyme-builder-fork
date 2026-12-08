@@ -122,6 +122,12 @@ export const DYNAMIC_STYLES: DynamicStyleSpec[] = [
     defaultStyles: { backfaceVisibility: 'hidden' },
   },
   {
+    id: 'transition',
+    label: 'Transition',
+    keys: ['transition', 'transitionProperty', 'transitionDuration', 'transitionTimingFunction', 'transitionDelay'],
+    defaultStyles: { transition: 'all 0.3s ease' },
+  },
+  {
     id: 'mixBlendMode',
     label: 'Blend Mode',
     keys: ['mixBlendMode'],

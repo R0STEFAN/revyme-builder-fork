@@ -5,7 +5,7 @@ import React from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { selectedNodeAtom, selectedIdsAtom } from '../code/stores/store';
 import { useNodesComputed } from '../code/stores/node-family';
-import { activeFilePathAtom, isComponentFilePath, isIconSetFilePath, isPageClientFile, isPageServerFile, isDesignComponentFile, isVariantFile, isTemplateFilePath } from '../code/project/active-file-store';
+import { activeFilePathAtom, isComponentFilePath, isIconSetFilePath, isPageClientFile, isPageServerFile, isDesignComponentFile, isVariantFile, isTemplateFilePath, isVectorSetComponentFile } from '../code/project/active-file-store';
 import { activeEditorAtom } from '../code/stores/editor-store';
 import { isDefaultLocaleAtom } from '../code/stores/locale-store';
 import TranslationPanel from './tools/TranslationPanel';
@@ -23,6 +23,7 @@ import ComponentPropsTool from './tools/ComponentPropsTool';
 import IconSetTool from './tools/IconSetTool';
 import TextStyleTool from './tools/TextStyleTool';
 import StylesTool from './tools/StylesTool';
+import { SelectorBar } from './tools/StylesTool/SelectorBar';
 import CursorTool from './tools/CursorTool';
 import AccessibilityTool from './tools/AccessibilityTool';
 import AttributesTool from './tools/AttributesTool';
@@ -523,6 +524,12 @@ function PropertiesPanelInner({ isMultiSelect = false }: { isMultiSelect?: boole
              tool — everything else is meaningless for a full-viewport backdrop. */
           <OverlayTool />
         ) : <>
+        {!isTemplatedViewport && !isContainerSetInstance && !isVectorSetComponentFile(node.componentFile) && (
+          <>
+            <SelectorBar />
+            <ToolDivider />
+          </>
+        )}
         {/* When the viewport-frame itself is selected (`root` on a bare
             page, `layout::root` on a templated one), several tools don't
             apply: Interactions/Link/Animation/Cursor/Accessibility all

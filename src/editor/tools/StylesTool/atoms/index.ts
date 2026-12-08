@@ -43,5 +43,6 @@ export { PointerEventsControl } from './PointerEventsControl';
 export { UserSelectControl } from './UserSelectControl';
 export { BackfaceControl } from './BackfaceControl';
 export { MixBlendModeControl } from './MixBlendModeControl';
+export { TransitionControl } from './TransitionControl';
 export { TransitionVariableEditor } from './TransitionVariableEditor';
 export { FormStateControl } from './FormStateControl';

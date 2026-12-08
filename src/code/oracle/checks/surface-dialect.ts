@@ -61,6 +61,7 @@ export const CONTROLLED_STYLE_PROPS = new Set<string>([
   'maskImage', 'WebkitMaskImage', 'maskComposite', 'WebkitMaskComposite',
   'maskSize', 'maskPosition', 'maskRepeat', 'clipPath',
   'transform', 'transformStyle', 'transformOrigin', 'zIndex',
+  'transition', 'transitionProperty', 'transitionDuration', 'transitionTimingFunction', 'transitionDelay',
   // A 3D flip card: the faces hide their backs and turn in a perspective.
   // Motion's own transformPerspective is a channel; these two are the CSS
   // that make the faces a card at all (imported flip card, 2026-09-14).
