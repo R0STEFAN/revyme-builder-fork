@@ -1929,6 +1929,12 @@ async function auditOneViewport(
     const minTouchPx = input.thresholds?.minTouchTargetPx ?? 44;
     for (const an of auditNodes) {
       if (!an.rect) continue;
+      // Skip elements hidden in this breakpoint (display: none, visibility: hidden, or unmounted 0x0 overlay/responsive nodes).
+      const display = an.computed?.display;
+      const visibility = an.computed?.visibility;
+      if (display === 'none' || visibility === 'hidden' || (an.rect.width <= 0 && an.rect.height <= 0)) {
+        continue;
+      }
       const node = nodeMap.get(an.id);
       if (!node) continue;
 
@@ -1944,7 +1950,8 @@ async function auditOneViewport(
         // Exemption: inline link with text wrapped inside paragraph/text block
         const isInlineTextLink = node.type.toLowerCase() === 'a' && Boolean(an.text && an.text.length > 0 && node.parentId && nodeMap.get(node.parentId)?.type === 'p');
         if (!isInlineTextLink) {
-          if (an.rect.width < minTouchPx || an.rect.height < minTouchPx) {
+          // Allow sub-pixel floating-point variance from canvas zoom (e.g. 43.99997px on a 44px button).
+          if (an.rect.width < minTouchPx - 0.5 || an.rect.height < minTouchPx - 0.5) {
             findings.push({
               rule: 'SMALL_TOUCH_TARGET',
               severity: 'error',

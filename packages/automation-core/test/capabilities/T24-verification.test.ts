@@ -660,6 +660,26 @@ export default function Page() {
       expect(result.clean).toBe(false);
     });
 
+    it('skips hidden (display: none / 0x0) interactive controls and sub-pixel 44px rounding variance', async () => {
+      bridge.setNode('root', '', { x: 0, y: 0, width: 1200, height: 400 }, { display: 'block' });
+      bridge.setNode('menu-btn', '', { x: 0, y: 0, width: 0, height: 0 }, { display: 'none' });
+      bridge.setNode('cta-btn', 'Book', { x: 100, y: 20, width: 44.00002, height: 43.99997 }, { display: 'flex' });
+      const code = `'use client';
+export default function Page() {
+  return (
+    <div data-id="root" style={{ width: '1200px', height: '400px' }}>
+      <button data-id="menu-btn" style={{ display: 'none', width: '44px', height: '44px' }}>Menu</button>
+      <button data-id="cta-btn" style={{ display: 'flex', width: '44px', height: '44px' }}>Book</button>
+    </div>
+  );
+}`;
+      const snapshot = createMockSnapshot({ 'app/page.client.tsx': code });
+      const result = await observeAuditOperation.execute(snapshot, { viewport: 'desktop' }, context);
+
+      expect(result.findings.filter((f) => f.rule === 'SMALL_TOUCH_TARGET')).toHaveLength(0);
+      expect(result.clean).toBe(true);
+    });
+
     it('ignores intentionally hidden aria-hidden honeypot fields in visual findings', async () => {
       const page = `'use client';
 export default function Page() {
