@@ -188,9 +188,8 @@ export function normalizeStyles(
       continue;
     }
 
-    // Strip CSS transition* properties on inline styles (Revyme uses Framer Motion),
-    // but keep them when normalizing CSS pseudo-state rules (:hover, :active, etc.).
-    if (!options?.preserveTransitions && /^transition(Property|Duration|Delay|TimingFunction)?$/.test(camelKey)) {
+    // Preserve CSS transition* properties by default; only strip when explicitly opted out.
+    if (options?.preserveTransitions === false && /^transition(Property|Duration|Delay|TimingFunction)?$/.test(camelKey)) {
       reporter?.recordNormalization(
         'STRIP_CSS_TRANSITION',
         `${target}.${camelKey}`,

@@ -83,8 +83,9 @@ describe('checkFile — tier 2 dialect', () => {
     expect(cs).toContain('GSAP_FORBIDDEN');        // import gsap
     expect(cs).toContain('FORBIDDEN_IMPORT');      // css import
     expect(cs).toContain('EXPORT_SHAPE');          // export default function
-    expect(cs).toContain('CLASSNAME_STYLING');     // tailwind classes
-    expect(cs).toContain('CSS_TRANSITION');        // transition: all .3s
+    expect(cs).not.toContain('CLASSNAME_STYLING');     // className styling is now allowed
+    expect(cs).not.toContain('CSS_TRANSITION');        // CSS transitions are now allowed
+    expect(cs).not.toContain('CSS_KEYFRAMES_ANIMATION');
     expect(cs).toContain('TRANSFORM_STRING');      // transform: translateY
     expect(cs).toContain('DISPLAY_TOGGLE_VISIBILITY'); // display ternary w/ 'none'
     expect(cs).toContain('MISSING_DATA_ID');       // div/h3/p without ids

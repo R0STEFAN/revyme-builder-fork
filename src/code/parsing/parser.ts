@@ -209,6 +209,12 @@ export interface CanvasNode {
    */
   attrTranslationKeys?: Record<string, string>;
   attrs: Record<string, string>; // src, alt, href, etc.
+  /** Normalized space-joined static CSS class list (`className="a  b"` → `"a b"`). */
+  className?: string;
+  /** Individual static class tokens (`['a', 'b']`). */
+  classList?: string[];
+  /** Raw JS expression when `className={...}` is dynamic (read-only in StylesTool). */
+  classNameExpression?: string;
   /** Dynamic JS expression driving text content (e.g. `item.name + " in " + item.city`). */
   textExpression?: string;
   /** Dynamic JS expression driving href (e.g. `"/gallery/" + item.slug`). */
@@ -1325,6 +1331,35 @@ function attachToParent(ctx: ParseCtx, parentId: string | null, id: string): num
     parent.children.push(id);
   }
   return parentId && ctx.nodes.has(parentId) ? ctx.nodes.get(parentId)!.children.length - 1 : 0;
+}
+
+/** Extract static `className` / `classList` or dynamic `classNameExpression` from JSX attrs. */
+function extractClassNameAttr(attrs: any[], code: string): {
+  className?: string;
+  classList?: string[];
+  classNameExpression?: string;
+} {
+  const attr = attrs.find((a) => a?.type === 'JSXAttribute' && a.name?.name === 'className');
+  if (!attr || !attr.value) return {};
+  if (attr.value.type === 'StringLiteral') {
+    const normalized = attr.value.value.trim().replace(/\s+/g, ' ');
+    return normalized ? { className: normalized, classList: normalized.split(' ') } : {};
+  }
+  if (attr.value.type === 'JSXExpressionContainer') {
+    const expr = attr.value.expression;
+    if (expr?.type === 'StringLiteral') {
+      const normalized = expr.value.trim().replace(/\s+/g, ' ');
+      return normalized ? { className: normalized, classList: normalized.split(' ') } : {};
+    }
+    if (expr?.type === 'TemplateLiteral' && expr.expressions.length === 0 && expr.quasis.length === 1) {
+      const normalized = (expr.quasis[0].value.cooked ?? expr.quasis[0].value.raw).trim().replace(/\s+/g, ' ');
+      return normalized ? { className: normalized, classList: normalized.split(' ') } : {};
+    }
+    if (expr?.type !== 'JSXEmptyExpression' && typeof expr?.start === 'number' && typeof expr?.end === 'number') {
+      return { classNameExpression: code.slice(expr.start, expr.end) };
+    }
+  }
+  return {};
 }
 
 /** The common CanvasNode skeleton both walkers build. Walker-specific values
@@ -2660,6 +2695,14 @@ export function parseJSXToNodes(code: string, propOverrides?: Record<string, str
           textContent, hasMixedContent, textIsLiteral, order,
           isCanvasNode, motionVariantsRef, motionProps,
         });
+        const classAttr = extractClassNameAttr(opening.attributes as any[], code);
+        if (classAttr.className) {
+          node.className = classAttr.className;
+          node.classList = classAttr.classList;
+        }
+        if (classAttr.classNameExpression) {
+          node.classNameExpression = classAttr.classNameExpression;
+        }
         if (isCollectionTemplate) node.isCollectionTemplate = true;
         if (binding) node.binding = binding;
         if (conditionalText) node.conditionalText = conditionalText;
@@ -3389,6 +3432,14 @@ export function parseJSXToNodes(code: string, propOverrides?: Record<string, str
         motionVariantsRef: null,
         motionProps: motionPropsCanvas,
       });
+      const classAttr = extractClassNameAttr(opening.attributes as any[], code);
+      if (classAttr.className) {
+        node.className = classAttr.className;
+        node.classList = classAttr.classList;
+      }
+      if (classAttr.classNameExpression) {
+        node.classNameExpression = classAttr.classNameExpression;
+      }
 
       assignAttrExtras(node, {
         componentProps, componentJsonProps, responsiveAttrsAccum, attrConditional, attrConditionalVarRefs,

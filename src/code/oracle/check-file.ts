@@ -877,15 +877,6 @@ export function checkFile(
         }
       }
 
-      // className styling
-      const classAttr = attrs.find((a) => a.name.name === 'className');
-      if (classAttr) {
-        v.push({
-          code: 'CLASSNAME_STYLING', tier: 2, line, elementId: dataId,
-          message: `className styling (line ${line}) is invisible to the editor — no Tailwind, no CSS classes. Rewrite the classes as an inline style object, e.g. className="p-6 rounded-xl" → style={{ padding: '24px', borderRadius: '12px' }}.`,
-        });
-      }
-
       // dangerouslySetInnerHTML does NOT resolve in the builder — the editor
       // renders nothing for it and the content is uneditable (no node to select,
       // no "Bind to Field"). The ONLY way to surface dynamic/CMS content is a

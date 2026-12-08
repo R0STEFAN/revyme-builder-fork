@@ -9,11 +9,6 @@ import { dimensionStyleValueError } from '@/shared/dimension-presets';
 
 // ─── style object rules ───────────────────────────────────────────────────────
 
-const TRANSITION_KEYS = /^transition(Property|Duration|Delay|TimingFunction)?$/;
-// `willChange` is deliberately NOT flagged: it's a compositor promotion HINT
-// (perf isolation for self-animating components), not an animation — the
-// Animation panel has nothing to show for it and the runtime needs it.
-const ANIMATION_KEYS = /^(animation(Name|Duration|TimingFunction|Delay|IterationCount|Direction|FillMode|PlayState)?)$/;
 // The Size tool's min/max secondary controls expose ONLY a px/% unit toggle —
 // unlike the primary width/height (which also do Fit/Fill). So a committed
 // min/max constraint must be a plain px or % length; anything else (viewport
@@ -271,17 +266,7 @@ function checkStyleObject(
       }
     }
 
-    if (TRANSITION_KEYS.test(key)) {
-      v.push({
-        code: 'CSS_TRANSITION', tier: 2, line, elementId: dataId,
-        message: `CSS "${key}" (line ${line}) — transitions are not CSS here; motion timing is automatic via MotionConfig and editable in the Animation panel. Delete the property; per-variant differences animate on their own.`,
-      });
-    } else if (ANIMATION_KEYS.test(key)) {
-      v.push({
-        code: 'CSS_KEYFRAMES_ANIMATION', tier: 2, line, elementId: dataId,
-        message: `CSS "${key}" (line ${line}) is invisible to the Animation panel. Express the motion with framer-motion: appear/initial for enter animations, variants for states, useScroll/useTransform for scroll.`,
-      });
-    } else if (key === 'transform' && !isCanonicalTransformString(prop.value)) {
+    if (key === 'transform' && !isCanonicalTransformString(prop.value)) {
       // Two transform strings are EXEMPT because the builder writes them
       // itself: translate-only (the Position tool's centering pattern) and
       // rotate-only (the Rotation tool's per-node format, paired with

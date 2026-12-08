@@ -620,8 +620,12 @@ function autoHealNodeAndSubtree(
   children: IngestedNode[],
   reporter?: IngestionReporter
 ): void {
+  const hasClassName = Boolean(props?.className);
+
   // 1. Default frame tags with element children or non-zero padding to flex-column
+  // (skip when styled via className so CSS class grids/layouts are not overridden)
   if (
+    !hasClassName &&
     AUTO_FLEX_FRAME_TAGS.has(tagName) &&
     normalizedStyles.display === undefined &&
     (children.length > 0 || hasNonZeroPaddingStyle(normalizedStyles))
@@ -632,7 +636,7 @@ function autoHealNodeAndSubtree(
       normalizedStyles.flexDirection = 'column';
       reporter?.recordNormalization('AUTO_FLEX_DIRECTION', id, '', 'column');
     }
-  } else if (tagName === 'button' && children.length > 0 && normalizedStyles.display === undefined) {
+  } else if (!hasClassName && tagName === 'button' && children.length > 0 && normalizedStyles.display === undefined) {
     normalizedStyles.display = 'flex';
     reporter?.recordNormalization('AUTO_FLEX_CONTAINER', id, '', 'flex');
     if (normalizedStyles.alignItems === undefined) {
@@ -716,7 +720,7 @@ function autoHealNodeAndSubtree(
     );
     inFlowChildren.forEach((child, idx) => {
       if (!child.styles) child.styles = {};
-      if (isFlexContainer && child.styles.flex === undefined && child.styles.flexShrink === undefined) {
+      if (isFlexContainer && !child.props?.className && child.styles.flex === undefined && child.styles.flexShrink === undefined) {
         child.styles.flex = '0 0 auto';
         reporter?.recordNormalization('AUTO_FLEX_NO_SHRINK', child.id, '', '0 0 auto');
       }
