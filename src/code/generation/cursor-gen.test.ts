@@ -73,6 +73,31 @@ describe('addComponentCursorInCode', () => {
     expect(parseComponentCursorCalls(code).length).toBe(2);
   });
 
+  test('skips [data-id="..."] CSS selectors in <style> blocks and targets the JSX element', () => {
+    const withStyle = `'use client';
+
+import React from 'react';
+
+export default function Page() {
+  return (
+    <div data-id="root">
+      <style data-id="responsive-rules">{\`@media (max-width: 810px) { [data-id="cta"] { width: 100% !important; } }\`}</style>
+      <button data-id="cta">Click me</button>
+    </div>
+  );
+}
+`;
+    const out = addComponentCursorInCode(withStyle, 'cta', {
+      componentName: 'Pointer',
+      componentImportPath: '@/components/Pointer',
+      mode: 'follow',
+    });
+
+    expect(out).toContain('[data-id="cta"] { width: 100% !important; }');
+    expect(out).toMatch(/<button data-id="cta" \{\.\.\.withCursor\(Pointer,/);
+    expect(parseComponentCursorCalls(out).length).toBe(1);
+  });
+
   test('add when one already exists on the node updates instead of duplicating', () => {
     let code = addComponentCursorInCode(MIN_PAGE, 'cta', {
       componentName: 'Pointer',

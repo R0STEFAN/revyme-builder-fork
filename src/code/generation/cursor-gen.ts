@@ -14,7 +14,7 @@
 // Pairs with src/code/parsing/cursor-parser.ts.
 
 import type { CursorMode, CursorSide, CursorAlign, CursorTransition } from '@/code/parsing/cursor-parser';
-import { insertAfterLastImportLine, ensureNamedImport } from './generator-utils';
+import { insertAfterLastImportLine, ensureNamedImport, findJSXDataIdIndex } from './generator-utils';
 import { escapeRegExp } from '@/shared/regex-utils';
 import { parseComponentCursorCalls, getComponentCursorForNode } from '@/code/parsing/cursor-parser';
 import { trace } from '@/shared/debug-trace';
@@ -313,13 +313,12 @@ function insertImportLine(code: string, importLine: string): string {
  * used by other generators).
  */
 function insertSpreadOnElement(code: string, nodeId: string, spreadCallSrc: string): string {
-  const re = new RegExp(`data-id="${escapeRegExp(nodeId)}"`);
-  const m = re.exec(code);
-  if (!m) {
+  const idIdx = findJSXDataIdIndex(code, nodeId);
+  if (idIdx === -1) {
     trace.error('cursor-gen:insert-no-data-id', { nodeId });
     return code;
   }
-  const insertAt = m.index + m[0].length;
+  const insertAt = idIdx + `data-id="${nodeId}"`.length;
   return code.slice(0, insertAt) + ' ' + spreadCallSrc + code.slice(insertAt);
 }
 
