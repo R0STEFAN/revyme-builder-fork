@@ -18,6 +18,7 @@ import { MotionConfig } from 'framer-motion';
 import { compileCodeComponent } from '@/canvas/code-component-runtime';
 import { buildSlotChildren } from '@/canvas/slot-children';
 import { emitRectAndCornersForElement, scheduleRemeasureAllRects } from './sandbox/rect-emit';
+import { emit } from './sandbox/sandbox-state';
 import { isSandboxDragSettling } from './sandbox-dnd-host';
 import { trace } from '@/shared/debug-trace';
 import { coerceScalar } from '@/code/values/value-eval';
@@ -256,6 +257,111 @@ interface MountedComponent {
    *  natural source-baked size and the wrapper auto-sizes to fit
    *  (position: absolute + no width/height = shrink-to-content). */
   hasUserDims: { width: boolean; height: boolean };
+  /** Cleanup for the container's inline `[data-prop]` dblclick listener + active edit session. */
+  cleanupPropEditor?: () => void;
+}
+
+/**
+ * Attach a double-click inline `contentEditable="plaintext-only"` editor on
+ * `[data-prop]` elements inside a mounted Code Component container.
+ * Commits on `blur` or `Enter`, cancels on `Escape`, and emits `codeComponentPropEdit`.
+ */
+function attachDataPropInlineEditor(container: HTMLElement, nodeId: string): () => void {
+  let activeCleanup: (() => void) | null = null;
+
+  const onDblClick = (event: MouseEvent): void => {
+    const rawTarget = event.target as Node | null;
+    const targetEl = rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement ?? null;
+    const propEl = targetEl?.closest?.('[data-prop]') as HTMLElement | null;
+    if (!propEl || !container.contains(propEl)) return;
+    if (propEl.dataset.revymePropEditing === 'true') return;
+
+    const propPath = propEl.getAttribute('data-prop')?.trim() ?? '';
+    if (!propPath) return;
+
+    event.stopPropagation();
+    activeCleanup?.();
+
+    const originalText = propEl.textContent ?? '';
+    const prevContentEditable = propEl.getAttribute('contenteditable');
+    propEl.dataset.revymePropEditing = 'true';
+    try { propEl.contentEditable = 'plaintext-only'; } catch { /* jsdom fallback */ }
+    if (propEl.getAttribute('contenteditable') !== 'plaintext-only') {
+      propEl.setAttribute('contenteditable', 'plaintext-only');
+    }
+
+    propEl.focus();
+    try {
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(propEl);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    } catch { /* selection APIs can be limited in headless/jsdom */ }
+
+    let finished = false;
+    const teardown = (): void => {
+      propEl.removeEventListener('keydown', onKeyDown);
+      propEl.removeEventListener('blur', onBlur);
+      delete propEl.dataset.revymePropEditing;
+      if (prevContentEditable === null) propEl.removeAttribute('contenteditable');
+      else propEl.setAttribute('contenteditable', prevContentEditable);
+      if (activeCleanup === abort) activeCleanup = null;
+    };
+
+    const commit = (): void => {
+      if (finished) return;
+      finished = true;
+      const nextValue = propEl.textContent ?? '';
+      teardown();
+      if (nextValue !== originalText) {
+        trace.action('sandbox-code-host:data-prop-commit', { nodeId, propPath });
+        emit({ type: 'codeComponentPropEdit', nodeId, propPath, value: nextValue });
+      }
+    };
+
+    const cancel = (): void => {
+      if (finished) return;
+      finished = true;
+      propEl.textContent = originalText;
+      teardown();
+      propEl.blur();
+      trace.action('sandbox-code-host:data-prop-cancel', { nodeId, propPath });
+    };
+
+    const abort = (): void => {
+      if (finished) return;
+      finished = true;
+      teardown();
+    };
+
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        commit();
+        propEl.blur();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        cancel();
+      }
+    };
+
+    const onBlur = (): void => {
+      commit();
+    };
+
+    activeCleanup = abort;
+    propEl.addEventListener('keydown', onKeyDown);
+    propEl.addEventListener('blur', onBlur);
+  };
+
+  container.addEventListener('dblclick', onDblClick);
+  return () => {
+    container.removeEventListener('dblclick', onDblClick);
+    activeCleanup?.();
+  };
 }
 
 /**
@@ -475,6 +581,7 @@ export function mountCodeComponent(
     if (existing && (existing.container !== container || !existing.container.isConnected)) {
       trace.action('sandbox-code-host:container-rebuilt', { containerNodeId });
       existing.resizeObserver?.disconnect();
+      existing.cleanupPropEditor?.();
       try { existing.root.unmount(); } catch { /* ignore */ }
       mounted.delete(containerNodeId);
       existing = undefined;
@@ -517,6 +624,7 @@ export function mountCodeComponent(
     // Different code (file edited / different component) → full re-mount.
     if (existing) {
       existing.resizeObserver?.disconnect();
+      existing.cleanupPropEditor?.();
       try { existing.root.unmount(); } catch { /* ignore */ }
       mounted.delete(containerNodeId);
     }
@@ -576,6 +684,7 @@ export function mountCodeComponent(
         resizeObserver: null,
         lastRenderedSize: { w: container.offsetWidth, h: container.offsetHeight },
         hasUserDims,
+        cleanupPropEditor: attachDataPropInlineEditor(container, nodeId),
       };
 
       // Live-resize: watch the container so width/height changes during a
@@ -653,6 +762,7 @@ export function unmountCodeComponent(nodeId: string): void {
   for (const [containerNodeId, entry] of [...mounted.entries()]) {
     if (entry.nodeId !== nodeId) continue;
     entry.resizeObserver?.disconnect();
+    entry.cleanupPropEditor?.();
     try { entry.root.unmount(); } catch { /* ignore */ }
     mounted.delete(containerNodeId);
   }

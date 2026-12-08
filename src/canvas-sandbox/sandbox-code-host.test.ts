@@ -436,3 +436,122 @@ export default function FluidHero({ style }: { style?: React.CSSProperties }) {
   });
 
 });
+
+describe('sandbox-code-host [data-prop] inline editing', () => {
+  let contentRoot: HTMLElement;
+
+  const DATA_PROP_CODE = `'use client';
+/** @controls { "headline": { "type": "text", "default": "Original Headline" }, "items": { "type": "objectList", "default": [{ "title": "First" }, { "title": "Second" }] } } */
+export default function Hero({ headline = 'Original Headline', items = [{ title: 'First' }, { title: 'Second' }] }) {
+  return (
+    <section data-code-component-marker="yes">
+      <h1 data-prop="headline">{headline}</h1>
+      <p className="static-copy">Static</p>
+      {items.map((item, i) => (
+        <span key={i} data-prop={\`items[\${i}].title\`}>{item.title}</span>
+      ))}
+    </section>
+  );
+}
+`;
+
+  beforeEach(() => {
+    clearCodeComponentCache();
+    document.body.innerHTML = '';
+    contentRoot = document.createElement('div');
+    document.body.appendChild(contentRoot);
+  });
+
+  it('commits [data-prop] text on blur and emits codeComponentPropEdit', async () => {
+    const nodeId = 'hero-inline-1';
+    makeContainer(contentRoot, nodeId);
+    const postSpy = vi.spyOn(window.parent, 'postMessage');
+
+    mountCodeComponent(contentRoot, nodeId, DATA_PROP_CODE, { headline: 'Original Headline' }, 1440);
+    await new Promise(r => setTimeout(r, 30));
+
+    const heading = contentRoot.querySelector<HTMLElement>('[data-prop="headline"]')!;
+    expect(heading).not.toBeNull();
+
+    heading.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    expect(heading.getAttribute('contenteditable')).toBe('plaintext-only');
+
+    heading.textContent = 'Updated Headline';
+    heading.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+
+    expect(heading.getAttribute('contenteditable')).toBeNull();
+    expect(postSpy).toHaveBeenCalledWith(
+      {
+        __sandbox: true,
+        payload: {
+          type: 'codeComponentPropEdit',
+          nodeId,
+          propPath: 'headline',
+          value: 'Updated Headline',
+        },
+      },
+      '*',
+    );
+
+    postSpy.mockRestore();
+    unmountCodeComponent(nodeId);
+  });
+
+  it('commits nested array [data-prop] on Enter and cancels on Escape', async () => {
+    const nodeId = 'hero-inline-2';
+    makeContainer(contentRoot, nodeId);
+    const postSpy = vi.spyOn(window.parent, 'postMessage');
+
+    mountCodeComponent(contentRoot, nodeId, DATA_PROP_CODE, {}, 1440);
+    await new Promise(r => setTimeout(r, 30));
+
+    const secondItem = contentRoot.querySelector<HTMLElement>('[data-prop="items[1].title"]')!;
+    expect(secondItem).not.toBeNull();
+
+    // Escape cancels and restores original text
+    secondItem.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    expect(secondItem.getAttribute('contenteditable')).toBe('plaintext-only');
+    secondItem.textContent = 'Cancelled Draft';
+    secondItem.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(secondItem.textContent).toBe('Second');
+    expect(secondItem.getAttribute('contenteditable')).toBeNull();
+    expect(postSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({ payload: expect.objectContaining({ type: 'codeComponentPropEdit' }) }),
+      '*',
+    );
+
+    // Enter commits nested propPath
+    secondItem.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    secondItem.textContent = 'Second Committed';
+    secondItem.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    expect(secondItem.getAttribute('contenteditable')).toBeNull();
+    expect(postSpy).toHaveBeenCalledWith(
+      {
+        __sandbox: true,
+        payload: {
+          type: 'codeComponentPropEdit',
+          nodeId,
+          propPath: 'items[1].title',
+          value: 'Second Committed',
+        },
+      },
+      '*',
+    );
+
+    postSpy.mockRestore();
+    unmountCodeComponent(nodeId);
+  });
+
+  it('ignores dblclick on elements without [data-prop]', async () => {
+    const nodeId = 'hero-inline-3';
+    makeContainer(contentRoot, nodeId);
+    mountCodeComponent(contentRoot, nodeId, DATA_PROP_CODE, {}, 1440);
+    await new Promise(r => setTimeout(r, 30));
+
+    const staticEl = contentRoot.querySelector<HTMLElement>('.static-copy')!;
+    staticEl.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    expect(staticEl.getAttribute('contenteditable')).toBeNull();
+
+    unmountCodeComponent(nodeId);
+  });
+});

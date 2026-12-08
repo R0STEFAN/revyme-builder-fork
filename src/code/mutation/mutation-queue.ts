@@ -171,7 +171,18 @@ import { unbindStyleFromMapInCode, bindPropToMapInCode, unbindPropFromMapInCode,
 import { dormantizeCmsBindings, rehydrateCmsBindings, clearCmsOrphanInCode, healDanglingCanvasNodeBindings, detachCmsSubtreeWithValues } from '../generation/cms-detach-gen';
 import { resolveDetailPageRow, resolveCmsRowForNodeInCode } from '../generation/cms-row-resolve';
 import { dormantizeComponentVarBindings, rehydrateComponentVarBindings, clearVarOrphanInCode, isCanvasNode } from '../generation/component-var-detach-gen';
-import { dormantizeTranslationBinding, rehydrateTranslationBinding } from '../generation/i18n-gen';
+import { dormantizeTranslationBinding, rehydrateTranslationBinding, attrMessageKey, getMessageValue, setMessageValue } from '../generation/i18n-gen';
+import { activeLocaleAtom, isDefaultLocaleAtom } from '../stores/locale-store';
+import { parseComponentControlsMeta } from '../components/controls-parser';
+import {
+  parsePropPath,
+  readPropPathValue,
+  detectInstancePropTranslationKey,
+  readInstancePropPathValueInCode,
+  readTranslationNamespaceInCode,
+  updateCodeComponentPropPathInCode,
+} from '../generation/code-component-prop-path';
+import { registerCodeComponentPropEditHandler } from '@/canvas/canvas-bridge';
 import { localizeCollectionListsInCode } from '../generation/cms-locale-gen';
 import { readTranslationText } from '../project/translation-ops';
 import { getI18nConfig } from '../project/locale-ops';
@@ -694,6 +705,8 @@ export type Mutation =
   | { type: 'updateClassRule'; filePath: string; selector: string; styles: Record<string, string>; vpWidth?: number; layer?: string; keepEmpty?: boolean }
   /** Remove a CSS class rule from `app/globals.css` or a page `<style>` block. */
   | { type: 'removeClassRule'; filePath: string; selector: string; vpWidth?: number }
+  /** Update a Code Component instance prop (flat or nested path like `items[1].title`). */
+  | { type: 'updateCodeComponentPropPath'; nodeId: string; propPath: string; value: string; fallbackRootValue?: unknown }
   ;
 
 // ─── Queue State ───────────────────────────────────────────────────────────
@@ -4190,6 +4203,16 @@ function applyMutationCore(code: string, mutation: Mutation): string {
       case 'unwrapFitText':
         return unwrapFitSVGInCode(code, mutation.nodeId);
 
+      // ─── Code Component inline [data-prop] path update ──────────────────────
+      case 'updateCodeComponentPropPath':
+        return updateCodeComponentPropPathInCode(
+          code,
+          mutation.nodeId,
+          mutation.propPath,
+          mutation.value,
+          mutation.fallbackRootValue,
+        );
+
       default:
         trace.error('mutation-queue', `Unknown mutation type: ${(mutation as any).type}`);
         return code;
@@ -4253,4 +4276,102 @@ export function dropQueuedBranch(branchId: string): number {
   }
   return dropped;
 }
+
+/**
+ * Commit an inline `[data-prop]` edit from a mounted Code Component with locale
+ * awareness:
+ *   - If the instance prop is bound to `{t('key')}` OR `isDefaultLocaleAtom` is
+ *     false, write to `messages/{activeLocale}.json` cleanly without overwriting
+ *     the default-locale literal in `page.client.tsx`.
+ *   - Otherwise, queue and flush `updateCodeComponentPropPath` via `applyPropPathUpdate`.
+ */
+export function commitCodeComponentPropEdit(event: {
+  nodeId: string;
+  propPath: string;
+  value: string;
+  filePath?: string;
+}): void {
+  const store = getDefaultStore();
+  const targetFile = event.filePath ?? store.get(activeFilePathAtom) ?? _activeFilePath;
+  const code = projectFS.readFile(targetFile) ?? currentCode;
+  const isDefaultLocale = store.get(isDefaultLocaleAtom);
+  const activeLocale = store.get(activeLocaleAtom);
+  const i18nConfig = getI18nConfig();
+  const defaultLocale = i18nConfig?.defaultLocale || 'en';
+
+  const segments = parsePropPath(event.propPath);
+  if (segments.length === 0) return;
+  const rootProp = String(segments[0]);
+
+  const boundKey = code ? detectInstancePropTranslationKey(code, event.nodeId, event.propPath) : null;
+  const node = getNodesSnapshot().get(event.nodeId);
+  const compCode = node?.componentFile && !node.componentFile.startsWith('http')
+    ? projectFS.readFile(node.componentFile)
+    : null;
+
+  if (boundKey !== null || !isDefaultLocale) {
+    const locale = activeLocale || defaultLocale;
+    const namespace = (code ? readTranslationNamespaceInCode(code) : null) ?? filePathToSlug(targetFile);
+    const key = boundKey ?? attrMessageKey(event.nodeId, event.propPath);
+
+    if (!isDefaultLocale && !boundKey && locale !== defaultLocale) {
+      const defaultMsgPath = `messages/${defaultLocale}.json`;
+      const defaultRaw = projectFS.readFile(defaultMsgPath) ?? '{}';
+      if (getMessageValue(defaultRaw, namespace, key) === null) {
+        let seed: unknown = code ? readInstancePropPathValueInCode(code, event.nodeId, event.propPath) : undefined;
+        if (seed === undefined && compCode) {
+          const meta = parseComponentControlsMeta(compCode);
+          const rootDefault = meta?.controls[rootProp]?.default;
+          seed = segments.length === 1 ? rootDefault : readPropPathValue({ [rootProp]: rootDefault }, event.propPath);
+        }
+        if (typeof seed === 'string' && seed !== '') {
+          projectFS.writeFile(defaultMsgPath, setMessageValue(defaultRaw, namespace, key, seed));
+        }
+      }
+    }
+
+    const msgPath = `messages/${locale}.json`;
+    const msgRaw = projectFS.readFile(msgPath) ?? '{}';
+    projectFS.writeFile(msgPath, setMessageValue(msgRaw, namespace, key, event.value));
+    trace.action('mutation-queue:code-component-prop-edit-locale', {
+      nodeId: event.nodeId,
+      propPath: event.propPath,
+      locale,
+      namespace,
+      key,
+      boundToTranslation: boundKey !== null,
+    });
+    return;
+  }
+
+  let fallbackRootValue: unknown = undefined;
+  if (segments.length > 1) {
+    if (node?.componentJsonProps?.[rootProp] !== undefined) {
+      try { fallbackRootValue = JSON.parse(node.componentJsonProps[rootProp]); } catch { /* ignore */ }
+    }
+    if (fallbackRootValue === undefined && compCode) {
+      fallbackRootValue = parseComponentControlsMeta(compCode)?.controls[rootProp]?.default;
+    }
+  }
+
+  if (targetFile !== _activeFilePath) {
+    setActiveFilePath(targetFile);
+  }
+  if (code && code !== currentCode) {
+    syncQueueCode(code);
+  }
+  queueMutation({
+    type: 'updateCodeComponentPropPath',
+    nodeId: event.nodeId,
+    propPath: event.propPath,
+    value: event.value,
+    fallbackRootValue,
+  });
+  flushNow();
+  if (!onFlush && currentCode && projectFS.exists(targetFile)) {
+    projectFS.writeFile(targetFile, currentCode);
+  }
+}
+
+registerCodeComponentPropEditHandler(commitCodeComponentPropEdit);
 

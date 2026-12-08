@@ -22,7 +22,7 @@ import type { ViewportConfig } from '@/shared/types';
 import type { CanvasNode } from '@/code/parsing/parser';
 import { trace } from '@/shared/debug-trace';
 import { viewportBandPinOps } from '@/canvas/resize/viewport-band-pin-store';
-import { readProjectVersion, type CacheEpoch } from '@/canvas/canvas-bridge';
+import { readProjectVersion, handleCodeComponentPropEdit, type CacheEpoch } from '@/canvas/canvas-bridge';
 
 export class PostMessageBridge implements CanvasBridge {
   private iframe: HTMLIFrameElement | null = null;
@@ -107,6 +107,8 @@ export class PostMessageBridge implements CanvasBridge {
   // selection changes (or the user toggles curve mode). Parent registers
   // a handler to drive the shape-edit Path tool (Position + Curve).
   onAnchorInfo: ((info: null | { shapeIndex: number; anchorIndex: number; x: number; y: number; handleMode: 'straight' | 'mirrored' | 'disconnected' }) => void) | null = null;
+  // Inline [data-prop] edit commit from a mounted Code Component inside sandbox
+  onCodeComponentPropEdit: ((event: { nodeId: string; propPath: string; value: string }) => void) | null = null;
 
   constructor() {
     this.readyPromise = new Promise(resolve => { this.readyResolve = resolve; });
@@ -1213,6 +1215,13 @@ export class PostMessageBridge implements CanvasBridge {
         break;
       case 'anchorInfo':
         this.onAnchorInfo?.(event.info);
+        break;
+      case 'codeComponentPropEdit':
+        if (this.onCodeComponentPropEdit) {
+          this.onCodeComponentPropEdit(event);
+        } else {
+          void handleCodeComponentPropEdit(event);
+        }
         break;
     }
   };

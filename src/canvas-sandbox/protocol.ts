@@ -142,6 +142,8 @@ export type SandboxEvent =
   // User pressed an explicit cancel (rare today). Editor was torn down without
   // persisting; parent should drop the in-flight state.
   | { type: 'textEditCancelled' }
+  // Inline [data-prop] text edit inside a mounted Code Component
+  | { type: 'codeComponentPropEdit'; nodeId: string; propPath: string; value: string }
   // ─── Shape editing (SvgPathEditor lives inside sandbox) ──────────────
   // No commit event — commitShapeEdit is an awaitable Comlink RPC that
   // returns the final state synchronously. Event-based commit raced

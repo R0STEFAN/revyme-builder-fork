@@ -280,3 +280,35 @@ export interface CacheEpoch {
 export function registerProjectVersionReader(fn: () => number): void {
   _projectVersionReader = fn;
 }
+
+export interface CodeComponentPropEditEvent {
+  nodeId: string;
+  propPath: string;
+  value: string;
+  filePath?: string;
+}
+
+type CodeComponentPropEditHandler = (event: CodeComponentPropEditEvent) => void;
+let _codeComponentPropEditHandler: CodeComponentPropEditHandler | null = null;
+
+/** Register the mutation-queue dispatcher for inline `data-prop` commits (avoids static circular import). */
+export function registerCodeComponentPropEditHandler(handler: CodeComponentPropEditHandler): void {
+  _codeComponentPropEditHandler = handler;
+}
+
+/**
+ * Dispatch an inline `[data-prop]` edit from the sandbox iframe to the mutation
+ * queue with locale awareness (`{t('key')}` / non-default locale routing).
+ */
+export async function handleCodeComponentPropEdit(event: CodeComponentPropEditEvent): Promise<void> {
+  trace.action('canvas-bridge:code-component-prop-edit', {
+    nodeId: event.nodeId,
+    propPath: event.propPath,
+  });
+  if (_codeComponentPropEditHandler) {
+    _codeComponentPropEditHandler(event);
+    return;
+  }
+  const { commitCodeComponentPropEdit } = await import('@/code/mutation/mutation-queue');
+  commitCodeComponentPropEdit(event);
+}
