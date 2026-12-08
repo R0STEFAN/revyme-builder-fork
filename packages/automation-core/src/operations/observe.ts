@@ -2198,6 +2198,17 @@ export const observeScreenshotInputSchema = z.object({
   pixelRatio: z.number().min(0.5).max(4).optional().describe('Device pixel ratio for capture resolution'),
   quality: z.number().min(1).max(100).optional().describe('Image quality for lossy formats'),
   backgroundColor: z.string().optional().describe('Background color override'),
+  slices: z.boolean().optional().describe('Capture overlapping viewport-height slices down the page for visual art-direction inspection'),
+  sliceHeight: z.number().int().min(300).max(2000).optional().describe('Viewport height per slice in CSS px (default 900)'),
+  maxSlices: z.number().int().min(1).max(12).optional().describe('Maximum number of slices to capture (default 6)'),
+  overlapPx: z.number().int().min(0).max(400).optional().describe('Vertical overlap between consecutive slices in CSS px (default 60)'),
+});
+
+export const screenshotSliceSchema = z.object({
+  index: z.number().int().nonnegative(),
+  y: z.number().nonnegative(),
+  height: z.number().positive(),
+  path: z.string(),
 });
 
 export const screenshotResultItemSchema = z.object({
@@ -2215,6 +2226,7 @@ export const screenshotResultItemSchema = z.object({
     width: z.number().nonnegative().describe('Rendered CSS width in configured viewport space'),
     height: z.number().nonnegative().describe('Rendered CSS height in configured viewport space'),
   }).optional(),
+  slices: z.array(screenshotSliceSchema).optional(),
   waitedMs: z.number().nonnegative(),
   canvasRevision: z.number().nullable().optional(),
   reason: z.string().optional(),
@@ -2226,6 +2238,7 @@ export const observeScreenshotOutputSchema = z.object({
   primary: screenshotResultItemSchema,
   results: z.array(screenshotResultItemSchema),
   captures: z.array(screenshotResultItemSchema).optional(),
+  slices: z.array(screenshotSliceSchema).optional(),
 });
 
 export type ObserveScreenshotInput = z.infer<typeof observeScreenshotInputSchema>;
@@ -2279,6 +2292,10 @@ export const observeScreenshotOperation: Operation<
             format,
             pixelRatio,
             backgroundColor,
+            ...(input.slices !== undefined ? { slices: input.slices } : {}),
+            ...(input.sliceHeight !== undefined ? { sliceHeight: input.sliceHeight } : {}),
+            ...(input.maxSlices !== undefined ? { maxSlices: input.maxSlices } : {}),
+            ...(input.overlapPx !== undefined ? { overlapPx: input.overlapPx } : {}),
           });
 
           results.push({
@@ -2293,6 +2310,7 @@ export const observeScreenshotOperation: Operation<
             width: res.width ?? res.dimensions?.width ?? 1200,
             height: res.height ?? res.dimensions?.height ?? 800,
             dimensions: res.dimensions ?? (res.width && res.height ? { width: res.width, height: res.height } : undefined),
+            ...(Array.isArray(res.slices) ? { slices: res.slices } : {}),
             waitedMs: res.waitedMs ?? 0,
             canvasRevision: res.canvasRevision,
             reason: res.reason,
@@ -2346,6 +2364,7 @@ export const observeScreenshotOperation: Operation<
       primary,
       results,
       captures: results,
+      ...(Array.isArray(primary.slices) ? { slices: primary.slices } : {}),
     };
   },
 };

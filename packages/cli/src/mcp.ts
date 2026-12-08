@@ -209,6 +209,69 @@ async function defaultLaunchPlaywrightBrowser(): Promise<any | null> {
   return null;
 }
 
+export interface ScreenshotSliceOffset {
+  index: number;
+  y: number;
+  height: number;
+}
+
+/**
+ * Compute overlapping viewport-height vertical slice offsets down a page so
+ * multi-fold captures cover the entire height (including the footer) while
+ * staying within `maxSlices`.
+ */
+export function computeScreenshotSliceOffsets({
+  scrollHeight,
+  sliceHeight = 900,
+  overlapPx = 60,
+  maxSlices = 6,
+}: {
+  scrollHeight: number;
+  sliceHeight?: number;
+  overlapPx?: number;
+  maxSlices?: number;
+}): ScreenshotSliceOffset[] {
+  const safeSliceHeight = Math.max(1, Math.round(sliceHeight));
+  const safeMaxSlices = Math.max(1, Math.round(maxSlices));
+
+  if (!Number.isFinite(scrollHeight) || scrollHeight <= 0) {
+    return [{ index: 0, y: 0, height: safeSliceHeight }];
+  }
+
+  if (scrollHeight <= safeSliceHeight) {
+    return [{ index: 0, y: 0, height: Math.round(scrollHeight) }];
+  }
+
+  const step = Math.max(200, safeSliceHeight - Math.max(0, overlapPx));
+  const maxY = Math.max(0, Math.round(scrollHeight) - safeSliceHeight);
+  const offsets: number[] = [];
+
+  for (let y = 0; ; y += step) {
+    const clampedY = Math.min(y, maxY);
+    if (offsets.length === 0 || clampedY > offsets[offsets.length - 1]) {
+      offsets.push(clampedY);
+    }
+    if (clampedY >= maxY) break;
+  }
+
+  if (offsets.length > safeMaxSlices) {
+    if (safeMaxSlices === 1) {
+      return [{ index: 0, y: 0, height: safeSliceHeight }];
+    }
+    return Array.from({ length: safeMaxSlices }, (_, index) => ({
+      index,
+      y: Math.round((maxY * index) / (safeMaxSlices - 1)),
+      height: safeSliceHeight,
+    }));
+  }
+
+  return offsets.map((y, index) => ({
+    index,
+    y,
+    height: safeSliceHeight,
+  }));
+}
+
 export async function captureHeadlessScreenshot({
   projectId,
   filePath,
@@ -217,6 +280,10 @@ export async function captureHeadlessScreenshot({
   nodeId,
   format,
   pixelRatio,
+  slices,
+  sliceHeight,
+  maxSlices,
+  overlapPx,
   launchBrowser,
 }: {
   projectId?: string;
@@ -227,6 +294,10 @@ export async function captureHeadlessScreenshot({
   format?: 'png' | 'jpeg';
   pixelRatio?: number;
   backgroundColor?: string;
+  slices?: boolean;
+  sliceHeight?: number;
+  maxSlices?: number;
+  overlapPx?: number;
   launchBrowser?: () => Promise<any>;
 }): Promise<any> {
   const startTime = Date.now();
@@ -342,6 +413,76 @@ export async function captureHeadlessScreenshot({
     const imgType = format === 'jpeg' ? 'jpeg' : 'png';
     const ext = imgType === 'jpeg' ? 'jpg' : 'png';
     const mime = imgType === 'jpeg' ? 'image/jpeg' : 'image/png';
+    const screenshotDir = path.join(os.tmpdir(), 'revyme-screenshots');
+    fs.mkdirSync(screenshotDir, { recursive: true });
+
+    if (slices && targetNode === 'root') {
+      const measuredHeight = await page
+        .evaluate(() =>
+          Math.max(document.documentElement?.scrollHeight || 0, document.body?.scrollHeight || 0),
+        )
+        .catch(() => 0);
+      const effectiveScrollHeight =
+        typeof measuredHeight === 'number' && Number.isFinite(measuredHeight) && measuredHeight > 0
+          ? measuredHeight
+          : vpConfig.height;
+      const sliceOffsets = computeScreenshotSliceOffsets({
+        scrollHeight: effectiveScrollHeight,
+        sliceHeight: sliceHeight ?? 900,
+        overlapPx: overlapPx ?? 60,
+        maxSlices: maxSlices ?? 6,
+      });
+
+      const capturedSlices: Array<{ index: number; y: number; height: number; path: string }> = [];
+      let firstBuffer: Buffer | null = null;
+      let firstDataUrl = '';
+
+      for (const slice of sliceOffsets) {
+        if (typeof page.setViewportSize === 'function') {
+          await page.setViewportSize({ width: vpConfig.width, height: slice.height });
+        }
+        await page.evaluate((y: number) => window.scrollTo(0, y), slice.y);
+        if (typeof page.waitForTimeout === 'function') {
+          await page.waitForTimeout(120);
+        }
+        const rawSliceShot = await page.screenshot({ type: imgType, fullPage: false });
+        const sliceBuffer = Buffer.isBuffer(rawSliceShot) ? rawSliceShot : Buffer.from(rawSliceShot);
+        const sliceLabel = String(slice.index + 1).padStart(2, '0');
+        const slicePath = path.join(
+          screenshotDir,
+          `${sanitizeFileSegment(projectId)}-${sanitizeFileSegment(vpName)}-slice-${sliceLabel}.${ext}`,
+        );
+        fs.writeFileSync(slicePath, sliceBuffer);
+
+        if (!firstBuffer) {
+          firstBuffer = sliceBuffer;
+          firstDataUrl = `data:${mime};base64,${sliceBuffer.toString('base64')}`;
+        }
+        capturedSlices.push({
+          index: slice.index,
+          y: slice.y,
+          height: slice.height,
+          path: slicePath,
+        });
+      }
+
+      const primarySlice = capturedSlices[0];
+      return {
+        available: true,
+        status: 'ready',
+        path: primarySlice.path,
+        filePath: primarySlice.path,
+        dataUrl: firstDataUrl,
+        bytes: firstBuffer?.length ?? 0,
+        width: vpConfig.width,
+        height: primarySlice.height,
+        dimensions: { width: vpConfig.width, height: primarySlice.height },
+        slices: capturedSlices,
+        waitedMs: Date.now() - startTime,
+        source: 'headless-chromium',
+        note: `Captured ${capturedSlices.length} viewport slice(s) autonomously via headless Chromium engine`,
+      };
+    }
 
     const rawShot =
       targetNode === 'root'
@@ -349,8 +490,6 @@ export async function captureHeadlessScreenshot({
         : await page.locator(`[data-id="${targetNode}"]`).first().screenshot({ type: imgType });
 
     const buffer = Buffer.isBuffer(rawShot) ? rawShot : Buffer.from(rawShot);
-    const screenshotDir = path.join(os.tmpdir(), 'revyme-screenshots');
-    fs.mkdirSync(screenshotDir, { recursive: true });
     const outPath = path.join(
       screenshotDir,
       `${sanitizeFileSegment(projectId)}-${sanitizeFileSegment(vpName)}-${sanitizeFileSegment(targetNode)}.${ext}`
@@ -391,7 +530,7 @@ export function createBridgeScreenshotService(
   const bridgeUrl = resolveBridgeUrl(customUrl);
 
   return {
-    async captureScreenshot({ snapshot, revision, filePath: requestedFilePath, viewport, nodeId, format, pixelRatio, backgroundColor, headless }: any) {
+    async captureScreenshot({ snapshot, revision, filePath: requestedFilePath, viewport, nodeId, format, pixelRatio, backgroundColor, headless, slices, sliceHeight, maxSlices, overlapPx }: any) {
       const clientPage = [...snapshot.files.keys()].find((filePathKey: string) =>
         filePathKey.endsWith('/page.client.tsx') || filePathKey === 'page.client.tsx' || filePathKey.endsWith('page.client.tsx')
       );
@@ -409,6 +548,7 @@ export function createBridgeScreenshotService(
       const explicitHeadless = Boolean(headless) || Boolean(deps?.headless);
       const preferHeadless =
         explicitHeadless ||
+        Boolean(slices) ||
         process.env.REVYME_HEADLESS_SCREENSHOT === '1' ||
         process.env.REVYME_HEADLESS_SCREENSHOT === 'true';
 
@@ -422,6 +562,10 @@ export function createBridgeScreenshotService(
           format,
           pixelRatio,
           backgroundColor,
+          slices,
+          sliceHeight,
+          maxSlices,
+          overlapPx,
           launchBrowser: deps?.launchBrowser,
         });
         if (headlessResult?.available || explicitHeadless) {
@@ -464,6 +608,10 @@ export function createBridgeScreenshotService(
               format,
               pixelRatio,
               backgroundColor,
+              slices,
+              sliceHeight,
+              maxSlices,
+              overlapPx,
               launchBrowser: deps?.launchBrowser,
             });
             if (headlessFallback?.available) {
@@ -491,6 +639,10 @@ export function createBridgeScreenshotService(
             format,
             pixelRatio,
             backgroundColor,
+            slices,
+            sliceHeight,
+            maxSlices,
+            overlapPx,
             launchBrowser: deps?.launchBrowser,
           });
           if (headlessFallback?.available) {
@@ -515,6 +667,10 @@ export function createBridgeScreenshotService(
             format,
             pixelRatio,
             backgroundColor,
+            slices,
+            sliceHeight,
+            maxSlices,
+            overlapPx,
             launchBrowser: deps?.launchBrowser,
           });
 
