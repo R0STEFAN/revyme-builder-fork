@@ -5,8 +5,7 @@
       "args": [
         "packages/cli/dist/main.js",
         "mcp"
-      ],
-      "cwd": "/mnt/Data/revyme/revyme-builder-fork"
+      ]
     }
   }
 }
