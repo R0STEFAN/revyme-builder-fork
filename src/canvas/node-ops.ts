@@ -34,6 +34,7 @@ import { getReplicaContext, svgChildCarrierOrigin, groupChildBoxToMotion, groupC
 import { motionPropsToCSSTransform } from '@/shared/motion-transform';
 import { trace } from '@/shared/debug-trace';
 import { extractCanvasGlobals, canvasThemeMode, rewriteHoverPreviewSelectors, spliceCanvasClassesBlock } from './canvas-theme';
+import { hasTailwindImport, scopeTailwindCSS } from './canvas-tailwind';
 import { getCanvasBridge } from './canvas-bridge';
 import { transformManager } from './transform/TransformManager';
 import { moveChildAndRefitGroup, normalizeGroupOnResize, refitGroupChain } from '@/code/svg/refit-group';
@@ -486,6 +487,17 @@ export function refreshCanvasTokens(): void {
 }
 
 let _pendingClassesRefreshFrame: number | null = null;
+let _compiledTailwindCSS: string = '';
+
+/**
+ * Register optional pre-compiled Tailwind CSS for canvas class scoping when
+ * `app/globals.css` declares `@import "tailwindcss"` or `@tailwind` directives.
+ */
+export function setCompiledTailwindCSS(css: string): void {
+  _compiledTailwindCSS = css;
+  refreshCanvasClasses();
+}
+
 /**
  * Re-inject the `@scope ([data-content-root])` CSS class rules from `app/globals.css`
  * into the canvas style element and sandbox iframe. Coalesces calls per animation frame.
@@ -501,9 +513,15 @@ export function refreshCanvasClasses(): void {
 function refreshCanvasClassesImmediate(): void {
   const rawCSS = projectFS.readFile('app/globals.css') ?? '';
   const rawClassesCSS = rawCSS ? extractCanvasGlobals(rawCSS, canvasThemeMode()).classesCSS : '';
+  const tailwindDetected = rawCSS ? hasTailwindImport(rawCSS) : false;
+  const compiledTailwind = tailwindDetected
+    ? (_compiledTailwindCSS || projectFS.readFile('app/.tailwind.css') || '')
+    : '';
+  const scopedTailwindCSS = compiledTailwind ? scopeTailwindCSS(compiledTailwind) : '';
+  const combinedRawClasses = [scopedTailwindCSS, rawClassesCSS].filter(Boolean).join('\n');
   const { drawnLadder, unitWidths } = resolveCanvasViewportTargets();
 
-  let classesCSS = rawClassesCSS ? mediaToCanvasContainer(rawClassesCSS, drawnLadder) : '';
+  let classesCSS = combinedRawClasses ? mediaToCanvasContainer(combinedRawClasses, drawnLadder) : '';
   if (classesCSS) {
     classesCSS = rewriteHoverPreviewSelectors(classesCSS);
     classesCSS = resolveContainerQueryUnits(classesCSS, unitWidths, { drawnLadder: !!drawnLadder });
@@ -518,7 +536,10 @@ function refreshCanvasClassesImmediate(): void {
 
   const bridge = getCanvasBridge();
   bridge.setCanvasClassesCSS?.(classesCSS);
-  trace.action('node-ops:refresh-canvas-classes', { classesCSSLength: classesCSS.length });
+  trace.action('node-ops:refresh-canvas-classes', {
+    classesCSSLength: classesCSS.length,
+    tailwindDetected,
+  });
 }
 
 function refreshCanvasTokensImmediate(): void {
