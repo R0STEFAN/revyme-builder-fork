@@ -24,8 +24,8 @@ export function variantOwnsKey(entry: Record<string, unknown> | undefined, key: 
 // Replaces the manual onUpdate/onUpdateMultiple callback threading
 // that was duplicated across every tool in PropertiesPanel.
 
-import { createContext, useContext, useCallback, useMemo, useRef, type ReactNode } from 'react';
-import { useAtomValue } from 'jotai';
+import { createContext, useContext, useCallback, useMemo, useRef, useEffect, type ReactNode } from 'react';
+import { useAtom, useAtomValue } from 'jotai';
 // Live nodes — the panel must show the current parent (for parentLayout /
 // parentFlexDirection / parent-relative child controls) the moment a
 // reparent commits mid-drag. The freeze fix lives at the parser-atom level.
@@ -39,10 +39,17 @@ import { isReplicaViewportAtom, interactingViewportWidthAtom, interactingViewpor
 import { resolveParentVariantStyle } from './parent-variant-style';
 import { containerOverridesAtom, getOverrideBreakpoints, hasOverrideAtWidth, getOverridesAtWidth, clearShorthandSupersededLonghands, overrideAliasKeys } from '@/code/stores/container-query-store';
 import { renderCodeComponentStyleLive } from '@/canvas/CodeComponentHost';
-import { isDefaultLocaleAtom, localeOverridesAtom } from '@/code/stores/locale-store';
+import { isDefaultLocaleAtom, activeLocaleAtom, localeOverridesAtom } from '@/code/stores/locale-store';
 import { queueMutation, flushNow } from '@/code/mutation/mutation-queue';
 import { removeComponentPropProjectWide } from '@/code/features/remove-component-prop';
-import { updateNodeStyles, getContentRoot, getViewportPrefix, forceCanvasRender, parseRectCacheKey, vpIdFromPrefix } from '@/canvas/node-ops';
+import { updateNodeStyles, getContentRoot, getViewportPrefix, forceCanvasRender, parseRectCacheKey, vpIdFromPrefix, setLiveSelectorCSS, clearLiveSelectorCSS } from '@/canvas/node-ops';
+import { rewriteHoverPreviewSelectors } from '@/canvas/canvas-theme';
+import { styleTargetAtom, DEFAULT_STYLE_TARGET, type StyleTarget } from '@/code/stores/style-target-store';
+import { cssRulesIndexAtom } from '@/code/stores/css-rules-store';
+import { pseudoStylesAtom } from '@/code/stores/pseudo-store';
+import { buildClassSelector, type CssRuleEntry } from '@/code/parsing/css-rules-parser';
+import { BUILTIN_PSEUDO_ELEMENTS, type PseudoKind } from '@/code/parsing/pseudo-parser';
+import { toKebab } from '@/shared/css-utils';
 import { getCanvasBridge } from '@/canvas/canvas-bridge';
 import { detectValueSource, BORDER_LONGHANDS, type ValueSource } from '@/code/features/variable-ops';
 import { isComponentFileAtom } from '@/code/stores/store';
@@ -73,6 +80,24 @@ import { expediteStableAtomSync } from '@/canvas/hooks/useStableAtomSync';
 
 // One shared reference for "this selection has no styles" — see `baseStyles`.
 const EMPTY_STYLES: Record<string, string> = {};
+const EMPTY_PROVENANCE: Record<string, PropertyProvenance> = {};
+const PSEUDO_ELEMENT_SET = new Set<string>(BUILTIN_PSEUDO_ELEMENTS);
+
+function buildInlinePseudoSelector(nodeId: string, pseudo: PseudoKind): string {
+  if (pseudo.startsWith('custom:')) {
+    return `[data-id="${nodeId}"]${pseudo.slice('custom:'.length)}`;
+  }
+  return PSEUDO_ELEMENT_SET.has(pseudo)
+    ? `[data-id="${nodeId}"]::${pseudo}`
+    : `[data-id="${nodeId}"]:${pseudo}`;
+}
+
+export type PropertyProvenance =
+  | { source: 'target' }
+  | { source: 'inline-override'; value?: string }
+  | { source: 'class'; selector: string; filePath: string; classes?: string[]; pseudo?: PseudoKind; descendant?: string }
+  | { source: 'inherited'; selector?: string; filePath?: string; fromViewport?: number }
+  | { source: 'unset' };
 
 // ─── Context ────────────────────────────────────────────────────────────────
 
@@ -93,6 +118,17 @@ export interface ControlContextValue {
   parentLayout: 'grid' | 'flex' | 'none';
   /** Parent node's flex-direction (defaults to 'row') */
   parentFlexDirection: string;
+
+  /** Active style editing target (inline vs CSS class vs pseudo-state) */
+  styleTarget: StyleTarget;
+  /** Switch the active style editing target */
+  setStyleTarget: (next: StyleTarget) => void;
+  /** Canonical CSS selector for the active class target, or null when editing inline */
+  activeSelector: string | null;
+  /** Per-property provenance indicating where each resolved value comes from */
+  styleProvenance: Record<string, PropertyProvenance>;
+  /** Clear an inline override for `property` on the selected nodes without mutating class rules */
+  clearInlineOverride: (property: string) => void;
 
   /** Update a single style property. Routes to inline or container query automatically. */
   updateStyle: (key: string, value: string) => void;
@@ -189,7 +225,16 @@ export function ControlProvider({ children }: { children: ReactNode }) {
   const activeComponentVariant = useAtomValue(activeComponentVariantAtom);
 
   const isDefaultLocale = useAtomValue(isDefaultLocaleAtom);
+  const activeLocale = useAtomValue(activeLocaleAtom);
   const localeOverrides = useAtomValue(localeOverridesAtom);
+  const [styleTarget, setStyleTargetRaw] = useAtom(styleTargetAtom);
+  const cssRulesIndex = useAtomValue(cssRulesIndexAtom);
+  const pseudoStylesMap = useAtomValue(pseudoStylesAtom);
+
+  const setStyleTarget = useCallback((next: StyleTarget) => {
+    clearLiveSelectorCSS();
+    setStyleTargetRaw(next);
+  }, [setStyleTargetRaw]);
 
   const isComponentFile = useAtomValue(isComponentFileAtom);
   const isIconSetFile = isIconSetFilePath(useAtomValue(activeFilePathAtom) ?? '');
@@ -246,7 +291,7 @@ export function ControlProvider({ children }: { children: ReactNode }) {
   // Merge overrides on top of base styles so controls show correct values:
   // 1. Locale overrides (when in non-default locale)
   // 2. Responsive overrides (when in replica viewport — tablet/mobile)
-  const styles = useMemo(() => {
+  const inlineStyles = useMemo(() => {
     let result = baseStyles;
 
     // Locale overrides
@@ -355,6 +400,226 @@ export function ControlProvider({ children }: { children: ReactNode }) {
     return result;
   }, [baseStyles, isDefaultLocale, selectedId, localeOverrides, isReplica, vpWidth, drawnWidth, overrides, isComponentVariantViewport, activeComponentVariant, isComponentFile, node]);
 
+  // Reset pseudo on node?.id change; keep class target if all classes still exist on node.classList, else fall back to inline.
+  const prevNodeIdRef = useRef<string | null>(selectedId);
+  useEffect(() => {
+    if (prevNodeIdRef.current === selectedId) return;
+    prevNodeIdRef.current = selectedId;
+    clearLiveSelectorCSS();
+    setStyleTargetRaw((prev) => {
+      if (prev.kind === 'inline') {
+        return prev.pseudo !== undefined ? DEFAULT_STYLE_TARGET : prev;
+      }
+      const nextClassList = node?.classList;
+      if (
+        node &&
+        nextClassList &&
+        prev.classes.length > 0 &&
+        prev.classes.every((c) => nextClassList.includes(c))
+      ) {
+        if (prev.pseudo === undefined) return prev;
+        const nextTarget: StyleTarget = {
+          kind: 'class',
+          classes: prev.classes,
+          filePath: prev.filePath,
+          ...(prev.descendant ? { descendant: prev.descendant } : {}),
+          ...(prev.langScoped ? { langScoped: prev.langScoped } : {}),
+        };
+        return nextTarget;
+      }
+      return DEFAULT_STYLE_TARGET;
+    });
+  }, [selectedId, node, setStyleTargetRaw]);
+
+  const baseClassSelector = useMemo(
+    () => (styleTarget.kind === 'class'
+      ? buildClassSelector(styleTarget.classes, styleTarget.pseudo, styleTarget.descendant)
+      : null),
+    [styleTarget],
+  );
+
+  const activeSelector = useMemo(() => {
+    if (!baseClassSelector) return null;
+    if (styleTarget.kind === 'class' && styleTarget.langScoped && !isDefaultLocale && activeLocale) {
+      return `[lang="${activeLocale}"] ${baseClassSelector}`;
+    }
+    return baseClassSelector;
+  }, [baseClassSelector, styleTarget, isDefaultLocale, activeLocale]);
+
+  const { styles, styleProvenance } = useMemo<{
+    styles: Record<string, string>;
+    styleProvenance: Record<string, PropertyProvenance>;
+  }>(() => {
+    if (styleTarget.kind === 'class') {
+      const resolved: Record<string, string> = {};
+      const provenance: Record<string, PropertyProvenance> = {};
+      const isPseudoElem = !!styleTarget.pseudo && PSEUDO_ELEMENT_SET.has(styleTarget.pseudo);
+      const fileRules = cssRulesIndex.filter((r) => r.filePath === styleTarget.filePath);
+
+      const collectCascaded = (selector: string): CssRuleEntry[] => {
+        const matching = fileRules.filter((r) => r.selector === selector);
+        if (matching.length === 0) return [];
+        const pickAt = (list: CssRuleEntry[]): CssRuleEntry[] => {
+          const unlayered = list.filter((r) => !r.layer);
+          return unlayered.length > 0 ? unlayered : list;
+        };
+        const baseList = pickAt(matching.filter((r) => r.mediaMaxWidth === undefined));
+        if (!isReplica || !vpWidth) return baseList;
+        const widths = Array.from(
+          new Set(
+            matching
+              .filter((r) => r.mediaMaxWidth !== undefined && vpWidth <= r.mediaMaxWidth)
+              .map((r) => r.mediaMaxWidth!),
+          ),
+        ).sort((a, b) => b - a);
+        const mediaList: CssRuleEntry[] = [];
+        for (const w of widths) {
+          mediaList.push(...pickAt(matching.filter((r) => r.mediaMaxWidth === w)));
+        }
+        return [...baseList, ...mediaList];
+      };
+
+      const applyRule = (rule: CssRuleEntry, exactTarget: boolean) => {
+        for (const [k, v] of Object.entries(rule.styles)) {
+          if (v === '') continue;
+          resolved[k] = v;
+          provenance[k] = exactTarget
+            ? { source: 'target' }
+            : {
+                source: 'inherited',
+                selector: rule.selector,
+                filePath: rule.filePath,
+                ...(rule.mediaMaxWidth !== undefined ? { fromViewport: rule.mediaMaxWidth } : {}),
+              };
+        }
+      };
+
+      // 1. Inherited base class styles when editing a pseudo-class state (:hover, :focus, ...)
+      if (styleTarget.pseudo && !isPseudoElem) {
+        const baseNoPseudo = buildClassSelector(styleTarget.classes, undefined, styleTarget.descendant);
+        for (const rule of collectCascaded(baseNoPseudo)) {
+          applyRule(rule, false);
+        }
+      }
+
+      // 2. If lang-scoped, inherit unprefixed class rules first
+      if (activeSelector && baseClassSelector && activeSelector !== baseClassSelector) {
+        for (const rule of collectCascaded(baseClassSelector)) {
+          applyRule(rule, false);
+        }
+      }
+
+      // 3. Target selector cascade
+      if (activeSelector) {
+        for (const rule of collectCascaded(activeSelector)) {
+          const isExact = isReplica && vpWidth
+            ? rule.mediaMaxWidth === vpWidth
+            : rule.mediaMaxWidth === undefined;
+          applyRule(rule, isExact);
+        }
+      }
+
+      // 4. Surface inline overrides when editing the element's own class/state
+      if (!styleTarget.descendant && !isPseudoElem && node?.styles) {
+        for (const [k, v] of Object.entries(node.styles)) {
+          if (v !== undefined && v !== '') {
+            provenance[k] = { source: 'inline-override', value: v };
+          }
+        }
+      }
+
+      return {
+        styles: Object.keys(resolved).length > 0 ? resolved : EMPTY_STYLES,
+        styleProvenance: Object.keys(provenance).length > 0 ? provenance : EMPTY_PROVENANCE,
+      };
+    }
+
+    if (styleTarget.kind === 'inline' && styleTarget.pseudo) {
+      const targetPseudoStyles = selectedId
+        ? (pseudoStylesMap.get(selectedId)?.[styleTarget.pseudo] ?? EMPTY_STYLES)
+        : EMPTY_STYLES;
+      if (Object.keys(targetPseudoStyles).length === 0) {
+        return { styles: EMPTY_STYLES, styleProvenance: EMPTY_PROVENANCE };
+      }
+      const provenance: Record<string, PropertyProvenance> = {};
+      for (const [k, v] of Object.entries(targetPseudoStyles)) {
+        if (v !== undefined && v !== '') {
+          provenance[k] = { source: 'target' };
+        }
+      }
+      return { styles: targetPseudoStyles, styleProvenance: provenance };
+    }
+
+    // Default inline mode: existing inlineStyles + provenance against node.classList CSS rules
+    const classList = node?.classList;
+    if (!classList || classList.length === 0 || cssRulesIndex.length === 0) {
+      if (Object.keys(inlineStyles).length === 0) {
+        return { styles: inlineStyles, styleProvenance: EMPTY_PROVENANCE };
+      }
+      const provenance: Record<string, PropertyProvenance> = {};
+      for (const [k, v] of Object.entries(inlineStyles)) {
+        if (v !== undefined && v !== '') provenance[k] = { source: 'target' };
+      }
+      return { styles: inlineStyles, styleProvenance: provenance };
+    }
+
+    const classSet = new Set(classList);
+    const matchingRules = cssRulesIndex
+      .map((rule, index) => ({ rule, index }))
+      .filter(({ rule }) => {
+        if (rule.pseudo || rule.descendant) return false;
+        if (rule.baseClasses.length === 0 || !rule.baseClasses.every((c) => classSet.has(c))) return false;
+        if (!isReplica || !vpWidth) return rule.mediaMaxWidth === undefined;
+        return rule.mediaMaxWidth === undefined || vpWidth <= rule.mediaMaxWidth;
+      })
+      .sort((a, b) => {
+        const aIsMedia = a.rule.mediaMaxWidth !== undefined ? 1 : 0;
+        const bIsMedia = b.rule.mediaMaxWidth !== undefined ? 1 : 0;
+        if (aIsMedia !== bIsMedia) return aIsMedia - bIsMedia;
+        if (a.rule.mediaMaxWidth !== undefined && b.rule.mediaMaxWidth !== undefined && a.rule.mediaMaxWidth !== b.rule.mediaMaxWidth) {
+          return b.rule.mediaMaxWidth - a.rule.mediaMaxWidth;
+        }
+        if (a.rule.baseClasses.length !== b.rule.baseClasses.length) {
+          return a.rule.baseClasses.length - b.rule.baseClasses.length;
+        }
+        return a.index - b.index;
+      });
+
+    const matchedRuleByProp = new Map<string, CssRuleEntry>();
+    for (const { rule } of matchingRules) {
+      for (const [k, v] of Object.entries(rule.styles)) {
+        if (v !== undefined && v !== '') matchedRuleByProp.set(k, rule);
+      }
+    }
+
+    const provenance: Record<string, PropertyProvenance> = {};
+    for (const [k, rule] of matchedRuleByProp) {
+      const inlineVal = inlineStyles[k];
+      if (inlineVal !== undefined && inlineVal !== '') {
+        provenance[k] = { source: 'inline-override', value: inlineVal };
+      } else {
+        provenance[k] = {
+          source: 'class',
+          selector: rule.selector,
+          filePath: rule.filePath,
+          classes: rule.baseClasses,
+          ...(rule.pseudo ? { pseudo: rule.pseudo } : {}),
+          ...(rule.descendant ? { descendant: rule.descendant } : {}),
+        };
+      }
+    }
+    for (const [k, v] of Object.entries(inlineStyles)) {
+      if (v !== undefined && v !== '' && !matchedRuleByProp.has(k)) {
+        provenance[k] = { source: 'target' };
+      }
+    }
+
+    return {
+      styles: inlineStyles,
+      styleProvenance: Object.keys(provenance).length > 0 ? provenance : EMPTY_PROVENANCE,
+    };
+  }, [styleTarget, cssRulesIndex, activeSelector, baseClassSelector, isReplica, vpWidth, node, selectedId, pseudoStylesMap, inlineStyles]);
+
   // Derive parent layout type for grid/flex child controls. EFFECTIVE for the
   // INTERACTING viewport: a replica @media can flip the parent's
   // flex-direction (or display) — the Fill/main-axis math must follow the
@@ -413,13 +678,9 @@ export function ControlProvider({ children }: { children: ReactNode }) {
   const fitInnerIdRef = useRef(fitInnerNode?.id ?? null);
   fitInnerIdRef.current = fitInnerNode?.id ?? null;
 
-  /** Apply styles to ALL selected nodes. Accepts single key+value or a Record. */
+  /** Apply styles to ALL selected nodes (or active CSS class/pseudo target). Accepts single key+value or a Record. */
   const updateStyle = useCallback((keyOrStyles: string | Record<string, string>, value?: string) => {
-    if (selectedIds.length === 0) return;
-    const contentEl = getContentRoot();
-    if (!contentEl) return;
-    const styles = typeof keyOrStyles === 'string' ? { [keyOrStyles]: value! } : keyOrStyles;
-    trace.action('control:update-style', { nodeIds: selectedIds, styles });
+    const incomingStyles = typeof keyOrStyles === 'string' ? { [keyOrStyles]: value! } : keyOrStyles;
 
     const vpPrefix = (isComponentVariantViewport && activeComponentVariant && activeComponentVariant !== 'default')
       ? getViewportPrefix(activeComponentVariant)
@@ -428,7 +689,7 @@ export function ControlProvider({ children }: { children: ReactNode }) {
     // Route HTML attribute keys (src, alt, href) directly to updateHtmlAttrs and canvas bridge
     const htmlAttrs: Record<string, string> = {};
     const cssStyles: Record<string, string> = {};
-    for (const [k, v] of Object.entries(styles)) {
+    for (const [k, v] of Object.entries(incomingStyles)) {
       if (k === 'src' || k === 'alt' || k === 'href') {
         htmlAttrs[k] = v;
       } else {
@@ -436,7 +697,7 @@ export function ControlProvider({ children }: { children: ReactNode }) {
       }
     }
 
-    if (Object.keys(htmlAttrs).length > 0) {
+    if (Object.keys(htmlAttrs).length > 0 && selectedIds.length > 0) {
       for (const id of selectedIds) {
         queueMutation({ type: 'updateHtmlAttrs', nodeId: id, attrs: htmlAttrs });
         for (const [k, v] of Object.entries(htmlAttrs)) {
@@ -446,6 +707,56 @@ export function ControlProvider({ children }: { children: ReactNode }) {
     }
 
     if (Object.keys(cssStyles).length === 0) return;
+
+    // 1. CSS Class target routing (does not require a selected node or mounted canvas DOM)
+    if (styleTarget.kind === 'class' && activeSelector) {
+      clearLiveSelectorCSS();
+      trace.action('control:update-class-rule', {
+        filePath: styleTarget.filePath,
+        selector: activeSelector,
+        vpWidth: isReplica ? vpWidth : undefined,
+        styles: cssStyles,
+      });
+      queueMutation({
+        type: 'updateClassRule',
+        filePath: styleTarget.filePath,
+        selector: activeSelector,
+        vpWidth: isReplica ? vpWidth : undefined,
+        styles: cssStyles,
+      });
+      return;
+    }
+
+    if (selectedIds.length === 0) return;
+
+    // 2. Inline pseudo-state / pseudo-element routing (::before, ::after, :hover, ...)
+    if (styleTarget.kind === 'inline' && styleTarget.pseudo) {
+      clearLiveSelectorCSS();
+      trace.action('control:update-pseudo-style', {
+        nodeIds: selectedIds,
+        pseudo: styleTarget.pseudo,
+        styles: cssStyles,
+      });
+      for (const id of selectedIds) {
+        const existing = pseudoStylesMap.get(id)?.[styleTarget.pseudo] ?? {};
+        const nextPseudoStyles: Record<string, string> = { ...existing };
+        for (const [k, v] of Object.entries(cssStyles)) {
+          if (v === '') delete nextPseudoStyles[k];
+          else nextPseudoStyles[k] = v;
+        }
+        queueMutation({
+          type: 'updatePseudoStyle',
+          nodeId: id,
+          pseudo: styleTarget.pseudo,
+          styles: nextPseudoStyles,
+        });
+      }
+      return;
+    }
+
+    const contentEl = getContentRoot();
+    if (!contentEl) return;
+    trace.action('control:update-style', { nodeIds: selectedIds, styles: incomingStyles });
 
     // FIT SVG wrapper: route text-style properties to inner text node
     const innerId = fitInnerIdRef.current;
@@ -470,7 +781,37 @@ export function ControlProvider({ children }: { children: ReactNode }) {
     for (const id of selectedIds) {
       updateNodeStyles({ id, styles: cssStyles, contentEl, viewportPrefix: vpPrefix });
     }
-  }, [selectedIds, isComponentVariantViewport, activeComponentVariant]);
+  }, [selectedIds, isComponentVariantViewport, activeComponentVariant, styleTarget, activeSelector, isReplica, vpWidth, pseudoStylesMap]);
+
+  /** Clear an inline override for `property` (plus any matching shorthand/longhand alias keys) on selected nodes. */
+  const clearInlineOverride = useCallback((property: string) => {
+    if (selectedIds.length === 0) return;
+    const clearMap: Record<string, string> = {};
+    const nodeStyles = node?.styles ?? EMPTY_STYLES;
+    if (property in nodeStyles) {
+      clearMap[property] = '';
+    }
+    for (const alias of overrideAliasKeys(property)) {
+      if (alias in nodeStyles) clearMap[alias] = '';
+    }
+    if (Object.keys(clearMap).length === 0) {
+      clearMap[property] = '';
+    }
+    const contentEl = getContentRoot();
+    const vpPrefix = (isComponentVariantViewport && activeComponentVariant && activeComponentVariant !== 'default')
+      ? getViewportPrefix(activeComponentVariant)
+      : undefined;
+    trace.action('control:clear-inline-override', { nodeIds: selectedIds, property, clearMap });
+    if (contentEl && !isReplica) {
+      for (const id of selectedIds) {
+        updateNodeStyles({ id, styles: clearMap, contentEl, viewportPrefix: vpPrefix });
+      }
+      return;
+    }
+    for (const id of selectedIds) {
+      queueMutation({ type: 'updateStyles', nodeId: id, styles: clearMap });
+    }
+  }, [selectedIds, node, isComponentVariantViewport, activeComponentVariant, isReplica]);
 
   // DOM-only live patch — bypasses the mutation queue + code generator
   // entirely. Used by sliders during continuous input so the canvas
@@ -479,9 +820,35 @@ export function ControlProvider({ children }: { children: ReactNode }) {
   // commit the final value to code. Mirrors how the on-canvas gap
   // handle works.
   const updateStyleLive = useCallback((key: string, value: string) => {
+    if (styleTarget.kind === 'class' && activeSelector) {
+      if (value === '') {
+        clearLiveSelectorCSS();
+        return;
+      }
+      const kebabKey = key.startsWith('--') ? key : toKebab(key);
+      const innerRule = `${activeSelector} { ${kebabKey}: ${value}; }`;
+      const wrapped = isReplica && vpWidth
+        ? `@scope ([data-content-root]) { @container (max-width: ${vpWidth}px) { ${innerRule} } }`
+        : `@scope ([data-content-root]) { ${innerRule} }`;
+      setLiveSelectorCSS(rewriteHoverPreviewSelectors(wrapped));
+      return;
+    }
+
     if (selectedIds.length === 0) return;
+
+    if (styleTarget.kind === 'inline' && styleTarget.pseudo) {
+      if (value === '') {
+        clearLiveSelectorCSS();
+        return;
+      }
+      const kebabKey = key.startsWith('--') ? key : toKebab(key);
+      const rules = selectedIds.map((id) => `${buildInlinePseudoSelector(id, styleTarget.pseudo!)} { ${kebabKey}: ${value} !important; }`).join(' ');
+      setLiveSelectorCSS(rewriteHoverPreviewSelectors(`@scope ([data-content-root]) { ${rules} }`));
+      return;
+    }
+
     const bridge = getCanvasBridge();
-    const styles = { [key]: value };
+    const liveStyles = { [key]: value };
 
     // NON-PRIMARY tile (page @media replica OR component variant): patch ONLY
     // the active tile. Every tile renders the SAME data-id, and a replica/
@@ -502,11 +869,11 @@ export function ControlProvider({ children }: { children: ReactNode }) {
       // stylesheet `!important`, so the live preview now tracks the drag at
       // 60fps. (Primary/base edits below commit to INLINE styles — no !important
       // needed there.)
-      for (const id of selectedIds) bridge.patchStyles(id, prefix, styles, true);
+      for (const id of selectedIds) bridge.patchStyles(id, prefix, liveStyles, true);
       // A code component paints these on its own root, over the wrapper — see
       // renderCodeComponentStyleLive. Page replicas are left to the commit.
       if (isComponentVariantViewport && activeComponentVariant) {
-        for (const id of selectedIds) renderCodeComponentStyleLive(id, styles, activeComponentVariant);
+        for (const id of selectedIds) renderCodeComponentStyleLive(id, liveStyles, activeComponentVariant);
       }
       return;
     }
@@ -532,7 +899,7 @@ export function ControlProvider({ children }: { children: ReactNode }) {
     // important: the node being EDITED previews live while every other blur
     // stays disabled for perf. The residue tracker clears the !important on
     // the next full render, and the commit writes plain inline styles.
-    const important = 'backdropFilter' in styles || 'WebkitBackdropFilter' in styles;
+    const important = 'backdropFilter' in liveStyles || 'WebkitBackdropFilter' in liveStyles;
     for (const id of selectedIds) {
       // COMPONENT MASTER: a variant's committed override is applied by
       // framer-motion as an INLINE style on its tile — unlike a page
@@ -548,18 +915,32 @@ export function ControlProvider({ children }: { children: ReactNode }) {
           const variantName = prefix === '' ? 'default' : vpIdFromPrefix(prefix);
           if (variantName !== 'default' && variantOwnsKey(mv[variantName], key)) continue;
         }
-        bridge.patchStyles(id, prefix, styles, important);
+        bridge.patchStyles(id, prefix, liveStyles, important);
       }
       // A code component paints forwarded styles on its own root, over the
       // wrapper just patched — re-render it with them (no-op for other nodes).
-      renderCodeComponentStyleLive(id, styles);
+      renderCodeComponentStyleLive(id, liveStyles);
     }
-  }, [selectedIds, isComponentVariantViewport, isReplica, vpId, isComponentFile, activeComponentVariant]);
+  }, [selectedIds, isComponentVariantViewport, isReplica, vpId, isComponentFile, activeComponentVariant, styleTarget, activeSelector, vpWidth]);
 
   // Backward compat alias — tools that call updateMultipleStyles still work
   const updateMultipleStyles = updateStyle as (styles: Record<string, string>) => void;
 
   const hasOverride = useCallback((property: string) => {
+    if (styleTarget.kind === 'class') {
+      if (!isReplica || !vpWidth || !activeSelector) return false;
+      const aliases = overrideAliasKeys(property);
+      return cssRulesIndex.some(
+        (r) =>
+          r.filePath === styleTarget.filePath &&
+          r.selector === activeSelector &&
+          r.mediaMaxWidth === vpWidth &&
+          aliases.some((k) => k in r.styles && r.styles[k] !== ''),
+      );
+    }
+    if (styleTarget.kind === 'inline' && styleTarget.pseudo) {
+      return false;
+    }
     if (!selectedId) return false;
     // Component master non-primary variants: an override exists when
     // motionVariants[currentVariant][property] is present (any value,
@@ -639,7 +1020,7 @@ export function ControlProvider({ children }: { children: ReactNode }) {
     // override on mobile — see hasOverrideAtWidth's docstring for why.
     if (!isReplica || !vpWidth) return false;
     return hasOverrideAtWidth(overrides, selectedId, property, vpWidth);
-  }, [selectedId, overrides, isReplica, vpWidth, drawnWidth, isComponentVariantViewport, activeComponentVariant, node]);
+  }, [selectedId, overrides, isReplica, vpWidth, drawnWidth, isComponentVariantViewport, activeComponentVariant, node, styleTarget, activeSelector, cssRulesIndex]);
 
   const getOverrides = useCallback((property: string) => {
     if (!selectedId) return [];
@@ -690,6 +1071,10 @@ export function ControlProvider({ children }: { children: ReactNode }) {
         return { source: 'prop' as ValueSource, ref: node.textVariable };
       }
       return { source: 'inline' as ValueSource, ref: null };
+    }
+    if (styleTarget.kind === 'class' || (styleTarget.kind === 'inline' && styleTarget.pseudo)) {
+      const val = styles[property] ?? '';
+      return detectValueSource(val, undefined);
     }
     const val = styles[property] ?? node?.attrs?.[property] ?? '';
     // Per-variant detach: on a NON-PRIMARY variant that has its OWN override
@@ -752,7 +1137,7 @@ export function ControlProvider({ children }: { children: ReactNode }) {
     const variableRef = responsiveVarRef ?? condVarRef
       ?? ((overriddenInVariant || overriddenInViewport) ? undefined : (node?.styleVariables?.[property] ?? attrVarRef));
     return detectValueSource(val, variableRef);
-  }, [styles, node, isComponentVariantViewport, activeComponentVariant, isReplica, vpWidth, drawnWidth, hasOverride]);
+  }, [styles, node, isComponentVariantViewport, activeComponentVariant, isReplica, vpWidth, drawnWidth, hasOverride, styleTarget]);
 
   const createVariable = useCallback((requestedProperty: string, propName: string, defaultValue?: string, clearLonghands?: string[]) => {
     if (!selectedId) return;
@@ -1447,6 +1832,11 @@ export function ControlProvider({ children }: { children: ReactNode }) {
     vpWidth,
     parentLayout,
     parentFlexDirection,
+    styleTarget,
+    setStyleTarget,
+    activeSelector,
+    styleProvenance,
+    clearInlineOverride,
     updateStyle,
     updateMultipleStyles,
     updateStyleLive,
@@ -1483,6 +1873,11 @@ const FALLBACK_CONTEXT: ControlContextValue = {
   styles: {},
   parentLayout: 'none',
   parentFlexDirection: 'row',
+  styleTarget: DEFAULT_STYLE_TARGET,
+  setStyleTarget: () => {},
+  activeSelector: null,
+  styleProvenance: EMPTY_PROVENANCE,
+  clearInlineOverride: () => {},
   updateStyle: () => {},
   updateMultipleStyles: () => {},
   updateStyleLive: () => {},

@@ -5,7 +5,7 @@ import type { PseudoKind } from '@/code/parsing/pseudo-parser';
 
 export type StyleTarget =
   | { kind: 'inline'; pseudo?: PseudoKind }
-  | { kind: 'class'; classes: string[]; pseudo?: PseudoKind; descendant?: string; filePath: string };
+  | { kind: 'class'; classes: string[]; pseudo?: PseudoKind; descendant?: string; filePath: string; langScoped?: boolean };
 
 export const DEFAULT_STYLE_TARGET: StyleTarget = { kind: 'inline' };
 

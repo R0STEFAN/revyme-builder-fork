@@ -50,7 +50,13 @@ import CreatePresetPopup from '../ui/CreatePresetPopup';
 import type { PresetToken } from '@/shared/types';
 import { isStyleModified } from './style-modified';
 import { getViewportWidths } from '@/code/stores/viewport-store';
+import { overrideAliasKeys } from '@/code/stores/container-query-store';
 import { buildDimensionPresetApplyPlan, dimensionCategoryFromToken, findDimensionPresetGroupForToken, type DimensionPresetGroup, type DimensionPresetTier } from '@/shared/dimension-presets';
+
+function parseClassesFromSelector(selector: string): string[] {
+  const head = selector.trim().split(/[\s>+~]/)[0] ?? '';
+  return [...head.matchAll(/\.([a-zA-Z_-][a-zA-Z0-9_-]*)/g)].map((m) => m[1]);
+}
 
 interface ControlLabelProps {
   label: string;
@@ -186,11 +192,13 @@ export default function ControlLabel({ label, property, plain, forceShow, hideCr
     hasOverride, getValueSource,
     createVariable, removeVariable, updateStyle, updateStyleLive, updateMultipleStyles,
     cmsBinding,
+    styleTarget, setStyleTarget, styleProvenance, clearInlineOverride,
   } = useControl();
 
   const isComponentFile = useAtomValue(isComponentFileAtom);
   const selectedIds = useAtomValue(selectedIdsAtom);
-  const isModified = isStyleModified(property, styles, node, unifiedCtx, label);
+  const isNonInlineTarget = styleTarget?.kind === 'class' || (styleTarget?.kind === 'inline' && !!styleTarget.pseudo);
+  const isModified = isStyleModified(property, styles, isNonInlineTarget ? null : node, unifiedCtx, label);
   const plainColorClass = (overridden || isModified)
     ? (isComponentFile ? 'text-[var(--accent-secondary-modified,var(--accent-secondary))]' : 'text-[var(--accent-modified,var(--accent-text))]')
     : 'text-[var(--text-secondary)]';
@@ -348,7 +356,40 @@ export default function ControlLabel({ label, property, plain, forceShow, hideCr
   const [presetPickerOpen, setPresetPickerOpen] = useState(false);
   const [localizeOpen, setLocalizeOpen] = useState(false);
   const [createPresetCategory, setCreatePresetCategory] = useState<PresetToken['category'] | null>(null);
+  const [provenanceOpen, setProvenanceOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
+  const provenanceRef = useRef<HTMLDivElement>(null);
+
+  const provenance = useMemo(() => {
+    if (!styleProvenance || !property) return undefined;
+    const direct = styleProvenance[property];
+    if (direct && (direct.source === 'class' || direct.source === 'inline-override')) return direct;
+    for (const alias of overrideAliasKeys(property)) {
+      const p = styleProvenance[alias];
+      if (p && (p.source === 'class' || p.source === 'inline-override')) return p;
+    }
+    return direct;
+  }, [styleProvenance, property]);
+
+  const showProvenanceDot = provenance?.source === 'class' || provenance?.source === 'inline-override';
+
+  useEffect(() => {
+    if (!provenanceOpen) return;
+    const handlePointer = (e: PointerEvent) => {
+      if (provenanceRef.current && !provenanceRef.current.contains(e.target as Node)) {
+        setProvenanceOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setProvenanceOpen(false);
+    };
+    document.addEventListener('pointerdown', handlePointer, true);
+    window.addEventListener('keydown', handleKey, true);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointer, true);
+      window.removeEventListener('keydown', handleKey, true);
+    };
+  }, [provenanceOpen]);
 
   // Cascading submenu state — when an item with `submenuItems` is hovered,
   // we render a second menu portal positioned next to the parent menu. Two
@@ -947,8 +988,7 @@ export default function ControlLabel({ label, property, plain, forceShow, hideCr
       ? hoverColorClass
       : '';
 
-  return (
-    <>
+  const labelButton = (
       <button
         ref={buttonRef}
         onClick={openMenu}
@@ -966,7 +1006,7 @@ export default function ControlLabel({ label, property, plain, forceShow, hideCr
         // span actually clips overflow. Without it the button keeps
         // growing past `w-3/4` to fit a long label and pushes the
         // row's value column to the right.
-        className={`group relative min-w-0 select-none text-left pl-[18px] -ml-[18px]${cell ? '' : ' w-3/4'} ${hasDropdownContent ? 'cursor-pointer' : 'cursor-default'}`}
+        className={`group relative min-w-0 select-none text-left pl-[18px] -ml-[18px]${showProvenanceDot ? ' flex-1' : (cell ? '' : ' w-3/4')} ${hasDropdownContent ? 'cursor-pointer' : 'cursor-default'}`}
       >
         {/* Left chevron arrow — always visible, translates left on hover.
             When `menuOpen` is true we apply the translated/coloured state
@@ -1030,6 +1070,86 @@ export default function ControlLabel({ label, property, plain, forceShow, hideCr
           </span>
         )}
       </button>
+  );
+
+  return (
+    <>
+      {showProvenanceDot ? (
+        <div ref={provenanceRef} className={`relative flex items-center gap-1 min-w-0${cell ? '' : ' w-3/4'}`}>
+          {labelButton}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setProvenanceOpen((v) => !v);
+            }}
+            data-provenance={provenance.source}
+            aria-label={provenance.source === 'class' ? `From ${provenance.selector}` : 'Overridden in Inline'}
+            title={provenance.source === 'class' ? `From ${provenance.selector}` : 'Overridden in Inline'}
+            className="shrink-0 p-0.5 rounded hover:bg-white/10 cursor-pointer bg-transparent border-none flex items-center justify-center"
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                provenance.source === 'class' ? 'bg-teal-400' : 'bg-amber-400'
+              }`}
+            />
+          </button>
+          {provenanceOpen && (
+            <div className="absolute left-0 top-full mt-1 z-[100041] bg-[var(--dropdown-bg)] border border-[var(--border-light)] cut-corners cut-lg cut-border [--cut-border-color:var(--border-light)] shadow-2xl p-2 min-w-[180px] space-y-1.5">
+              {provenance.source === 'class' ? (
+                <>
+                  <div className="text-[11px] text-[var(--text-secondary)] truncate">
+                    From <span className="font-mono text-teal-400">{provenance.selector}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const classes = provenance.classes?.length
+                        ? provenance.classes
+                        : parseClassesFromSelector(provenance.selector);
+                      if (classes.length > 0 && setStyleTarget) {
+                        setStyleTarget({
+                          kind: 'class',
+                          classes,
+                          ...(provenance.pseudo ? { pseudo: provenance.pseudo } : {}),
+                          ...(provenance.descendant ? { descendant: provenance.descendant } : {}),
+                          filePath: provenance.filePath,
+                        });
+                      }
+                      setProvenanceOpen(false);
+                    }}
+                    className="w-full px-2 py-1 text-left text-xs font-medium rounded bg-[var(--bg-elevated,rgba(255,255,255,0.06))] hover:bg-[var(--accent)] text-[var(--text-primary)] hover:text-[var(--accent-fg)] cursor-pointer border-none transition-colors"
+                  >
+                    Edit class
+                  </button>
+                </>
+              ) : (
+                <>
+                  <div className="text-[11px] text-amber-400">
+                    Overridden in Inline
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (clearInlineOverride) {
+                        clearInlineOverride(property);
+                      } else {
+                        updateStyle(property, '');
+                      }
+                      setProvenanceOpen(false);
+                    }}
+                    className="w-full px-2 py-1 text-left text-xs font-medium rounded bg-[var(--bg-elevated,rgba(255,255,255,0.06))] hover:bg-[var(--accent)] text-[var(--text-primary)] hover:text-[var(--accent-fg)] cursor-pointer border-none transition-colors"
+                  >
+                    Reset inline override
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      ) : (
+        labelButton
+      )}
 
       {/* Preset picker */}
       <PresetPicker
