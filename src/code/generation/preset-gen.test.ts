@@ -429,4 +429,44 @@ describe_wipe('addPresetTokenToCSS — no :root block', () => {
     expect_wipe(out).toContain(':root.dark');
     expect_wipe(out).toContain('--border-glass: 1px solid rgba(255,255,255,0.1);');
   });
+
+  it_wipe('preserves .hero-card class rules and @media blocks below :root in addPresetTokenToCSS and updatePresetTokenInCSS', () => {
+    const css = `:root {
+  /* Colors */
+  --color-brand: #6366f1;
+}
+
+.hero-card {
+  padding: 32px;
+  border-radius: 16px;
+}
+
+.hero-card:hover {
+  transform: translateY(-4px);
+}
+
+@media (max-width: 810px) {
+  .hero-card {
+    padding: 20px;
+  }
+}
+`;
+    const updated = updatePresetTokenInCSS(css, 'color-brand', '#111827');
+    expect_wipe(updated).toContain('--color-brand: #111827;');
+    expect_wipe(updated).toContain('.hero-card {');
+    expect_wipe(updated).toContain('.hero-card:hover {');
+    expect_wipe(updated).toContain('@media (max-width: 810px) {');
+
+    const addedExistingCat = addTok(updated, { name: 'color-accent', value: '#ec4899', category: 'color' } as any);
+    expect_wipe(addedExistingCat).toContain('--color-accent: #ec4899;');
+    expect_wipe(addedExistingCat).toContain('.hero-card {');
+    expect_wipe(addedExistingCat).toContain('@media (max-width: 810px) {');
+
+    const addedNewCat = addTok(addedExistingCat, { name: 'radius-pill', value: '999px', category: 'radius' } as any);
+    expect_wipe(addedNewCat).toContain('--radius-pill: 999px;');
+    expect_wipe(addedNewCat).toContain('.hero-card {');
+    expect_wipe(addedNewCat).toContain('.hero-card:hover {');
+    expect_wipe(addedNewCat).toContain('@media (max-width: 810px) {');
+    expect_wipe(addedNewCat).toContain('padding: 20px;');
+  });
 });
