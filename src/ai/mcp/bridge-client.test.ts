@@ -568,7 +568,7 @@ describe('bridgeHandlers', () => {
       files: [{ path: 'components/TestCard.tsx', kind: 'component', code: SINNER_COMPONENT }],
     }) as any;
     expect(out.committed).toBe(false);
-    expect(out.violations.map((v: any) => v.code)).toContain('CLASSNAME_STYLING');
+    expect(out.violations.map((v: any) => v.code)).toContain('MISSING_NAME_ANNOTATION');
     expect(projectFS.readFile('components/TestCard.tsx')).toBeNull();
   });
 

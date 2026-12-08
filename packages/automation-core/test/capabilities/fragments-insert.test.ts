@@ -457,7 +457,7 @@ export default function Button({
 
     expect(updatedCode).toContain("backgroundColor: '#0f172a'");
     expect(updatedCode).not.toContain("minHeight: 'min-content'");
-    expect(updatedCode).not.toContain('transition:');
+    expect(updatedCode).toContain("transition: 'all 0.2s ease'");
     expect(updatedCode).toContain('rgba(0, 0, 0, 0)');
     expect(updatedCode).toContain("data-pinned=\"true\"");
     expect(updatedCode).toContain("flex: '1 0 0px'");

@@ -288,12 +288,15 @@ export interface CodeComponentPropEditEvent {
   filePath?: string;
 }
 
-type CodeComponentPropEditHandler = (event: CodeComponentPropEditEvent) => void;
-let _codeComponentPropEditHandler: CodeComponentPropEditHandler | null = null;
+import {
+  dispatchCodeComponentPropEdit,
+  registerCodeComponentPropEditHandler as registerDecoupledPropEditHandler,
+  type CodeComponentPropEditHandler,
+} from '@/code/mutation/prop-edit-bridge';
 
 /** Register the mutation-queue dispatcher for inline `data-prop` commits (avoids static circular import). */
 export function registerCodeComponentPropEditHandler(handler: CodeComponentPropEditHandler): void {
-  _codeComponentPropEditHandler = handler;
+  registerDecoupledPropEditHandler(handler);
 }
 
 /**
@@ -305,8 +308,7 @@ export async function handleCodeComponentPropEdit(event: CodeComponentPropEditEv
     nodeId: event.nodeId,
     propPath: event.propPath,
   });
-  if (_codeComponentPropEditHandler) {
-    _codeComponentPropEditHandler(event);
+  if (dispatchCodeComponentPropEdit(event)) {
     return;
   }
   const { commitCodeComponentPropEdit } = await import('@/code/mutation/mutation-queue');

@@ -182,7 +182,7 @@ import {
   readTranslationNamespaceInCode,
   updateCodeComponentPropPathInCode,
 } from '../generation/code-component-prop-path';
-import { registerCodeComponentPropEditHandler } from '@/canvas/canvas-bridge';
+import { registerCodeComponentPropEditHandler } from './prop-edit-bridge';
 import { localizeCollectionListsInCode } from '../generation/cms-locale-gen';
 import { readTranslationText } from '../project/translation-ops';
 import { getI18nConfig } from '../project/locale-ops';
@@ -4373,5 +4373,5 @@ export function commitCodeComponentPropEdit(event: {
   }
 }
 
-registerCodeComponentPropEditHandler(commitCodeComponentPropEdit);
+registerCodeComponentPropEditHandler?.(commitCodeComponentPropEdit);
 

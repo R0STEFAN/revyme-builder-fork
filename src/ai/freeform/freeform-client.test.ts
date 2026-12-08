@@ -34,11 +34,11 @@ function TestCard({ style }: { style?: React.CSSProperties }) {
 export default withResponsiveProps(TestCard);
 `;
 
-/** Violates the dialect — className + transition. */
+/** Violates the dialect — mixes backgroundColor and backgroundImage. */
 const SINNER = `import React from 'react';
 import { withResponsiveProps } from '@revyme/runtime';
 function TestCard({ style }: { style?: React.CSSProperties }) {
-  return <div data-id="card" className="p-6" style={{ transition: 'all .3s', ...style }} />;
+  return <div data-id="card" style={{ backgroundColor: '#fff', backgroundImage: 'linear-gradient(#000, #fff)', ...style }} />;
 }
 export default withResponsiveProps(TestCard);
 `;
@@ -154,7 +154,7 @@ describe('runFreeformEdit', () => {
     // second SUBMIT carried the bounce payload (calls interleave with polls)
     const secondBody = postBodies(fetchMock)[1];
     expect(secondBody.previousAttempt).toBe(SINNER);
-    expect(secondBody.violations.map((v: { code: string }) => v.code)).toContain('CLASSNAME_STYLING');
+    expect(secondBody.violations.map((v: { code: string }) => v.code)).toContain('BG_COLOR_WITH_IMAGE');
   });
 
   it('gives up after MAX_ATTEMPTS, never writes the file, and reports the violations', async () => {
