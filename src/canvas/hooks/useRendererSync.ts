@@ -36,7 +36,8 @@ import {
   interactingViewportIdAtom,
 } from '@/code/stores/viewport-store';
 import { applyDetailPageBindings } from '@/code/features/cms-page-bindings';
-import { projectFS } from '@/code/project/project-fs';
+import { projectFS, projectVersionAtom } from '@/code/project/project-fs';
+import { setCanvasRuntimeContext } from '../code-component-runtime';
 import {
   renderViewportHeaders,
   setViewportHeadersVisible,
@@ -143,6 +144,7 @@ export function useRendererSync(
   // LOCALIZED, not raw: the canvas must show the active locale's CMS field
   // values. On the default locale this is the same Map, so nothing changes.
   const cmsData = useAtomValue(localizedCollectionDataAtom);
+  const projectVersion = useAtomValue(projectVersionAtom);
   const cmsPageMeta = useAtomValue(cmsPageMetaAtom);
   const previewItem = useAtomValue(activePreviewItemAtom);
   const activeRouteParams = useAtomValue(activePreviewRouteParamsAtom);
@@ -151,6 +153,28 @@ export function useRendererSync(
   useEffect(() => {
     setPreviewRouteParams(activeRouteParams);
   }, [activeRouteParams]);
+
+  // Push live locale, messages/{locale}.json, CMS collections, and component
+  // sibling modules across the Comlink bridge whenever they change (the sandbox
+  // iframe's projectFS is a stub and cannot read them directly).
+  useEffect(() => {
+    let messages: Record<string, any> = {};
+    try {
+      const raw = projectFS.readFile(`messages/${activeLocale}.json`);
+      if (raw) messages = JSON.parse(raw);
+    } catch { /* ignore malformed messages JSON */ }
+    const cmsCollections = Object.fromEntries(cmsData);
+    const componentFiles: Record<string, string> = {};
+    for (const f of projectFS.listFiles('components/')) {
+      const content = projectFS.readFile(f);
+      if (content != null) componentFiles[f] = content;
+    }
+    const ctx = { locale: activeLocale, messages, cmsCollections, componentFiles };
+    setCanvasRuntimeContext(ctx);
+    if (sandboxReady) {
+      postMessageBridgeRef.current?.setRuntimeContext(ctx);
+    }
+  }, [sandboxReady, activeLocale, cmsData, projectVersion, postMessageBridgeRef]);
 
   const [listDatasets, setListDatasets] = useState<Record<string, any[]>>({});
   const nodeRequestGenRef = useRef<Record<string, number>>({});

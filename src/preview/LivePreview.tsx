@@ -1,7 +1,11 @@
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
+import { useAtomValue } from 'jotai';
 // @ts-ignore — no types for standalone
 import { transform } from '@babel/standalone';
-import { projectFS } from '@/code/project/project-fs';
+import { projectFS, projectVersionAtom } from '@/code/project/project-fs';
+import { activeLocaleAtom } from '@/code/stores/locale-store';
+import { localizedCollectionDataAtom } from '@/code/stores/cms-store';
+import { setCanvasRuntimeContext } from '@/canvas/code-component-runtime';
 import { listPageFiles, getPageSlug } from '@/code/project/active-file-store';
 import { trace } from '@/shared/debug-trace';
 
@@ -97,6 +101,26 @@ export default function LivePreview({ code }: LivePreviewProps) {
   const [ready, setReady] = useState(false);
   const pendingRef = useRef<string | null>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeLocale = useAtomValue(activeLocaleAtom);
+  const cmsData = useAtomValue(localizedCollectionDataAtom);
+  const projectVersion = useAtomValue(projectVersionAtom);
+
+  const runtimeContext = useMemo(() => {
+    let messages: Record<string, any> = {};
+    try {
+      const raw = projectFS.readFile(`messages/${activeLocale}.json`);
+      if (raw) messages = JSON.parse(raw);
+    } catch { /* ignore malformed messages JSON */ }
+    return {
+      locale: activeLocale,
+      messages,
+      cmsCollections: Object.fromEntries(cmsData),
+    };
+  }, [activeLocale, cmsData, projectVersion]);
+
+  useEffect(() => {
+    setCanvasRuntimeContext(runtimeContext);
+  }, [runtimeContext]);
 
   // Resolve a slug ("/about") to a page file path, compile, and send to iframe
   const navigatePreview = useCallback((href: string, smooth?: boolean) => {
@@ -121,7 +145,7 @@ export default function LivePreview({ code }: LivePreviewProps) {
       const compiled = compileJSX(pageCode);
       const tokensCSS = projectFS.readFile('app/globals.css') || '';
       iframeRef.current?.contentWindow?.postMessage(
-        { type: 'PREVIEW_CODE', compiled, tokensCSS, scrollToId: section, smooth },
+        { type: 'PREVIEW_CODE', compiled, tokensCSS, runtimeContext, scrollToId: section, smooth },
         '*'
       );
     } catch (e: any) {
@@ -136,7 +160,7 @@ export default function LivePreview({ code }: LivePreviewProps) {
         setReady(true);
         if (pendingRef.current !== null) {
           iframeRef.current?.contentWindow?.postMessage(
-            { type: 'PREVIEW_CODE', compiled: pendingRef.current },
+            { type: 'PREVIEW_CODE', compiled: pendingRef.current, runtimeContext },
             '*'
           );
           pendingRef.current = null;
@@ -160,7 +184,7 @@ export default function LivePreview({ code }: LivePreviewProps) {
         const tokensCSS = projectFS.readFile('app/globals.css') || '';
         if (ready && iframeRef.current?.contentWindow) {
           iframeRef.current.contentWindow.postMessage(
-            { type: 'PREVIEW_CODE', compiled, tokensCSS },
+            { type: 'PREVIEW_CODE', compiled, tokensCSS, runtimeContext },
             '*'
           );
         } else {
@@ -174,7 +198,7 @@ export default function LivePreview({ code }: LivePreviewProps) {
     return () => {
       if (debounceRef.current) clearTimeout(debounceRef.current);
     };
-  }, [code, ready]);
+  }, [code, ready, runtimeContext]);
 
   return (
     <div style={{ width: '100%', height: '100%', position: 'relative', backgroundColor: '#111' }}>

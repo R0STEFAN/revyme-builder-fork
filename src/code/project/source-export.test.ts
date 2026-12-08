@@ -463,4 +463,46 @@ export { default } from '@/app/articles/[slug]/page';
       expect(sitemap).not.toContain('return [staticUrls,');
     });
   });
+
+  describe('conditional dependencies & apiCollections Code Component detection', () => {
+    it('adds clsx, lucide-react, embla-carousel*, and Tailwind deps + postcss.config.mjs only when used', async () => {
+      const files = {
+        'app/globals.css': '@import "tailwindcss";\nbody { margin: 0; }',
+        'components/Gallery.tsx': `'use client';
+import clsx from 'clsx';
+import { ArrowRight } from 'lucide-react';
+import useEmblaCarousel from 'embla-carousel-react';
+export default function Gallery() { return <div className={clsx('a')}><ArrowRight /></div>; }
+`,
+        'app/page.client.tsx': PAGE,
+        'app/page.tsx': "import P from './page.client';\nexport default function Page() { return <P />; }\n",
+      };
+
+      const out = await buildSourceExport(files, { name: 'Deps Site', runtimeRange: '^1', now: NOW });
+      const pkg = JSON.parse(out.files['package.json']);
+      expect(pkg.dependencies.clsx).toBe('^2.1.1');
+      expect(pkg.dependencies['lucide-react']).toBe('^0.500.0');
+      expect(pkg.dependencies['embla-carousel-react']).toBe('^8.6.0');
+      expect(pkg.devDependencies.tailwindcss).toBe('^4.2.2');
+      expect(pkg.devDependencies['@tailwindcss/postcss']).toBe('^4.2.2');
+      expect(out.files['postcss.config.mjs']).toContain('@tailwindcss/postcss');
+    });
+
+    it('detects apiCollections["slug"] passed as a prop to a Code Component for sitemap/llms', () => {
+      const files = {
+        'app/page.tsx': "export default function Page() { return <div>Home</div>; }",
+        'app/catalog/[slug]/page.tsx': "export default function CatPage() { return <div>Catalog</div>; }",
+        'app/catalog/[slug]/page.client.tsx': `
+          import ProductGrid from '@/components/ProductGrid';
+          export default function CatalogClient({ apiCollections }: any) {
+            return <ProductGrid items={apiCollections['products']} />;
+          }
+        `,
+        'cms/products.json': JSON.stringify([{ _slug: 'chair', slug: 'chair', title: 'Oak Chair' }]),
+      };
+      const updated = ensureSeoAndAiDiscoveryFiles(files);
+      expect(updated['app/sitemap.ts']).toContain("import productsItems from '@/cms/products.json';");
+      expect(updated['app/sitemap.ts']).toContain('${baseUrl}/catalog/');
+    });
+  });
 });

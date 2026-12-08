@@ -1574,6 +1574,36 @@ export default withResponsiveProps(Dots);
     expect(codes(vs)).not.toContain('CODE_COMPONENT_MISSING_DEFAULT_SIZE');
   });
 
+  it('allows fluid 100%/auto/@section true and clsx/lucide-react/./* and @/cms/*.json in code-component', () => {
+    const fluidComp = `'use client';
+/** @label "Fluid Hero" */
+/** @section true */
+/** @defaultWidth 100% */
+/** @defaultHeight auto */
+/** @controls { "title": { "type": "text", "label": "Title", "default": "Studio" } } */
+import clsx from 'clsx';
+import { ArrowRight } from 'lucide-react';
+import series from '@/cms/series.json';
+import { BadgePill } from './BadgePill';
+import { withResponsiveProps } from '@revyme/runtime';
+
+function FluidHero({ title = 'Studio', className, ...props }: any) {
+  return (
+    <section data-id={props['data-id']} className={clsx('hero', className)} style={{ width: '100%', ...props.style }}>
+      <h1>{title} ({series.length})</h1>
+      <BadgePill label="New" />
+      <ArrowRight size={16} />
+    </section>
+  );
+}
+export default withResponsiveProps(FluidHero);
+`;
+    const vs = checkFile(fluidComp, { kind: 'code-component', projectFiles: new Set(['cms/series.json']) });
+    expect(codes(vs)).not.toContain('CODE_COMPONENT_MISSING_DEFAULT_SIZE');
+    expect(codes(vs)).not.toContain('FORBIDDEN_IMPORT');
+    expect(codes(vs)).not.toContain('CMS_IMPORT_MISSING');
+  });
+
   it('never fires for pages or design components', () => {
     expect(codes(checkFile(CLEAN_COMPONENT, { kind: 'component' }))).not.toContain('CODE_COMPONENT_MISSING_DEFAULT_SIZE');
   });

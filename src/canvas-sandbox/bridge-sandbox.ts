@@ -13,7 +13,7 @@
 
 import { CullingController } from './culling-controller';
 import * as Comlink from 'comlink';
-import type { SandboxApi, RenderInput } from './sandbox-api';
+import type { SandboxApi, RenderInput, RuntimeContextInput } from './sandbox-api';
 import { deserializeNodeMap } from './protocol';
 import type { CanvasNode } from '@/code/parsing/parser';
 import { trace } from '@/shared/debug-trace';
@@ -30,7 +30,9 @@ import {
   mountCodeComponentsBatch as mountCodeComponentsBatchImpl,
   unmountCodeComponent as unmountCodeComponentImpl,
   updateCodeComponentProps as updateCodeComponentPropsImpl,
+  refreshMountedCodeComponents as refreshMountedCodeComponentsImpl,
 } from './sandbox-code-host';
+import { setCanvasRuntimeContext } from '@/canvas/code-component-runtime';
 import { setSandboxDndTransform, setSandboxDndHovered, setSandboxDndInteracting, isSandboxDndInteracting } from './sandbox-dnd-host';
 import {
   initTextEditHost,
@@ -548,6 +550,11 @@ const api: SandboxApi = {
 
   updateCodeComponentProps(nodeId: string, props: Record<string, any>, vpWidth: number): void {
     updateCodeComponentPropsImpl(nodeId, props, vpWidth);
+  },
+
+  setRuntimeContext(ctx: RuntimeContextInput): void {
+    setCanvasRuntimeContext(ctx);
+    refreshMountedCodeComponentsImpl();
   },
 
   // ─── Text editing — sandbox/text-shape-hosts.ts ────────────────────────

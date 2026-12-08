@@ -8,7 +8,7 @@ import { simpleHash } from '@/shared/hash-utils';
 import type { ProjectFS } from '../project/project-fs';
 import { parseJSX, traverse } from '../parsing/ast-utils';
 import { parseVariantConfig } from '../variants/variant-config';
-import { parseComponentControlsMeta, parseCodeComponentDefaultSize, type ComponentControlsMeta } from './controls-parser';
+import { parseComponentControlsMeta, parseCodeComponentLayoutMeta, type ComponentControlsMeta } from './controls-parser';
 import { parsePropMeta } from './prop-meta';
 import { getPageVariables } from '../features/page-variables';
 import { trace } from '@/shared/debug-trace';
@@ -213,14 +213,16 @@ export const CODE_COMPONENT_FALLBACK_SIZE = { width: 200, height: 200 };
  *   3. the shared 200×200 fallback
  */
 export function getCodeComponentInsertSize(code: string): { width: string; height: string } {
-  const declared = parseCodeComponentDefaultSize(code);
+  const declared = parseCodeComponentLayoutMeta(code);
   const root = getComponentRootSize(code);
   const rootPx = (v?: string) => (v && /^\d+(?:\.\d+)?px$/.test(v.trim()) ? v.trim() : null);
+  const formatDeclared = (v: number | string | null): string | null =>
+    v == null ? null : typeof v === 'number' ? `${v}px` : v;
+  const fallbackWidth = declared.isSection ? '100%' : `${CODE_COMPONENT_FALLBACK_SIZE.width}px`;
+  const fallbackHeight = declared.isSection ? 'auto' : `${CODE_COMPONENT_FALLBACK_SIZE.height}px`;
   const size = {
-    width: declared.width != null ? `${declared.width}px`
-      : rootPx(root.width) ?? `${CODE_COMPONENT_FALLBACK_SIZE.width}px`,
-    height: declared.height != null ? `${declared.height}px`
-      : rootPx(root.height) ?? `${CODE_COMPONENT_FALLBACK_SIZE.height}px`,
+    width: formatDeclared(declared.width) ?? rootPx(root.width) ?? fallbackWidth,
+    height: formatDeclared(declared.height) ?? rootPx(root.height) ?? fallbackHeight,
   };
   trace.fn('component-registry:code-insert-size', { declared, size });
   return size;

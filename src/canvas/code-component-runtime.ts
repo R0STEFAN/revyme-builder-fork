@@ -18,6 +18,7 @@ import WheelGesturesPlugin from 'embla-carousel-wheel-gestures';
 const wheelGestures = WheelGesturesPlugin;
 import { trace } from '@/shared/debug-trace';
 import { upgradeVectorSetInstanceBranch } from '@/code/icons/icon-set-template';
+import { projectFS } from '@/code/project/project-fs';
 
 // ─── Unified withResponsiveProps HOC ────────────────────────────────────────
 // Single implementation used by both canvas (via MODULE_MAP) and production
@@ -181,27 +182,95 @@ const previewNextThemes = {
   ThemeProvider: PreviewThemeProvider,
 };
 
-// next-intl stub — code components like LocaleSwitcher / pages may
-// `import { useTranslations, useLocale } from 'next-intl'`. On the canvas
-// there's no NextIntlClientProvider in scope and the active-locale display
-// is driven by the locale-override map (Renderer applies the override text
-// on top of the JSX default). So `t(key)` returns the key as a fallback —
-// safe enough for canvas; the live website resolves through real next-intl.
-const stubUseTranslations = (_namespace?: string) => {
-  const t = (key: string, _values?: any) => key;
-  // next-intl's t() exposes .rich / .raw / .markup. Stub them so user code
-  // that calls e.g. `t.rich('welcome', { strong: (chunks) => <strong>{chunks}</strong> })`
-  // doesn't crash on the canvas.
-  (t as any).rich = (key: string) => key;
-  (t as any).raw = (key: string) => key;
-  (t as any).markup = (key: string) => key;
-  (t as any).has = () => false;
+// ─── Runtime Locale, Messages & CMS Context (pushed across bridge / tests) ──
+let _runtimeLocale = 'en';
+let _runtimeMessages: Record<string, any> = {};
+let _runtimeCmsCollections: Record<string, any[]> = {};
+let _runtimeComponentFiles: Record<string, string> = {};
+
+export interface CanvasRuntimeContext {
+  locale?: string;
+  messages?: Record<string, any>;
+  cmsCollections?: Record<string, any[]>;
+  componentFiles?: Record<string, string>;
+}
+
+export function setCanvasRuntimeLocale(locale: string, messages: Record<string, any> = {}): void {
+  _runtimeLocale = locale || 'en';
+  _runtimeMessages = messages && typeof messages === 'object' ? messages : {};
+  trace.action('code-component-runtime:set-locale', {
+    locale: _runtimeLocale,
+    namespaceCount: Object.keys(_runtimeMessages).length,
+  });
+}
+
+export function setCanvasCmsData(collections: Record<string, any[]>): void {
+  const next = collections && typeof collections === 'object' ? collections : {};
+  const prevKeys = Object.keys(_runtimeCmsCollections).join(',');
+  const nextKeys = Object.keys(next).join(',');
+  _runtimeCmsCollections = next;
+  // Compiled components capture imported @/cms/*.json arrays in module scope;
+  // invalidate the compile cache so re-mounts receive updated CMS rows.
+  if (prevKeys !== nextKeys || nextKeys.length > 0) {
+    codeComponentCache.clear();
+  }
+  trace.action('code-component-runtime:set-cms', { collections: Object.keys(_runtimeCmsCollections).length });
+}
+
+export function setCanvasRuntimeContext(ctx: CanvasRuntimeContext): void {
+  if (ctx.locale !== undefined || ctx.messages !== undefined) {
+    setCanvasRuntimeLocale(ctx.locale ?? _runtimeLocale, ctx.messages ?? _runtimeMessages);
+  }
+  if (ctx.cmsCollections !== undefined) {
+    setCanvasCmsData(ctx.cmsCollections);
+  }
+  if (ctx.componentFiles !== undefined) {
+    _runtimeComponentFiles = ctx.componentFiles && typeof ctx.componentFiles === 'object' ? ctx.componentFiles : {};
+    codeComponentCache.clear();
+  }
+}
+
+function resolveMessagePath(messages: Record<string, any>, path: string): unknown {
+  if (!messages || typeof messages !== 'object' || !path) return undefined;
+  let cur: any = messages;
+  for (const part of path.split('.')) {
+    if (cur == null || typeof cur !== 'object' || !(part in cur)) return undefined;
+    cur = cur[part];
+  }
+  return cur;
+}
+
+function formatMessageValues(template: string, values?: Record<string, any>): string {
+  if (!values || typeof values !== 'object') return template;
+  return template.replace(/\{(\w+)\}/g, (m, k) => (k in values ? String(values[k]) : m));
+}
+
+// next-intl runtime — reads `_runtimeLocale` and `_runtimeMessages` pushed from
+// the parent via setRuntimeContext (or setCanvasRuntimeLocale in tests).
+const stubUseTranslations = (namespace?: string) => {
+  const resolve = (key: string): unknown => {
+    const fullKey = namespace ? `${namespace}.${key}` : key;
+    return resolveMessagePath(_runtimeMessages, fullKey);
+  };
+  const t = (key: string, values?: any): string => {
+    const raw = resolve(key);
+    if (typeof raw === 'string') return formatMessageValues(raw, values);
+    if (typeof raw === 'number' || typeof raw === 'boolean') return String(raw);
+    return key;
+  };
+  (t as any).rich = (key: string, values?: any) => t(key, values);
+  (t as any).raw = (key: string) => {
+    const raw = resolve(key);
+    return raw !== undefined ? raw : key;
+  };
+  (t as any).markup = (key: string, values?: any) => t(key, values);
+  (t as any).has = (key: string) => resolve(key) !== undefined;
   return t;
 };
 const nextIntlStub = {
   useTranslations: stubUseTranslations,
-  useLocale: () => 'en',
-  useMessages: () => ({}),
+  useLocale: () => _runtimeLocale,
+  useMessages: () => _runtimeMessages,
   useFormatter: () => ({
     dateTime: (d: any) => String(d),
     number: (n: any) => String(n),
@@ -211,6 +280,88 @@ const nextIntlStub = {
   NextIntlClientProvider: ({ children }: { children: React.ReactNode }) =>
     React.createElement(React.Fragment, null, children),
 };
+
+function clsxImpl(...args: any[]): string {
+  const classes: string[] = [];
+  for (const arg of args) {
+    if (!arg) continue;
+    const argType = typeof arg;
+    if (argType === 'string' || argType === 'number') {
+      classes.push(String(arg));
+    } else if (Array.isArray(arg)) {
+      const nested = clsxImpl(...arg);
+      if (nested) classes.push(nested);
+    } else if (argType === 'object') {
+      for (const [k, v] of Object.entries(arg)) {
+        if (v) classes.push(k);
+      }
+    }
+  }
+  return classes.join(' ');
+}
+
+const LUCIDE_ICON_PATHS: Record<string, string[]> = {
+  ArrowRight: ['M5 12h14', 'm12 5 7 7-7 7'],
+  ArrowLeft: ['m12 19-7-7 7-7', 'M19 12H5'],
+  ArrowUpRight: ['M7 7h10v10', 'M7 17 17 7'],
+  ChevronDown: ['m6 9 6 6 6-6'],
+  ChevronUp: ['m18 15-6-6-6 6'],
+  ChevronRight: ['m9 18 6-6-6-6'],
+  ChevronLeft: ['m15 18-6-6 6-6'],
+  Check: ['M20 6 9 17l-5-5'],
+  X: ['M18 6 6 18', 'm6 6 12 12'],
+  Plus: ['M5 12h14', 'M12 5v14'],
+  Minus: ['M5 12h14'],
+  Menu: ['M4 12h16', 'M4 6h16', 'M4 18h16'],
+  Search: ['m21 21-4.3-4.3', 'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z'],
+  Sparkles: ['M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z'],
+  Star: ['M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z'],
+  Play: ['m6 3 14 9-14 9V3z'],
+  Pause: ['M14 4h4v16h-4z', 'M6 4h4v16H6z'],
+  Globe: ['M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z', 'M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20z', 'M2 12h20'],
+};
+const _lucideIconCache = new Map<string, React.ComponentType<any>>();
+function getLucideIconProxy(name: string): React.ComponentType<any> {
+  let Icon = _lucideIconCache.get(name);
+  if (!Icon) {
+    const paths = LUCIDE_ICON_PATHS[name] ?? ['M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z'];
+    Icon = React.forwardRef(function LucideIconFallback(
+      { size = 24, color = 'currentColor', strokeWidth = 2, className, style, ...rest }: any,
+      ref: any,
+    ) {
+      return React.createElement(
+        'svg',
+        {
+          ref,
+          xmlns: 'http://www.w3.org/2000/svg',
+          width: size,
+          height: size,
+          viewBox: '0 0 24 24',
+          fill: 'none',
+          stroke: color,
+          strokeWidth,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          className,
+          style,
+          'data-lucide': name,
+          ...rest,
+        },
+        ...paths.map((d, i) => React.createElement('path', { key: i, d })),
+      );
+    });
+    _lucideIconCache.set(name, Icon);
+  }
+  return Icon;
+}
+const lucideReactFallback = new Proxy({ __esModule: true }, {
+  get(target, prop) {
+    if (prop === '__esModule') return true;
+    if (prop === 'default') return target;
+    if (typeof prop !== 'string') return undefined;
+    return getLucideIconProxy(prop);
+  },
+});
 
 const nextNavigationStub = {
   useRouter: () => ({
@@ -281,6 +432,8 @@ const MODULE_MAP: Record<string, any> = {
   'next-intl': nextIntlStub,
   'next/navigation': nextNavigationStub,
   'next/link': nextLinkStub,
+  'clsx': { default: clsxImpl, clsx: clsxImpl },
+  'lucide-react': lucideReactFallback,
   'embla-carousel': { default: EmblaCarousel, EmblaCarousel },
   'embla-carousel-react': { default: useEmblaCarousel, useEmblaCarousel },
   'embla-carousel-autoplay': { default: Autoplay, Autoplay },
@@ -402,6 +555,195 @@ function preserveNewlines(match: string): string {
   return nlCount > 0 ? '\n'.repeat(nlCount) : '';
 }
 
+function transformCodeComponentImports(rawCode: string): string {
+  let out = rawCode.replace(/import\s*\{([^}]+)\}\s*from/g, (_m, inner: string) =>
+    `import {${inner.replace(/([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)/g, '$1: $2')}} from`);
+
+  return out
+    .replace(/import\s*React\s*,\s*\{([^}]+)\}\s*from\s*['"]react['"]/g,
+      'const {$1} = __require("react")')
+    .replace(/import\s+React\s*from\s*['"]react['"]/g,
+      (m) => '/* React provided by runtime */' + preserveNewlines(m))
+    .replace(/import\s*\*\s*as\s+React\s*from\s*['"]react['"]\s*;?/g,
+      (m) => '/* React provided by runtime */' + preserveNewlines(m))
+    .replace(/import\s*\*\s*as\s+(\w+)\s*from\s*['"]([^'"]+)['"]/g,
+      'const $1 = __require("$2")')
+    .replace(/import\s+(\w+)\s*,\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"]/g,
+      'const $1 = __require("$3").default || __require("$3"); const {$2} = __require("$3")')
+    .replace(/import\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"]/g, 'const {$1} = __require("$2")')
+    .replace(/import\s+(\w+)\s*from\s*['"]([^'"]+)['"]/g, 'const $1 = __require("$2").default || __require("$2")')
+    .replace(/import\s*['"][^'"]+['"]\s*;?/g, preserveNewlines);
+}
+
+function stripCodeComponentMeta(code: string): string {
+  let cleanCode = code
+    .replace(/\/\*\*?\s*@canvas\s*\{[\s\S]*?\}\s*\*\/\s*\n?/g, preserveNewlines)
+    .replace(/\/\*\*?\s*@label\s*"[^"]*"\s*\*\//g, preserveNewlines)
+    .replace(/\/\*\*?\s*@comment\s*"[^"]*"\s*\*\//g, preserveNewlines)
+    .replace(/\/\*\*?\s*@controls\s*\{[\s\S]*?\}\s*\*\//g, preserveNewlines);
+  cleanCode = cleanCode.replace(/^['"]use client['"];?\s*\n?/gm, preserveNewlines);
+  return cleanCode;
+}
+
+function readRuntimeComponentFile(path: string): string | null {
+  if (Object.prototype.hasOwnProperty.call(_runtimeComponentFiles, path)) {
+    return _runtimeComponentFiles[path];
+  }
+  return projectFS.readFile(path);
+}
+
+function resolveRelativeComponentPath(spec: string, baseDir: string): string | null {
+  const normalizedBase = baseDir.replace(/\/+$/, '');
+  const parts = normalizedBase ? normalizedBase.split('/') : [];
+  for (const seg of spec.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  const base = parts.join('/');
+  const candidates = /\.(tsx|ts|jsx|js)$/.test(base)
+    ? [base]
+    : [base, `${base}.tsx`, `${base}.ts`, `${base}.jsx`, `${base}.js`, `${base}/index.tsx`, `${base}/index.ts`];
+  for (const cand of candidates) {
+    if (readRuntimeComponentFile(cand) != null) return cand;
+  }
+  return null;
+}
+
+function compileSiblingModule(
+  siblingCode: string,
+  siblingPath: string,
+  opts: { previewMode?: boolean; extraModules?: Record<string, any> } | undefined,
+  visited: Set<string>,
+): Record<string, any> {
+  if (visited.has(siblingPath)) return {};
+  visited.add(siblingPath);
+  try {
+    let clean = stripCodeComponentMeta(siblingCode);
+    clean = transformCodeComponentImports(clean);
+
+    const namedExports: Array<{ local: string; exported: string }> = [];
+    clean = clean.replace(/export\s+async\s+function\s+([A-Za-z_$][\w$]*)/g, (_m, n) => {
+      namedExports.push({ local: n, exported: n });
+      return `async function ${n}`;
+    });
+    clean = clean.replace(/export\s+function\s+([A-Za-z_$][\w$]*)/g, (_m, n) => {
+      namedExports.push({ local: n, exported: n });
+      return `function ${n}`;
+    });
+    clean = clean.replace(/export\s+(const|let|var)\s+([A-Za-z_$][\w$]*)/g, (_m, kw, n) => {
+      namedExports.push({ local: n, exported: n });
+      return `${kw} ${n}`;
+    });
+    clean = clean.replace(/export\s+class\s+([A-Za-z_$][\w$]*)/g, (_m, n) => {
+      namedExports.push({ local: n, exported: n });
+      return `class ${n}`;
+    });
+    clean = clean.replace(/export\s+(interface|type)\b/g, '$1');
+    clean = clean.replace(/export\s*\{([^}]*)\}\s*;?/g, (_m, inner: string) => {
+      for (const item of inner.split(',')) {
+        const trimmed = item.trim();
+        if (!trimmed) continue;
+        const asMatch = trimmed.match(/^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/);
+        if (asMatch) namedExports.push({ local: asMatch[1], exported: asMatch[2] });
+        else namedExports.push({ local: trimmed, exported: trimmed });
+      }
+      return '';
+    });
+    clean = clean.replace(/export\s+default\s+/, '__exports.default = ');
+    clean = clean.replace(/\bimport\s*\(([^)]+)\)/g, '__import($1)');
+
+    const exportLines = namedExports
+      .map((e) => `if (typeof ${e.local} !== 'undefined') __exports[${JSON.stringify(e.exported)}] = ${e.local};`)
+      .join('\n');
+    const wrapped = `(function(__require, __import, React) {\nvar __exports = {};\n${clean}\n${exportLines}\nreturn __exports;\n})`;
+    const result = transform(wrapped, {
+      presets: ['react', 'typescript'],
+      filename: siblingPath,
+      plugins: opts?.previewMode ? [] : [canvasInteractionPlugin],
+    });
+    if (!result.code) return {};
+    const parentDir = siblingPath.includes('/') ? siblingPath.slice(0, siblingPath.lastIndexOf('/')) : 'components';
+    const siblingRequire = createModuleRequire(opts, parentDir, visited);
+    const factory = eval(result.code);
+    return factory(siblingRequire, (typeof window !== 'undefined' ? (window as any).__import : async () => ({})), React) || {};
+  } catch (err: any) {
+    trace.error('code-component-runtime:sibling-compile-failed', { siblingPath, error: err?.message });
+    return {};
+  } finally {
+    visited.delete(siblingPath);
+  }
+}
+
+function createModuleRequire(
+  opts: { previewMode?: boolean; extraModules?: Record<string, any> } | undefined,
+  baseDir: string,
+  visited: Set<string>,
+) {
+  const useIsCanvasRendererOverride = opts?.previewMode ? () => false : useIsCanvasRenderer;
+  const previewOverrides: Record<string, any> = opts?.previewMode ? {
+    '@/lib/useIsCanvasRenderer': { default: useIsCanvasRendererOverride, useIsCanvasRenderer: useIsCanvasRendererOverride },
+    'lib/useIsCanvasRenderer': { default: useIsCanvasRendererOverride, useIsCanvasRenderer: useIsCanvasRendererOverride },
+    '@revyme/runtime': { ...revymeRuntime, useStaticCanvas: () => false },
+  } : {};
+  const extraModules = opts?.extraModules || {};
+
+  return function __require(mod: string): any {
+    if (previewOverrides[mod]) return previewOverrides[mod];
+    if (extraModules[mod]) return extraModules[mod];
+    if (opts?.previewMode && mod === 'next-themes') return previewNextThemes;
+
+    // 1. Live CMS JSON collection imports: '@/cms/<slug>.json' (or 'cms/<slug>.json')
+    const cmsMatch = mod.match(/^(?:@\/)?cms\/([a-zA-Z0-9_-]+)\.json$/);
+    if (cmsMatch) {
+      const slug = cmsMatch[1];
+      if (Object.prototype.hasOwnProperty.call(_runtimeCmsCollections, slug)) {
+        return _runtimeCmsCollections[slug];
+      }
+      try {
+        const raw = projectFS.readFile(`cms/${slug}.json`);
+        if (raw) return JSON.parse(raw);
+      } catch { /* fall through */ }
+      return [];
+    }
+
+    // 2. Relative sibling helper/component imports inside components/ (e.g. './BadgePill')
+    if (mod.startsWith('./') || mod.startsWith('../')) {
+      const resolvedPath = resolveRelativeComponentPath(mod, baseDir);
+      if (resolvedPath) {
+        const siblingCode = readRuntimeComponentFile(resolvedPath);
+        if (siblingCode != null) {
+          return compileSiblingModule(siblingCode, resolvedPath, opts, visited);
+        }
+      }
+    }
+
+    const resolved = MODULE_MAP[mod];
+    if (resolved) return resolved;
+    const shortMod = mod.replace(/^@\//, '');
+    if (previewOverrides[shortMod]) return previewOverrides[shortMod];
+    if (extraModules[shortMod]) return extraModules[shortMod];
+    if (MODULE_MAP[shortMod]) return MODULE_MAP[shortMod];
+
+    // 3. Fallback local component import '@/components/Foo'
+    if (shortMod.startsWith('components/')) {
+      const resolvedPath = resolveRelativeComponentPath(shortMod.slice('components/'.length), 'components');
+      if (resolvedPath) {
+        const siblingCode = readRuntimeComponentFile(resolvedPath);
+        if (siblingCode != null) {
+          return compileSiblingModule(siblingCode, resolvedPath, opts, visited);
+        }
+      }
+    }
+
+    trace.error('code-component-runtime:module-not-found', { module: mod, baseDir });
+    return {};
+  };
+}
+
 export function compileCodeComponent(
   code: string,
   componentName: string = 'Component',
@@ -438,30 +780,10 @@ export function compileCodeComponent(
 
     // 1. Strip @canvas and @controls comment blocks (not needed at runtime)
     // Preserve newline count 1:1 so Babel JSX line numbers match the original file.
-    let cleanCode = code
-      .replace(/\/\*\*?\s*@canvas\s*\{[\s\S]*?\}\s*\*\/\s*\n?/g, preserveNewlines)
-      .replace(/\/\*\*?\s*@label\s*"[^"]*"\s*\*\//g, preserveNewlines)
-      .replace(/\/\*\*?\s*@comment\s*"[^"]*"\s*\*\//g, preserveNewlines)
-      .replace(/\/\*\*?\s*@controls\s*\{[\s\S]*?\}\s*\*\//g, preserveNewlines);
-
     // 2. Strip 'use client' directive while preserving newline count
-    cleanCode = cleanCode.replace(/^['"]use client['"];?\s*\n?/gm, preserveNewlines);
+    let cleanCode = stripCodeComponentMeta(code);
 
-    // 2d. Auto-inject missing framer-motion import. Master files
-    // (icon-set / component) can drift into a state where
-    // they reference `motion.svg` / `motion.div` etc. but lack the
-    // `import { motion } from 'framer-motion'` line — mostly when the
-    // edit happened through `modifyProjectFile` before its syncImports
-    // pass landed, or when an older generator emitted the prefix
-    // unconditionally. Without the import, `motion` is undefined at
-    // runtime, the IIFE throws on first access, and EVERY instance of
-    // the master renders blank with no error surfaced to the canvas.
-    // Detect-and-fill here is a thin safety net so the live preview
-    // doesn't break on legacy state — the long-term fix is the
-    // generator + syncImports pair, which is already in place.
-    // `\s*`, not `\s+`: a minified module writes `from"framer-motion"`, and
-    // missing it here injected a SECOND motion binding beside the module's own
-    // — "Identifier 'motion' has already been declared", component dead.
+    // 2d. Auto-inject missing framer-motion import.
     let prependedLines = 1; // Leading IIFE wrapper line `(function(__require, __import, React) {\n`
     if (/\bmotion\./.test(cleanCode) &&
         !/from\s*['"]framer-motion['"]/.test(cleanCode)) {
@@ -478,47 +800,9 @@ export function compileCodeComponent(
     }
 
     // 3. Convert imports to require calls for our module scope
-    // Transform: import X from 'mod' → const X = __require('mod').default || __require('mod')
-    // Transform: import { a, b } from 'mod' → const { a, b } = __require('mod')
-    // Transform: import X, { a, b } from 'mod' → combined
-    // SPECIAL: 'import React' is skipped because React is already passed as IIFE parameter
-    // An ALIASED named import (`import { jsx as _jsx } from …`) turns into a
-    // destructure below, where the rename is spelled `jsx: _jsx`. Left as
-    // `as`, the generated line is a syntax error and the whole component
-    // fails to compile — which is every published module.
-    cleanCode = cleanCode.replace(/import\s*\{([^}]+)\}\s*from/g, (_m, inner: string) =>
-      `import {${inner.replace(/([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)/g, '$1: $2')}} from`);
+    cleanCode = transformCodeComponentImports(cleanCode);
 
-    // NOTE the `\s*` throughout: a published module is MINIFIED, so it
-    // reads `import{useMemo}from"react"` with no space anywhere. Requiring
-    // whitespace left every one of those imports untouched, and an `import`
-    // inside the IIFE below is a syntax error — so no the reference builder module compiled.
-    cleanCode = cleanCode
-      .replace(/import\s*React\s*,\s*\{([^}]+)\}\s*from\s*['"]react['"]/g,
-        'const {$1} = __require("react")')
-      .replace(/import\s+React\s*from\s*['"]react['"]/g,
-        (m) => '/* React provided by runtime */' + preserveNewlines(m))
-      // …and the NAMESPACE form of the same thing. React is already in scope
-      // as the wrapper's own parameter, so binding it again is
-      // `Identifier 'React' has already been declared` and the whole module
-      // compiles to null — a published component written
-      // `import * as React from "react"` rendered as nothing at all.
-      .replace(/import\s*\*\s*as\s+React\s*from\s*['"]react['"]\s*;?/g,
-        (m) => '/* React provided by runtime */' + preserveNewlines(m))
-      // `import * as X from "…"` — the namespace form for everything else.
-      .replace(/import\s*\*\s*as\s+(\w+)\s*from\s*['"]([^'"]+)['"]/g,
-        'const $1 = __require("$2")')
-      .replace(/import\s+(\w+)\s*,\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"]/g,
-        'const $1 = __require("$3").default || __require("$3"); const {$2} = __require("$3")')
-      .replace(/import\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"]/g, 'const {$1} = __require("$2")')
-      .replace(/import\s+(\w+)\s*from\s*['"]([^'"]+)['"]/g, 'const $1 = __require("$2").default || __require("$2")')
-      // A bare side-effect import has nothing to bind; drop it while keeping line count.
-      .replace(/import\s*['"][^'"]+['"]\s*;?/g, preserveNewlines);
-
-    // A NAMED export is legal in a module and a syntax error inside the IIFE
-    // below. A publisher appends a metadata export to everything it
-    // publishes, so without this no published module compiles — and any user
-    // component with a named export failed the same way.
+    // Strip named export keywords for top-level script execution
     cleanCode = cleanCode
       .replace(/export\s+(const|let|var|function|class|async|interface|type)\b/g, '$1')
       .replace(/export\s*\{[^}]*\}\s*;?/g, preserveNewlines);
@@ -545,34 +829,7 @@ export function compileCodeComponent(
     if (!result.code) throw new Error('Babel transform returned empty code');
 
     // 6. Create the require function for module resolution
-    // In preview mode, override the "is this canvas?" hooks to return false so
-    // animations run with full effects in the code component editor's preview pane.
-    const useIsCanvasRendererOverride = opts?.previewMode ? () => false : useIsCanvasRenderer;
-    const previewOverrides: Record<string, any> = opts?.previewMode ? {
-      '@/lib/useIsCanvasRenderer': { default: useIsCanvasRendererOverride, useIsCanvasRenderer: useIsCanvasRendererOverride },
-      'lib/useIsCanvasRenderer': { default: useIsCanvasRendererOverride, useIsCanvasRenderer: useIsCanvasRendererOverride },
-      // `@revyme/runtime` is mapped above to a spread of the real package +
-      // `useStaticCanvas: () => true`. Re-spread here with `() => false` so
-      // preview-pane code components animate normally.
-      '@revyme/runtime': { ...revymeRuntime, useStaticCanvas: () => false },
-    } : {};
-
-    const extraModules = opts?.extraModules || {};
-    const __require = (mod: string) => {
-      // Check preview overrides first
-      if (previewOverrides[mod]) return previewOverrides[mod];
-      // Caller-provided modules (e.g. nested component imports for live preview)
-      if (extraModules[mod]) return extraModules[mod];
-      if (opts?.previewMode && mod === 'next-themes') return previewNextThemes;
-      const resolved = MODULE_MAP[mod];
-      if (resolved) return resolved;
-      const shortMod = mod.replace(/^@\//, '');
-      if (previewOverrides[shortMod]) return previewOverrides[shortMod];
-      if (extraModules[shortMod]) return extraModules[shortMod];
-      if (MODULE_MAP[shortMod]) return MODULE_MAP[shortMod];
-      trace.error('code-component-runtime:module-not-found', { module: mod, componentName });
-      return {};
-    };
+    const __require = createModuleRequire(opts, 'components', new Set());
 
     const __import = async (spec: string) => {
       if (MODULE_MAP[spec]) return MODULE_MAP[spec];

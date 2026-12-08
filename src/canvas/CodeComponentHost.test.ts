@@ -117,6 +117,15 @@ describe('extractCodeComponentProps', () => {
     expect(props.style).toEqual({ width: '100%' });
   });
 
+  it('forwards node.className onto props.className when present', () => {
+    const node = makeNode({
+      className: 'hero-shell glass-panel',
+      styles: { width: '100%' },
+    });
+    const props = extractCodeComponentProps(node);
+    expect(props.className).toBe('hero-shell glass-panel');
+  });
+
   it('forwards data-responsive (per-viewport prop overrides) intact', () => {
     const node = makeNode({
       attrs: { 'data-responsive': '{"768":{"speed":2}}' },

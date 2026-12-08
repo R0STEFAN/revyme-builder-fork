@@ -121,6 +121,13 @@ export interface RenderInput {
   previewRouteParams?: Record<string, string>;
 }
 
+export interface RuntimeContextInput {
+  locale?: string;
+  messages?: Record<string, any>;
+  cmsCollections?: Record<string, any[]>;
+  componentFiles?: Record<string, string>;
+}
+
 export interface PatchUpdate {
   nodeId: string;
   vpPrefix: string;
@@ -397,6 +404,10 @@ export interface SandboxApi {
     props: Record<string, any>,
     vpWidth: number,
   ): void | Promise<void>;
+  /** Push active locale, messages/{locale}.json, CMS collections, and sibling
+   *  component sources into the sandbox iframe so compiled code components
+   *  resolve useTranslations(), useLocale(), @/cms/*.json, and ./* imports. */
+  setRuntimeContext(ctx: RuntimeContextInput): void | Promise<void>;
 
   // ─── canvas-dnd overlay control ────────────────────────────────────────
   // The sandbox-side canvas-dnd library renders its own hover / selection

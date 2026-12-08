@@ -394,4 +394,45 @@ describe('code component intrinsic sizing', () => {
     }
   });
 
+  it('keeps @section true and 100%/auto fluid dimensions free of ResizeObserver px locking', async () => {
+    clearCodeComponentCache();
+    const SECTION_CODE = `'use client';
+/** @section true */
+/** @defaultWidth 100% */
+/** @defaultHeight auto */
+/** @controls {} */
+export default function FluidHero({ style }: { style?: React.CSSProperties }) {
+  return <section data-code-component-marker="yes" style={{ width: '100%', ...style }}>Hero</section>;
+}`;
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const id = 'fluid-section';
+    const container = makeContainer(root, id);
+    container.style.minHeight = '40px';
+    container.style.height = '200px';
+    let notify: (() => void) | undefined;
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) { notify = callback; }
+      observe() {}
+      disconnect() {}
+    });
+    Object.defineProperty(container, 'offsetWidth', { get: () => 1440 });
+    Object.defineProperty(container, 'offsetHeight', { get: () => 520 });
+    try {
+      mountCodeComponent(root, id, SECTION_CODE, { style: { width: '100%', height: 'auto' } }, 1440);
+      await new Promise(r => setTimeout(r, 20));
+      notify?.();
+      await new Promise(r => setTimeout(r, 20));
+      const inner = container.querySelector<HTMLElement>('[data-code-component-marker]')!;
+      expect(container.style.height).toBe('auto');
+      expect(container.style.minHeight).toBe('');
+      expect(inner.style.width).toBe('100%');
+      expect(inner.style.height).toBe('auto');
+    } finally {
+      unmountCodeComponent(id);
+      root.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
 });

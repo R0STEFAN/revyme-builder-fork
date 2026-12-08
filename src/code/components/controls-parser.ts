@@ -91,8 +91,11 @@ const CONTROLS_REGEX = /\/\*\*?\s*@controls\s*(\{[\s\S]*?\})\s*\*\//;
 // internals are a black box, so an `auto` wrapper collapses whenever the root
 // draws via absolute/100% children. These annotations tell every insert path
 // (URL paste, library drag) what size to seed the instance at.
-const DEFAULT_WIDTH_REGEX = /@defaultWidth\s+(\d+(?:\.\d+)?)/;
-const DEFAULT_HEIGHT_REGEX = /@defaultHeight\s+(\d+(?:\.\d+)?)/;
+const DEFAULT_WIDTH_REGEX = /@defaultWidth\s+(\d+(?:\.\d+)?)(?:px)?(?=\s|\*\/|$)/;
+const DEFAULT_HEIGHT_REGEX = /@defaultHeight\s+(\d+(?:\.\d+)?)(?:px)?(?=\s|\*\/|$)/;
+const FLUID_WIDTH_REGEX = /@defaultWidth\s+(100%|auto|fit-content|fill|\d+(?:\.\d+)?%|\d+(?:\.\d+)?(?:px)?)/i;
+const FLUID_HEIGHT_REGEX = /@defaultHeight\s+(100%|auto|fit-content|fill|\d+(?:\.\d+)?%|\d+(?:\.\d+)?(?:px)?)/i;
+const SECTION_ANNOTATION_REGEX = /@section\s+true\b/;
 
 /**
  * Parse @label, @comment, @controls from JSDoc comments in a Code component file.
@@ -135,6 +138,44 @@ export function hasComponentControls(code: string): boolean {
 export interface CodeComponentDefaultSize {
   width: number | null;
   height: number | null;
+}
+
+export interface CodeComponentLayoutMeta {
+  width: number | string | null;
+  height: number | string | null;
+  isSection: boolean;
+}
+
+function normalizeLayoutDim(raw: string | undefined): number | string | null {
+  if (!raw) return null;
+  const v = raw.trim().toLowerCase();
+  if (v === 'fill') return '100%';
+  if (v === '100%' || v === 'auto' || v === 'fit-content' || v.endsWith('%')) return v;
+  const num = parseFloat(v);
+  return Number.isFinite(num) ? num : null;
+}
+
+/**
+ * Return true when a code component declares `/** @section true *\/`.
+ */
+export function isSectionCodeComponent(code: string): boolean {
+  return SECTION_ANNOTATION_REGEX.test(code);
+}
+
+/**
+ * Parse fluid or fixed `@defaultWidth` / `@defaultHeight` and `@section true`
+ * layout metadata from a code component's JSDoc annotations.
+ */
+export function parseCodeComponentLayoutMeta(code: string): CodeComponentLayoutMeta {
+  const w = code.match(FLUID_WIDTH_REGEX);
+  const h = code.match(FLUID_HEIGHT_REGEX);
+  const out: CodeComponentLayoutMeta = {
+    width: normalizeLayoutDim(w?.[1]),
+    height: normalizeLayoutDim(h?.[1]),
+    isSection: isSectionCodeComponent(code),
+  };
+  trace.fn('controls-parser:layout-meta', out);
+  return out;
 }
 
 /**

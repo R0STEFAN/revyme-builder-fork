@@ -61,6 +61,9 @@ export function extractCodeComponentProps(node: CanvasNode): Record<string, any>
       props[key] = coerceValue(value);
     }
   }
+  if (node.className) {
+    props.className = node.className;
+  }
   if (node.componentProps) {
     for (const [key, value] of Object.entries(node.componentProps)) {
       props[key] = coerceValue(value);

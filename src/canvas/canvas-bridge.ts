@@ -8,7 +8,7 @@
 
 import { trace } from '@/shared/debug-trace';
 import type { CaptureSetupState } from '@/canvas-sandbox/sandbox/visual-settle';
-import type { ViewportSummaryItem } from '@/canvas-sandbox/sandbox-api';
+import type { ViewportSummaryItem, RuntimeContextInput } from '@/canvas-sandbox/sandbox-api';
 import type { CodeComponentSourceLoc } from './code-component-runtime';
 
 // ─── Bridge Interface ──────────────────────────────────────────────────────
@@ -147,6 +147,9 @@ export interface CanvasBridge {
   /** Mirror the editor's colour mode onto the sandbox document, so the
    *  token lift inside it picks the right block (canvas-theme.ts). */
   setThemeMode?(mode: 'light' | 'dark'): void;
+  /** Push runtime locale, messages dictionary, CMS collections, and sibling
+   *  component sources into the sandbox iframe for Code Components. */
+  setRuntimeContext?(ctx: RuntimeContextInput): void;
 
   /** Remove a CSS rule from the canvas style element by selector. */
   removeCSS(selector: string): void;
@@ -214,6 +217,7 @@ class NullBridge implements CanvasBridge {
   setLiveSelectorCSS(): void {}
   getIframeDocument(): Document | null { return null; }
   loadFontInIframe(): void {}
+  setRuntimeContext(): void {}
 }
 
 // ─── Singleton ─────────────────────────────────────────────────────────────

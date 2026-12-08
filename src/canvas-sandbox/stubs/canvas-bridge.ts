@@ -20,6 +20,7 @@ const noopBridge = {
   getIframeOffset: () => ({ x: 0, y: 0 }),
   getIframeDocument: () => null,
   loadFontInIframe: () => {},
+  setRuntimeContext: () => {},
 };
 
 export function getCanvasBridge() { return noopBridge; }

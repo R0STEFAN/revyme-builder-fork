@@ -24,7 +24,7 @@ import { parseJSXToNodes } from '@/code/parsing/parser';
 import { isValidCustomPseudoSuffix } from '@/code/parsing/pseudo-parser';
 import { cmsItemVarForPath } from './checks/cms-safe-text';
 import { parseComponentCursorCalls } from '@/code/parsing/cursor-parser';
-import { parseCodeComponentDefaultSize, parseComponentControlsMeta, hasComponentControls, CONTROL_TYPES } from '@/code/components/controls-parser';
+import { parseCodeComponentLayoutMeta, parseComponentControlsMeta, hasComponentControls, CONTROL_TYPES } from '@/code/components/controls-parser';
 import { validateGeneratedCode } from '@/code/mutation/mutation-queue';
 import { traverse, TRANSPARENT_TAGS, jsxTagName, jsxAttrs, stringAttr, hasAttr, needsDataId, isAllowedTextExpression, isCodeComponentSource, booleanPropNames } from './checks/shared';
 import type { FileKind, OracleViolation } from './checks/shared';
@@ -94,7 +94,7 @@ const IMPORT_ALLOWLIST = [
   // CMS collection data — builder-written index/detail pages import it
   // (`import blogPosts from '@/cms/blog.json'`); existence is verified by the
   // gate (CMS_IMPORT_MISSING), same split as @/components.
-  /^@\/cms\/[a-z0-9-]+\.json$/,
+  /^@\/cms\/[a-z0-9_-]+\.json$/,
   // The generated Page-Effects controller: the editor writes `import { PageTransitions } from
   // './page-transitions'` into a route-group LayoutClient (a sibling module it also generates).
   /^\.\/page-transitions$/,
@@ -104,10 +104,17 @@ const IMPORT_ALLOWLIST = [
   /^@\/lib\/image-utils$/,
 ];
 
+/** Extra imports allowed inside Code Components (`kind === 'code-component'`). */
+const CODE_COMPONENT_IMPORT_ALLOWLIST = [
+  /^clsx$/,
+  /^lucide-react$/,
+  /^\.\/(?!.*\.(?:css|scss|sass|less)$)/i,
+];
+
 /** Comment blocks that are FEATURE ANNOTATIONS, not prose — always allowed.
  *  @propMeta + @pageVariables are the page-variables feature's blocks (live
  *  prime-rule find 2026-06-10: a builder-written page bounced NO_COMMENTS). */
-const ANNOTATION_RE = /@name|@controls|@label|@comment|@canvas|@propMeta|@templateProps|@pageVariables|@cmsPage|@useResponsiveText|@responsiveList-(begin|end)/;
+const ANNOTATION_RE = /@name|@controls|@label|@comment|@section|@defaultWidth|@defaultHeight|@canvas|@propMeta|@templateProps|@pageVariables|@cmsPage|@useResponsiveText|@responsiveList-(begin|end)/;
 
 /** A page may carry the builder's exact, JSON-backed ruler metadata. */
 function isRulerGuidesAnnotation(raw: string): boolean {
@@ -333,8 +340,8 @@ export function checkFile(
   // it). Every insert path (URL paste, library drag) seeds instances at exactly
   // this size, and the Size panel greys out `auto` for them.
   if (isCodeComponent) {
-    const declaredSize = parseCodeComponentDefaultSize(code);
-    if (declaredSize.width == null || declaredSize.height == null) {
+    const declaredSize = parseCodeComponentLayoutMeta(code);
+    if (!declaredSize.isSection && (declaredSize.width == null || declaredSize.height == null)) {
       const missing = [
         ...(declaredSize.width == null ? ['@defaultWidth'] : []),
         ...(declaredSize.height == null ? ['@defaultHeight'] : []),
@@ -343,7 +350,7 @@ export function checkFile(
         code: 'CODE_COMPONENT_MISSING_DEFAULT_SIZE',
         tier: 2,
         line: 1,
-        message: `Code component is missing ${missing}. Every code component must declare the px size instances are inserted at on the canvas — add JSDoc annotations before the imports, e.g. /** @defaultWidth 600 */ and /** @defaultHeight 400 */ (bare numbers = px, match the size the component is designed to look best at). Code components are fixed-size on the canvas: instances always carry explicit width/height and never auto-size.`,
+        message: `Code component is missing ${missing}. Every code component must declare the px size instances are inserted at on the canvas — add JSDoc annotations before the imports, e.g. /** @defaultWidth 600 */ and /** @defaultHeight 400 */ (bare numbers = px, match the size the component is designed to look best at), or fluid /** @defaultWidth 100% */ and /** @defaultHeight auto */ with /** @section true */.`,
       });
     }
   }
@@ -565,7 +572,10 @@ export function checkFile(
         });
         return;
       }
-      if (!IMPORT_ALLOWLIST.some((re) => re.test(src))) {
+      const allowed =
+        IMPORT_ALLOWLIST.some((re) => re.test(src)) ||
+        (isCodeComponent && CODE_COMPONENT_IMPORT_ALLOWLIST.some((re) => re.test(src)));
+      if (!allowed) {
         v.push({
           code: 'FORBIDDEN_IMPORT', tier: 2, line: path.node.loc?.start.line,
           message: `Cannot import "${src}" — it does not resolve in this builder. Allowed imports: react, react-dom, framer-motion, next/*, next-themes, @revyme/runtime, @/components/*, @/icons/*, @/overrides/*, and marketplace share bundles (https://assets.revyme.app/components|vectors/<name>@<hash>.js — discover free ones via the marketplace browse tool). CSS imports are forbidden: all styling is inline style objects (that is what the properties panel edits).`,

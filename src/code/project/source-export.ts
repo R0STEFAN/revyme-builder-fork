@@ -1248,8 +1248,7 @@ export function ensureSeoAndAiDiscoveryFiles(
         } else {
           for (const col of allCollectionSlugs) {
             if (
-              serverCode.includes(`apiCollections['${col}']`) ||
-              serverCode.includes(`apiCollections["${col}"]`) ||
+              referencesApiCollection(serverCode, col) ||
               serverCode.includes(`getApiCollection('${col}')`) ||
               serverCode.includes(`getApiCollection("${col}")`) ||
               serverCode.includes(`static params for ${col}:`)
@@ -1296,8 +1295,7 @@ export function ensureSeoAndAiDiscoveryFiles(
         for (const col of allCollectionSlugs) {
           if (
             clientCode.includes(`cms/${col}.json`) ||
-            clientCode.includes(`apiCollections['${col}']`) ||
-            clientCode.includes(`apiCollections["${col}"]`)
+            referencesApiCollection(clientCode, col)
           ) {
             matchedCol = col;
             break;
@@ -2219,7 +2217,11 @@ export async function buildSourceExport(input: Record<string, string>, opts: Sou
     files[path] = content;
   }
   const slug = exportSlug(opts.name);
-  if (!localized['package.json']) files['package.json'] = buildPackageJson(slug, opts.runtimeRange, opts.now ?? new Date());
+  if (!localized['package.json']) files['package.json'] = buildPackageJson(slug, opts.runtimeRange, opts.now ?? new Date(), files);
+  const detectedDeps = detectExportDependencies(files);
+  if (detectedDeps.usesTailwind && !files['postcss.config.mjs'] && !files['postcss.config.js'] && !files['postcss.config.cjs']) {
+    files['postcss.config.mjs'] = `export default {\n  plugins: {\n    '@tailwindcss/postcss': {},\n  },\n};\n`;
+  }
   const existingNextConfig = localized['next.config.mjs'] ?? localized['next.config.js'];
   const isScaffoldNextConfig =
     typeof existingNextConfig === 'string' && existingNextConfig.includes('Builder-generated code is runtime-correct');
@@ -2243,7 +2245,82 @@ export async function buildSourceExport(input: Record<string, string>, opts: Sou
 
 // ─── Scaffold (mirrors backend/src/services/export-project.ts) ──────────────
 
-export function buildPackageJson(name: string, runtimeRange: string, now: Date): string {
+function referencesApiCollection(code: string, col: string): boolean {
+  if (!code) return false;
+  const escaped = escapeRegExp(col);
+  return (
+    code.includes(`apiCollections['${col}']`) ||
+    code.includes(`apiCollections["${col}"]`) ||
+    code.includes(`apiCollections?.['${col}']`) ||
+    code.includes(`apiCollections?.["${col}"]`) ||
+    new RegExp(`\\bapiCollections\\??\\.${escaped}\\b`).test(code) ||
+    code.includes(`cmsDatasets['${col}']`) ||
+    code.includes(`cmsDatasets["${col}"]`) ||
+    code.includes(`cmsDatasets?.['${col}']`) ||
+    code.includes(`cmsDatasets?.["${col}"]`) ||
+    new RegExp(`<([A-Z][A-Za-z0-9]*)[^>]*\\b\\w+=\\{[^}]*apiCollections\\??\\[['"]${escaped}['"]\\][^}]*\\}`).test(code)
+  );
+}
+
+const EMBLA_VERSION_MAP: Record<string, string> = {
+  'embla-carousel-wheel-gestures': '^8.1.0',
+};
+
+function detectExportDependencies(projectFiles?: Record<string, string>): {
+  dependencies: Record<string, string>;
+  devDependencies: Record<string, string>;
+  usesTailwind: boolean;
+} {
+  const dependencies: Record<string, string> = {};
+  const devDependencies: Record<string, string> = {};
+  let usesTailwind = false;
+  if (!projectFiles) return { dependencies, devDependencies, usesTailwind };
+
+  for (const [path, content] of Object.entries(projectFiles)) {
+    if (!content) continue;
+    const isCode = /\.(tsx|ts|jsx|js|mjs|cjs)$/.test(path);
+    const isCss = /\.css$/.test(path);
+    if (!isCode && !isCss) continue;
+
+    if (isCode) {
+      if (/(?:from|import)\s+['"]clsx['"]|require\(\s*['"]clsx['"]\s*\)/.test(content)) {
+        dependencies['clsx'] = '^2.1.1';
+      }
+      if (/(?:from|import)\s+['"]lucide-react['"]|require\(\s*['"]lucide-react['"]\s*\)/.test(content)) {
+        dependencies['lucide-react'] = '^0.500.0';
+      }
+      const emblaMatches = content.matchAll(/(?:from|import)\s+['"](embla-carousel(?:-[a-z0-9-]+)?)['"]|require\(\s*['"](embla-carousel(?:-[a-z0-9-]+)?)['"]\s*\)/g);
+      for (const m of emblaMatches) {
+        const pkg = m[1] || m[2];
+        if (pkg) {
+          dependencies[pkg] = EMBLA_VERSION_MAP[pkg] ?? '^8.6.0';
+        }
+      }
+      if (/(?:from|import)\s+['"]tailwindcss(?:\/[^'"]*)?['"]/.test(content)) {
+        usesTailwind = true;
+      }
+    }
+
+    if (isCss && /@import\s+['"]tailwindcss['"]|@tailwind\b|@theme\b/.test(content)) {
+      usesTailwind = true;
+    }
+  }
+
+  if (usesTailwind) {
+    devDependencies['tailwindcss'] = '^4.2.2';
+    devDependencies['@tailwindcss/postcss'] = '^4.2.2';
+  }
+
+  return { dependencies, devDependencies, usesTailwind };
+}
+
+export function buildPackageJson(
+  name: string,
+  runtimeRange: string,
+  now: Date,
+  projectFiles?: Record<string, string>,
+): string {
+  const detected = detectExportDependencies(projectFiles);
   return JSON.stringify({
     name,
     version: '0.1.0',
@@ -2270,6 +2347,7 @@ export function buildPackageJson(name: string, runtimeRange: string, now: Date):
       'perfect-freehand': '^1.2',
       // The generated Smooth Scroll controller imports Lenis.
       lenis: '^1.3.26',
+      ...detected.dependencies,
     },
     devDependencies: {
       typescript: '^5',
@@ -2277,6 +2355,7 @@ export function buildPackageJson(name: string, runtimeRange: string, now: Date):
       '@types/react-dom': '^19',
       '@types/node': '^20',
       sharp: '^0.35.5',
+      ...detected.devDependencies,
     },
     revyme: {
       exportedAt: now.toISOString(),

@@ -15,7 +15,7 @@
 
 import * as Comlink from 'comlink';
 import type { CanvasBridge } from '@/canvas/canvas-bridge';
-import type { SandboxApi, RenderInput, PatchUpdate, TextEditCommand, CaptureSetupState, ViewportSummaryItem, CodeComponentSourceLoc } from './sandbox-api';
+import type { SandboxApi, RenderInput, PatchUpdate, TextEditCommand, CaptureSetupState, ViewportSummaryItem, CodeComponentSourceLoc, RuntimeContextInput } from './sandbox-api';
 import type { TextEditFitResult, SandboxEvent, TextEditSnapshot } from './protocol';
 import { isSandboxEvent, serializeNodeMap } from './protocol';
 import type { ViewportConfig } from '@/shared/types';
@@ -565,6 +565,10 @@ export class PostMessageBridge implements CanvasBridge {
 
   updateCodeComponentProps(nodeId: string, props: Record<string, any>, vpWidth: number): void {
     this.remote?.updateCodeComponentProps(nodeId, props, vpWidth);
+  }
+
+  setRuntimeContext(ctx: RuntimeContextInput): void {
+    this.remote?.setRuntimeContext(ctx);
   }
 
   // ─── canvas-dnd overlay control ────────────────────────────────────────

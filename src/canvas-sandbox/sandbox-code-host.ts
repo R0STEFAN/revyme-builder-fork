@@ -23,6 +23,7 @@ import { trace } from '@/shared/debug-trace';
 import { coerceScalar } from '@/code/values/value-eval';
 import { elementSvgScope } from '@/shared/svg-id-scope';
 import { isFitSize } from '@/shared/constants';
+import { parseCodeComponentLayoutMeta } from '@/code/components/controls-parser';
 
 /**
  * Build the inner React element for a mounted code component, threading any
@@ -101,9 +102,38 @@ export function disableCanvasAnimations(code: string): boolean {
 function hasUserDim(style: any, axis: 'width' | 'height'): boolean {
   if (!style || typeof style !== 'object') return false;
   const v = style[axis];
-  // Intrinsic dimensions must remain content-driven. Feeding the measured
-  // wrapper size back as pixels creates a ResizeObserver growth loop.
-  return v != null && v !== '' && !isFitSize(String(v));
+  if (v == null || v === '') return false;
+  const s = String(v).trim();
+  // Intrinsic dimensions and percentage/viewport units must remain fluid.
+  // Feeding the measured wrapper size back as pixels creates a ResizeObserver
+  // growth loop or freezes responsive 100% widths.
+  return !isFitSize(s) && !s.endsWith('%') && !s.endsWith('vw') && !s.endsWith('vh');
+}
+
+function isFluidHeightCode(code: string): boolean {
+  if (isCdnUrl(code)) return false;
+  const meta = parseCodeComponentLayoutMeta(code);
+  return meta.isSection || meta.height === 'auto' || meta.height === 'fit-content';
+}
+
+function applyFluidWrapperSizing(
+  container: HTMLElement,
+  code: string,
+  style: any,
+  hasExplicitHeight: boolean,
+): void {
+  const rawH = style && typeof style === 'object' ? String(style.height ?? '').trim() : '';
+  const fluidStyleHeight = rawH === 'auto' || rawH === 'fit-content';
+  if (!hasExplicitHeight && (fluidStyleHeight || isFluidHeightCode(code))) {
+    if (rawH === 'fit-content') {
+      container.style.height = 'fit-content';
+    } else if (container.style.height && /^\d+(?:\.\d+)?px$/.test(container.style.height)) {
+      container.style.height = 'auto';
+    }
+    if (!style?.minHeight && container.style.minHeight === '40px') {
+      container.style.minHeight = '';
+    }
+  }
 }
 
 // ─── In-iframe CDN component cache ─────────────────────────────────────────
@@ -472,6 +502,7 @@ export function mountCodeComponent(
         width: hasUserDim(coercedProps.style, 'width'),
         height: hasUserDim(coercedProps.style, 'height'),
       };
+      applyFluidWrapperSizing(container, code, coercedProps.style, existing.hasUserDims.height);
       const inner = makeInner(existing.Component, coercedProps, containerVpWidth, preview);
       // CDN imports + vector sets: suppress framer-motion animations on the
       // canvas. Resize / variant-switch should be instant here; the
@@ -523,6 +554,11 @@ export function mountCodeComponent(
       const root = createRoot(container, { identifierPrefix: elementSvgScope(container) });
       const coercedProps = coerceProps(cProps);
 
+      const hasUserDims = {
+        width: hasUserDim(coercedProps.style, 'width'),
+        height: hasUserDim(coercedProps.style, 'height'),
+      };
+      applyFluidWrapperSizing(container, code, coercedProps.style, hasUserDims.height);
       const inner = makeInner(Component, coercedProps, containerVpWidth, preview);
       // CDN imports + vector sets → wrap in MotionConfig with disabled
       // transitions so layout-FLIP / variant transitions / animate=…
@@ -539,10 +575,7 @@ export function mountCodeComponent(
         codeHash: code, preview, propsHash,
         resizeObserver: null,
         lastRenderedSize: { w: container.offsetWidth, h: container.offsetHeight },
-        hasUserDims: {
-          width: hasUserDim(coercedProps.style, 'width'),
-          height: hasUserDim(coercedProps.style, 'height'),
-        },
+        hasUserDims,
       };
 
       // Live-resize: watch the container so width/height changes during a
@@ -622,6 +655,24 @@ export function unmountCodeComponent(nodeId: string): void {
     entry.resizeObserver?.disconnect();
     try { entry.root.unmount(); } catch { /* ignore */ }
     mounted.delete(containerNodeId);
+  }
+}
+
+/**
+ * Re-render (and re-compile when needed) all mounted code components after
+ * runtime context (locale, messages, CMS collections, sibling files) changes.
+ */
+export function refreshMountedCodeComponents(): void {
+  for (const entry of mounted.values()) {
+    if (!isCdnUrl(entry.codeHash)) {
+      const recompiled = compileCodeComponent(entry.codeHash, entry.nodeId, { previewMode: entry.preview });
+      if (recompiled) entry.Component = recompiled;
+    }
+    const inner = makeInner(entry.Component, entry.props, entry.vpWidth, entry.preview);
+    const wrapped = disableCanvasAnimations(entry.codeHash) && !entry.preview
+      ? React.createElement(MotionConfig, { transition: NO_ANIMATION_TRANSITION }, inner)
+      : inner;
+    entry.root.render(wrapped);
   }
 }
 
