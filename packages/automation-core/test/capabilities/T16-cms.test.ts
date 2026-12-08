@@ -181,6 +181,25 @@ describe('T16: Local CMS, schema/items/lists/detail pages', () => {
       expect(changesByPath.get(detailClient)).toBeNull();
       expect(changesByPath.get(detailClient.replace(/\.client\.tsx$/, '.tsx'))).toBeNull();
     });
+
+    it('preserves camelCase and distinct field IDs when first text field is not named title', async () => {
+      const snap = createMockSnapshot({});
+      const res = await cmsSchemaCreateOperation.execute(
+        snap,
+        {
+          name: 'Process Steps',
+          slug: 'process',
+          fields: [
+            { name: 'step', type: 'text', required: true },
+            { name: 'title', type: 'text', required: true },
+            { name: 'yearLocation', type: 'text' },
+            { name: 'Hero Image', type: 'image' },
+          ],
+        },
+        mockContext,
+      );
+      expect(res.schema.fields.map((f) => f.id)).toEqual(['step', 'title', 'yearLocation', 'heroImage']);
+    });
   });
 
   describe('2. CMS Items CRUD, Normalization, & Translations', () => {

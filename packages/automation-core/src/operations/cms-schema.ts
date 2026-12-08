@@ -88,6 +88,28 @@ export const cmsSchemaGetOperation: Operation<
   },
 };
 
+/** Derive a collision-free JS-identifier field ID, preserving camelCase field names while defaulting prose labels via camelCase slugify. */
+function deriveFieldId(rawName: string, explicitId: string | undefined, seenIds: Set<string>): string {
+  const trimmedName = rawName.trim();
+  let base: string;
+  if (explicitId && explicitId.trim().length > 0) {
+    base = explicitId.trim();
+  } else if (/^[a-z_$][A-Za-z0-9_$]*$/.test(trimmedName)) {
+    base = trimmedName;
+  } else {
+    const camel = slugify(trimmedName).replace(/-+([a-z0-9])/g, (_, c: string) => c.toUpperCase());
+    base = !camel ? 'field' : /^[0-9]/.test(camel) ? `field${camel}` : camel;
+  }
+  let id = base;
+  let n = 2;
+  while (seenIds.has(id)) {
+    id = `${base}${n}`;
+    n++;
+  }
+  seenIds.add(id);
+  return id;
+}
+
 // 3. cms.schema.create
 export const cmsSchemaCreateOperation: Operation<
   {
@@ -141,9 +163,10 @@ export const cmsSchemaCreateOperation: Operation<
       counter++;
     }
 
+    const seenFieldIds = new Set<string>();
     const fields: FieldDefinition[] = input.fields && input.fields.length > 0
-      ? input.fields.map((f, idx) => ({
-          id: f.id || (idx === 0 && f.type === 'text' ? 'title' : slugify(f.name).replace(/-/g, '')),
+      ? input.fields.map((f) => ({
+          id: deriveFieldId(f.name, f.id, seenFieldIds),
           name: f.name,
           type: f.type,
           required: f.required,
