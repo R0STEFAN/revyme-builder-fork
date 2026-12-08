@@ -4,7 +4,9 @@ import type { Operation, FileChange, Snapshot, OperationContext, Issue } from '.
 import { defaultRegistry } from '../registry';
 import { parseJSXToNodes, type CanvasNode } from '@/code/parsing/parser';
 import { addNodeInCode, updateNodeInCode, removeNodeInCode, type AddNodeDef } from '@/code/generation/generator-crud';
-import { ensureNamedImport } from '@/code/generation/generator-utils';
+import { ensureNamedImport, findTagClose } from '@/code/generation/generator-utils';
+import { parseCssClassRules } from '@/code/parsing/css-rules-parser';
+import { updateClassRuleInCode } from '@/code/generation/class-style-gen';
 import { SVG_SHAPE_TAGS, VIEWPORT_GAP } from '@/shared/constants';
 import type { ViewportConfig } from '@/shared/types';
 import { trace } from '@/shared/debug-trace';
@@ -519,6 +521,8 @@ export const fragmentsInsertInputSchema = z.object({
   targetId: z.string().min(1).optional().describe('Reference node data-id for relative placement (used with "where").'),
   where: z.enum(['before', 'after', 'prepend', 'append', 'inside']).optional().describe('Placement relative to targetId (or inside parentId): "before" / "after" sibling of targetId, or "prepend" / "append" / "inside" container.'),
   fragment: z.string().min(1).describe('JSX fragment string containing HTML tags and/or Design Components. Standard CSS units (px, rem, em, %, clamp()) and native lists (ul/ol/li) are supported and auto-healed on ingestion. A `responsive={{ tablet: {…}, mobile: {…} }}` attribute on any element writes per-breakpoint style overrides (keys: viewport id/label, md/sm, or a pixel width).'),
+  css: z.string().optional().describe('Optional unlayered CSS class rules or keyframes to merge cleanly into app/globals.css (default) or the target page <style> block.'),
+  cssTarget: z.enum(['globals', 'page']).optional().describe('Destination for optional css payload: "globals" (app/globals.css, default) or "page" (page <style> block).'),
   insertIndex: z.number().int().nonnegative().optional().describe('Zero-based child index to insert at (appends at end if omitted)'),
 });
 
@@ -708,6 +712,22 @@ export const fragmentsInsertOperation: Operation<
       targetCode = ensureStandardViewportsInCode(targetCode, false);
     }
 
+    if (input.css && input.css.trim()) {
+      const cssDest = input.cssTarget ?? 'globals';
+      if (cssDest === 'page') {
+        targetCode = mergeCssIntoPageCode(targetCode, input.css);
+      } else {
+        const nextGlobals = mergeUnlayeredCssIntoTarget(globalsCSS, input.css);
+        if (nextGlobals !== globalsCSS) {
+          changes.push({
+            path: 'app/globals.css',
+            beforeHash: null,
+            content: nextGlobals,
+          });
+        }
+      }
+    }
+
     changes.unshift({
       path,
       beforeHash: null,
@@ -736,6 +756,8 @@ export const fragmentsReplaceInputSchema = z.object({
   filePath: z.string().optional().describe('Alias for targetFile'),
   targetId: z.string().min(1).describe('Existing node data-id to atomically replace in place'),
   fragment: z.string().min(1).describe('Replacement JSX fragment string (HTML tags and/or Design Components). Auto-healed on ingestion.'),
+  css: z.string().optional().describe('Optional unlayered CSS class rules or keyframes to merge cleanly into app/globals.css (default) or the target page <style> block.'),
+  cssTarget: z.enum(['globals', 'page']).optional().describe('Destination for optional css payload: "globals" (app/globals.css, default) or "page" (page <style> block).'),
 });
 
 export const fragmentsReplaceOperation: Operation<
@@ -780,6 +802,8 @@ export const fragmentsReplaceOperation: Operation<
         targetId: input.targetId,
         where: 'before',
         fragment: input.fragment,
+        ...(input.css !== undefined ? { css: input.css } : {}),
+        ...(input.cssTarget !== undefined ? { cssTarget: input.cssTarget } : {}),
       },
       context
     );
@@ -807,3 +831,87 @@ export const fragmentsReplaceOperation: Operation<
 
 defaultRegistry.register(fragmentsReplaceOperation);
 defaultRegistry.registerAlias('fragment.replace', 'fragments.replace');
+
+const PAGE_STYLE_BLOCK_REGEX = /(<style\b[^>]*>\s*\{[`'])([\s\S]*?)([`']\}\s*<\/style>)/s;
+
+function stripEmptyAtBlocks(css: string): string {
+  let current = css;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    current = current.replace(/@(?:media|layer)\b[^{;]*\{([^{}]*)\}/gi, (full, inner: string) => {
+      if (inner.replace(/\/\*[\s\S]*?\*\//g, '').trim() === '') {
+        changed = true;
+        return '';
+      }
+      return full;
+    });
+  }
+  return current;
+}
+
+function mergeUnlayeredCssIntoTarget(existingCss: string, incomingCss: string): string {
+  const parsedRules = parseCssClassRules(incomingCss, '__fragment__', 'globals');
+  let nextCss = existingCss;
+
+  for (const rule of parsedRules) {
+    const cleanStyles: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rule.styles)) {
+      cleanStyles[k] = v.replace(/\s*!important\s*$/i, '').trim();
+    }
+    nextCss = updateClassRuleInCode(nextCss, rule.selector, cleanStyles, {
+      ...(rule.mediaMaxWidth !== undefined ? { mediaMaxWidth: rule.mediaMaxWidth } : {}),
+    });
+  }
+
+  // Extract any non-class CSS (e.g., @keyframes, :root, element rules) cleanly.
+  let remainder = incomingCss;
+  const byEndDesc = [...parsedRules].sort((a, b) => b.range.start - a.range.start);
+  for (const rule of byEndDesc) {
+    remainder = remainder.slice(0, rule.range.start) + remainder.slice(rule.range.end);
+  }
+  remainder = stripEmptyAtBlocks(remainder);
+
+  if (remainder.replace(/\/\*[\s\S]*?\*\//g, '').trim().length > 0) {
+    const trimmedRemainder = remainder.trim().replace(/\s*!important\b/gi, '');
+    if (trimmedRemainder && !nextCss.includes(trimmedRemainder)) {
+      nextCss = nextCss.trim().length > 0
+        ? `${nextCss.replace(/\s+$/, '')}\n\n${trimmedRemainder}\n`
+        : `${trimmedRemainder}\n`;
+    }
+  }
+
+  return nextCss;
+}
+
+function mergeCssIntoPageCode(pageCode: string, incomingCss: string): string {
+  const match = PAGE_STYLE_BLOCK_REGEX.exec(pageCode);
+  if (match) {
+    const [fullMatch, prefix, existingCSS, suffix] = match;
+    const nextCSS = mergeUnlayeredCssIntoTarget(existingCSS, incomingCss);
+    if (nextCSS === existingCSS) return pageCode;
+    return (
+      pageCode.slice(0, match.index) +
+      prefix +
+      nextCSS +
+      suffix +
+      pageCode.slice(match.index + fullMatch.length)
+    );
+  }
+
+  const nextCSS = mergeUnlayeredCssIntoTarget('', incomingCss);
+  if (!nextCSS.trim()) return pageCode;
+
+  const retIdx = pageCode.search(/\breturn\s*[(<]/);
+  const idIdx = pageCode.indexOf('data-id="', retIdx === -1 ? 0 : retIdx);
+  if (idIdx !== -1) {
+    const gt = findTagClose(pageCode, idIdx);
+    if (gt !== -1 && pageCode[gt - 1] !== '/') {
+      return pageCode.slice(0, gt + 1) + `\n  <style>{\`\n${nextCSS}\`}</style>` + pageCode.slice(gt + 1);
+    }
+  }
+  const rootCloseMatch = pageCode.match(/\}\}>\s*\n/);
+  if (!rootCloseMatch || rootCloseMatch.index === undefined) return pageCode;
+  const insertIdx = rootCloseMatch.index + rootCloseMatch[0].length;
+  return pageCode.slice(0, insertIdx) + `  <style>{\`\n${nextCSS}\`}</style>\n` + pageCode.slice(insertIdx);
+}

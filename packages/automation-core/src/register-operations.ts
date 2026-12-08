@@ -5,6 +5,8 @@ export * from './operations/metadata';
 export * from './operations/nodes';
 export * from './operations/layout';
 export * from './operations/styles';
+export * from './operations/classes';
+export * from './operations/css-rules';
 export * from './operations/text';
 export * from './operations/viewports';
 export * from './operations/tokens';
