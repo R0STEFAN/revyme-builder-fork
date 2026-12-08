@@ -1185,5 +1185,33 @@ export default function HomePage() {
       expect(list.redirects.map((r) => r.id)).toEqual([idC, idA, idB]);
       expect(list.redirects.map((r) => r.from)).toEqual(['/c', '/a', '/b']);
     });
+
+    it('creates fluid @section code components accepting 100% / auto default dimensions', async () => {
+      const snap = createMockSnapshot({});
+      const res = await codeComponentsCreateOperation.execute(
+        snap,
+        {
+          name: 'HeroFluidSection',
+          defaultWidth: '100%',
+          defaultHeight: 'auto',
+          isSection: true,
+          code: `
+            /** @controls { "title": { "type": "text", "label": "Title", "default": "Studio" } } */
+            import React from 'react';
+            import { withResponsiveProps } from '@revyme/runtime';
+            function HeroFluidSection(props: { title?: string; style?: React.CSSProperties }) {
+              return <section data-id="root" style={{ width: '100%', ...props.style }}><h1>{props.title ?? 'Studio'}</h1></section>;
+            }
+            export default withResponsiveProps(HeroFluidSection);
+          `,
+        },
+        context,
+      );
+      expect(res.path).toBe('components/HeroFluidSection.tsx');
+      const created = res.changes.find((c) => c.path === 'components/HeroFluidSection.tsx')?.content || '';
+      expect(created).toContain('@section true');
+      expect(created).toContain('@defaultWidth 100%');
+      expect(created).toContain('@defaultHeight auto');
+    });
   });
 });

@@ -78,11 +78,14 @@ export function syncCodeSnapshotToProjectFS(snapshot?: Snapshot): {
 
 // ─── 1. codeComponents.create ─────────────────────────────────────────────────
 
+const FLUID_DIM_RE = /^(?:\d+(?:\.\d+)?(?:px|%)?|100%|auto|fit-content|fill)$/i;
+
 export const codeComponentsCreateInputSchema = z.object({
   name: z.string().regex(/^[A-Z][A-Za-z0-9]*$/, 'Component name must be PascalCase'),
   code: z.string().min(1),
-  defaultWidth: z.number().positive().optional(),
-  defaultHeight: z.number().positive().optional(),
+  defaultWidth: z.union([z.number().positive(), z.string().regex(FLUID_DIM_RE, 'Expected px number or 100%/auto/fit-content/fill')]).optional(),
+  defaultHeight: z.union([z.number().positive(), z.string().regex(FLUID_DIM_RE, 'Expected px number or 100%/auto/fit-content/fill')]).optional(),
+  isSection: z.boolean().optional(),
 });
 
 export type CodeComponentsCreateInput = z.infer<typeof codeComponentsCreateInputSchema>;
@@ -116,12 +119,15 @@ export const codeComponentsCreateOperation: Operation<
       finalCode = `'use client';\n` + finalCode;
     }
 
-    // Ensure default dimensions if not present, placed AFTER 'use client' directive
+    // Ensure default dimensions / @section marker if not present, placed AFTER 'use client' directive
     const dimensionComments: string[] = [];
-    if (!/@defaultWidth\b/.test(finalCode) && input.defaultWidth) {
+    if (!/@section\b/.test(finalCode) && input.isSection) {
+      dimensionComments.push('/** @section true */');
+    }
+    if (!/@defaultWidth\b/.test(finalCode) && input.defaultWidth !== undefined) {
       dimensionComments.push(`/** @defaultWidth ${input.defaultWidth} */`);
     }
-    if (!/@defaultHeight\b/.test(finalCode) && input.defaultHeight) {
+    if (!/@defaultHeight\b/.test(finalCode) && input.defaultHeight !== undefined) {
       dimensionComments.push(`/** @defaultHeight ${input.defaultHeight} */`);
     }
 
