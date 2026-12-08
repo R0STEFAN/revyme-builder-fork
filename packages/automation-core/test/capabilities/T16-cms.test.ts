@@ -485,6 +485,48 @@ export default function Page() {
       code = snap.files.get('app/page.tsx')!;
       expect(code).toContain('Static Card Title');
     });
+
+    it('wraps repeater list with localizeRows when multiple locales are configured', async () => {
+      const pageCode = `'use client';
+import React from 'react';
+
+export default function Page() {
+  return (
+    <div data-id="root">
+      <div data-id="list-wrapper">
+        <div data-id="card-item">
+          <h3 data-id="card-title">Title</h3>
+        </div>
+      </div>
+    </div>
+  );
+}
+`;
+      const i18nConfig = JSON.stringify({
+        defaultLocale: 'uk',
+        locales: [
+          { code: 'uk', label: 'Ukrainian' },
+          { code: 'en', label: 'English' },
+        ],
+      });
+      const snap = createMockSnapshot({
+        'app/page.tsx': pageCode,
+        'i18n/config.json': i18nConfig,
+      });
+      const res = await cmsListCreateOperation.execute(
+        snap,
+        {
+          targetFile: 'app/page.tsx',
+          parentId: 'list-wrapper',
+          collection: 'series',
+          itemTemplateId: 'card-item',
+        },
+        mockContext,
+      );
+      const code = res.changes[0].content!;
+      expect(code).toContain('localizeRows(series, __activeLocale)');
+      expect(code).toContain("from '@revyme/runtime'");
+    });
   });
 
   describe('4. CMS Pages: Index, Detail, and SEO', () => {

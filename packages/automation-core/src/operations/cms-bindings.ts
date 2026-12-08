@@ -10,6 +10,8 @@ import {
   unbindFieldInCode,
 } from '@/code/generation/cms-gen';
 import { bindToCmsCollectionInCode } from '@/code/generation/map-gen';
+import { localizeCollectionListsInCode } from '@/code/generation/cms-locale-gen';
+import { getI18nConfig } from '@/code/project/locale-ops';
 import {
   setPaginationInCode,
   removePaginationInCode,
@@ -54,6 +56,22 @@ export const cmsListCreateOperation: Operation<
       input.itemTemplateId,
       input.collection,
     );
+
+    const i18nRaw = snapshot.files.get('i18n/config.json') ?? projectFS.readFile('i18n/config.json');
+    let localeCount = 0;
+    if (i18nRaw) {
+      try {
+        const parsed = JSON.parse(i18nRaw) as { locales?: unknown[] };
+        localeCount = Array.isArray(parsed.locales) ? parsed.locales.length : 0;
+      } catch {
+        localeCount = 0;
+      }
+    } else {
+      localeCount = getI18nConfig().locales?.length ?? 0;
+    }
+    if (localeCount > 1) {
+      code = localizeCollectionListsInCode(code);
+    }
 
     return {
       changes: [

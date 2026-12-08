@@ -542,6 +542,46 @@ describe('T18: Localization, Locale Routes, Direction & Translations', () => {
       expect(plOverrides.collections.articles['article-101'].summary).toBe('Kompleksowy poradnik.');
     });
 
+    it('syncs CMS item _i18n overrides into cms/{collection}.json when collection exists', async () => {
+      const files: Record<string, string> = {
+        'app/page.client.tsx': BASE_PAGE,
+        'cms/articles.json': JSON.stringify([
+          { _id: 'article-101', _slug: 'intro', title: 'Intro', summary: 'Guide' },
+        ]),
+      };
+      let snap = createMockSnapshot(files);
+      const mutableFiles = new Map<string, string>(Object.entries(files));
+
+      const addRes = await localesAddOperation.execute(
+        snap,
+        { code: 'pl', label: 'Polski' },
+        mockContext,
+      );
+      applyChanges(mutableFiles, addRes.changes);
+      snap = createMockSnapshot(Object.fromEntries(mutableFiles));
+
+      const cmsRes = await translationsCmsItemSetOperation.execute(
+        snap,
+        {
+          locale: 'pl',
+          collection: 'articles',
+          itemId: 'article-101',
+          fieldOverrides: {
+            title: 'Wstęp do projektowania',
+            summary: 'Poradnik.',
+          },
+        },
+        mockContext,
+      );
+      applyChanges(mutableFiles, cmsRes.changes);
+
+      const cmsItems = JSON.parse(mutableFiles.get('cms/articles.json')!);
+      expect(cmsItems[0]._i18n?.pl).toEqual({
+        title: 'Wstęp do projektowania',
+        summary: 'Poradnik.',
+      });
+    });
+
     it('writes localized style rules via translations.style.set', async () => {
       const files: Record<string, string> = {
         'app/page.client.tsx': BASE_PAGE,

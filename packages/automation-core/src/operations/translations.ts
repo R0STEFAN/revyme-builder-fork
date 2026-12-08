@@ -8,6 +8,7 @@ import {
   setNodeOverride,
   setCollectionItemOverride,
 } from '@/code/project/locale-ops';
+import { setCollectionItemTranslation } from '@/code/project/cms-ops';
 import {
   listTranslatableTexts,
   commitTranslationText,
@@ -388,6 +389,11 @@ export const translationsCmsItemSetOperation: Operation<
     }
 
     setCollectionItemOverride(input.locale, input.collection, input.itemId, input.fieldOverrides);
+    for (const [field, val] of Object.entries(input.fieldOverrides)) {
+      if (typeof val === 'string') {
+        setCollectionItemTranslation(input.collection, input.itemId, input.locale, field, val);
+      }
+    }
 
     trace.action('translations.cmsItem.set', {
       locale: input.locale,
