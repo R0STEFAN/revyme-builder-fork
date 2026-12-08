@@ -6,6 +6,7 @@ import type { PatchUpdate } from '../sandbox-api';
 import { clearPatchKeyChain, trackImperativeStyleKeys, setActivePreviewStyles } from '@/canvas/Renderer';
 import { trace } from '@/shared/debug-trace';
 import { applyStrokeAlignment } from '@/canvas/renderer/style-apply';
+import { spliceCanvasClassesBlock } from '@/canvas/canvas-theme';
 import { resolveResponsiveUnits, getResponsiveVpWidth, ANY_VP_UNIT_RE } from '@/shared/responsive-units';
 import { coerceCssNumberToPx, toKebab } from '@/shared/css-utils';
 import { findElByNodeId, findAllByNodeId } from '../sandbox-dom-utils';
@@ -512,6 +513,40 @@ export function setCanvasTokensCSS(tokensCSS: string): void {
       }
       for (const p of tileRemove) tile.style.removeProperty(p);
     }
+}
+
+export function setCanvasClassesCSS(classesCSS: string): void {
+    if (!contentRoot) return;
+    let styleEl = contentRoot.querySelector('[data-canvas-styles]') as HTMLStyleElement | null;
+    if (!styleEl) {
+      if (!classesCSS) return;
+      styleEl = document.createElement('style');
+      styleEl.setAttribute('data-canvas-styles', 'true');
+      contentRoot.prepend(styleEl);
+    }
+    const current = styleEl.textContent || '';
+    const next = spliceCanvasClassesBlock(current, classesCSS);
+    if (next !== current) styleEl.textContent = next;
+}
+
+export function setLiveSelectorCSS(css: string): void {
+    if (!contentRoot) return;
+    let liveEl = contentRoot.querySelector('[data-canvas-live-selector]') as HTMLStyleElement | null;
+    if (!css) {
+      if (liveEl && liveEl.textContent !== '') liveEl.textContent = '';
+      return;
+    }
+    if (!liveEl) {
+      liveEl = document.createElement('style');
+      liveEl.setAttribute('data-canvas-live-selector', 'true');
+      const canvasStyles = contentRoot.querySelector('[data-canvas-styles]');
+      if (canvasStyles && canvasStyles.nextSibling) {
+        contentRoot.insertBefore(liveEl, canvasStyles.nextSibling);
+      } else {
+        contentRoot.appendChild(liveEl);
+      }
+    }
+    if (liveEl.textContent !== css) liveEl.textContent = css;
 }
 
 export function setInnerHTML(nodeId: string, vpPrefix: string, html: string): void {

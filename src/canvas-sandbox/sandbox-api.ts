@@ -216,6 +216,12 @@ export interface SandboxApi {
    *  tanks the framerate. The parent passes the full tokens CSS string
    *  already scoped to `[data-content-root]`. */
   setCanvasTokensCSS(tokensCSS: string): void | Promise<void>;
+  /** Replace the scoped CSS classes block (between canvas-classes-start/end
+   *  markers) in the iframe's canvas style element at 60fps. */
+  setCanvasClassesCSS(classesCSS: string): void | Promise<void>;
+  /** Write live selector preview CSS into a dedicated `<style data-canvas-live-selector>`
+   *  element appended after `[data-canvas-styles]` (never overwritten by renderNodes). */
+  setLiveSelectorCSS(css: string): void | Promise<void>;
   /** Live single-variable update — sets a CSS custom property directly on
    *  the iframe's contentRoot element via element.style.setProperty. The
    *  fastest possible path for preset color/typography drags: every

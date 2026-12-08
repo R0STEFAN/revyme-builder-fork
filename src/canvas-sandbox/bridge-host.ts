@@ -359,6 +359,16 @@ export class PostMessageBridge implements CanvasBridge {
     this.remote?.setCanvasTokensCSS(tokensCSS);
   }
 
+  /** Replace the scoped CSS classes block in the iframe's canvas style element. 60fps safe. */
+  setCanvasClassesCSS(classesCSS: string): void {
+    this.remote?.setCanvasClassesCSS(classesCSS);
+  }
+
+  /** Write live preview CSS into the dedicated `<style data-canvas-live-selector>` element. */
+  setLiveSelectorCSS(css: string): void {
+    this.remote?.setLiveSelectorCSS(css);
+  }
+
   /** Live single-variable update — fastest possible path for color/font
    *  preset drags. Sets the CSS custom property inline on contentRoot. */
   setCanvasTokenVar(name: string, value: string): void {

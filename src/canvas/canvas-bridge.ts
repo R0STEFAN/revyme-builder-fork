@@ -151,6 +151,15 @@ export interface CanvasBridge {
   /** Remove a CSS rule from the canvas style element by selector. */
   removeCSS(selector: string): void;
 
+  /** Replace the design-tokens block in the iframe's canvas style element. */
+  setCanvasTokensCSS?(tokensCSS: string): void;
+
+  /** Replace the scoped CSS classes block in the iframe's canvas style element. */
+  setCanvasClassesCSS?(classesCSS: string): void;
+
+  /** Write live preview CSS for a class/state selector into the dedicated live-selector style element. */
+  setLiveSelectorCSS?(css: string): void;
+
   /** Iframe's `contentDocument` for direct head-injection. NOTE: the
    *  canvas iframe is CROSS-ORIGIN with the parent (parent 3333, sandbox
    *  5174) so this returns `null` in practice — `iframe.contentDocument`
@@ -200,6 +209,9 @@ class NullBridge implements CanvasBridge {
   setAttribute(): void {}
   injectCSS(): void {}
   removeCSS(): void {}
+  setCanvasTokensCSS(): void {}
+  setCanvasClassesCSS(): void {}
+  setLiveSelectorCSS(): void {}
   getIframeDocument(): Document | null { return null; }
   loadFontInIframe(): void {}
 }

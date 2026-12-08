@@ -33,7 +33,7 @@ import { DEFAULT_VIEWPORT_WIDTH, SVG_SHAPE_TAGS } from '@/shared/constants';
 import { getReplicaContext, svgChildCarrierOrigin, groupChildBoxToMotion, groupChildrenCarryVariantGeometry, compensateGroupChildVariantsForBaseBox } from '@/canvas/drag/replica-context';
 import { motionPropsToCSSTransform } from '@/shared/motion-transform';
 import { trace } from '@/shared/debug-trace';
-import { extractCanvasGlobals, canvasThemeMode } from './canvas-theme';
+import { extractCanvasGlobals, canvasThemeMode, rewriteHoverPreviewSelectors, spliceCanvasClassesBlock } from './canvas-theme';
 import { getCanvasBridge } from './canvas-bridge';
 import { transformManager } from './transform/TransformManager';
 import { moveChildAndRefitGroup, normalizeGroupOnResize, refitGroupChain } from '@/code/svg/refit-group';
@@ -43,7 +43,8 @@ import { isGhostNodeId, stripGhostSuffix } from '@/shared/ghost-id';
 import { isViewerMode } from '@/code/stores/viewer-mode-store';
 // The LEAF path-predicate module — active-file-store would cycle from here.
 import { isLayoutFile } from '@/code/project/file-path-kind';
-import { buildViewportTokensCSS, type ViewportTileTarget } from '@/shared/responsive-units';
+import { buildViewportTokensCSS, resolveContainerQueryUnits, type ViewportTileTarget } from '@/shared/responsive-units';
+import { mediaToCanvasContainer } from '@/shared/canvas-band-queries';
 
 // ─── Global Context for Style Routing ───────────────────────────────────────
 // Set by ControlProvider / Canvas when the interacting viewport/variant changes.
@@ -439,6 +440,42 @@ export function clearCanvasStyles(): void {
  * picker drag (which can call this 60+ times/sec) only does the work once
  * per frame.
  */
+function resolveCanvasViewportTargets(): {
+  tiles: ViewportTileTarget[];
+  drawnLadder: number[] | null;
+  unitWidths: number[];
+} {
+  let tiles: ViewportTileTarget[] = [];
+  let hasDrawnLadder = false;
+  try {
+    const configs = getDefaultStore().get(viewportsConfigAtom);
+    if (configs && configs.length > 0) {
+      hasDrawnLadder = configs.some(v => renderWidth(v) !== v.width);
+      tiles = configs.map(v => ({
+        id: v.id,
+        width: renderWidth(v),
+      })).filter(v => v.id && v.width > 0);
+    }
+  } catch { /* skip if store not ready */ }
+  if (tiles.length === 0) {
+    const root = getContentRoot();
+    if (root) {
+      const els = root.querySelectorAll<HTMLElement>('[data-viewport]:not([data-overlay-portal])');
+      tiles = Array.from(els).map(e => ({
+        id: e.getAttribute('data-viewport') || '',
+        width: parseFloat(e.getAttribute('data-viewport-width') || '') || parseFloat(e.style.width) || 1440,
+      })).filter(v => v.id);
+    }
+  }
+  if (tiles.length === 0) {
+    const widths = getViewportWidths();
+    tiles = Object.entries(widths).map(([id, width]) => ({ id, width }));
+  }
+  const widthsAsc = tiles.map(v => v.width).filter(w => Number.isFinite(w) && w > 0).sort((a, b) => a - b);
+  const drawnLadder = hasDrawnLadder ? widthsAsc : null;
+  return { tiles, drawnLadder, unitWidths: drawnLadder ?? widthsAsc };
+}
+
 let _pendingRefreshFrame: number | null = null;
 export function refreshCanvasTokens(): void {
   if (_pendingRefreshFrame !== null) return;
@@ -446,6 +483,42 @@ export function refreshCanvasTokens(): void {
     _pendingRefreshFrame = null;
     refreshCanvasTokensImmediate();
   });
+}
+
+let _pendingClassesRefreshFrame: number | null = null;
+/**
+ * Re-inject the `@scope ([data-content-root])` CSS class rules from `app/globals.css`
+ * into the canvas style element and sandbox iframe. Coalesces calls per animation frame.
+ */
+export function refreshCanvasClasses(): void {
+  if (_pendingClassesRefreshFrame !== null) return;
+  _pendingClassesRefreshFrame = requestAnimationFrame(() => {
+    _pendingClassesRefreshFrame = null;
+    refreshCanvasClassesImmediate();
+  });
+}
+
+function refreshCanvasClassesImmediate(): void {
+  const rawCSS = projectFS.readFile('app/globals.css') ?? '';
+  const rawClassesCSS = rawCSS ? extractCanvasGlobals(rawCSS, canvasThemeMode()).classesCSS : '';
+  const { drawnLadder, unitWidths } = resolveCanvasViewportTargets();
+
+  let classesCSS = rawClassesCSS ? mediaToCanvasContainer(rawClassesCSS, drawnLadder) : '';
+  if (classesCSS) {
+    classesCSS = rewriteHoverPreviewSelectors(classesCSS);
+    classesCSS = resolveContainerQueryUnits(classesCSS, unitWidths, { drawnLadder: !!drawnLadder });
+  }
+
+  const styleEl = getOrCreateCanvasStyleEl();
+  if (styleEl) {
+    const current = styleEl.textContent || '';
+    const next = spliceCanvasClassesBlock(current, classesCSS);
+    if (next !== current) styleEl.textContent = next;
+  }
+
+  const bridge = getCanvasBridge();
+  bridge.setCanvasClassesCSS?.(classesCSS);
+  trace.action('node-ops:refresh-canvas-classes', { classesCSSLength: classesCSS.length });
 }
 
 function refreshCanvasTokensImmediate(): void {
@@ -463,30 +536,7 @@ function refreshCanvasTokensImmediate(): void {
   const rawTokensCSS = extractCanvasGlobals(rawCSS, canvasThemeMode()).tokensCSS;
 
   // Build per-viewport scoped tokens for fluid units (clamp, vw, vh)
-  let viewports: ViewportTileTarget[] = [];
-  try {
-    const configs = getDefaultStore().get(viewportsConfigAtom);
-    if (configs && configs.length > 0) {
-      viewports = configs.map(v => ({
-        id: v.id,
-        width: renderWidth(v),
-      })).filter(v => v.id && v.width > 0);
-    }
-  } catch { /* skip if store not ready */ }
-  if (viewports.length === 0) {
-    const root = getContentRoot();
-    if (root) {
-      const els = root.querySelectorAll<HTMLElement>('[data-viewport]:not([data-overlay-portal])');
-      viewports = Array.from(els).map(e => ({
-        id: e.getAttribute('data-viewport') || '',
-        width: parseFloat(e.getAttribute('data-viewport-width') || '') || parseFloat(e.style.width) || 1440,
-      })).filter(v => v.id);
-    }
-  }
-  if (viewports.length === 0) {
-    const widths = getViewportWidths();
-    viewports = Object.entries(widths).map(([id, width]) => ({ id, width }));
-  }
+  const { tiles: viewports } = resolveCanvasViewportTargets();
   const vpTokensCSS = buildViewportTokensCSS(rawTokensCSS, viewports);
   const tokensCSS = vpTokensCSS ? `${rawTokensCSS}\n${vpTokensCSS}` : rawTokensCSS;
 
@@ -511,11 +561,50 @@ function refreshCanvasTokensImmediate(): void {
   // (replaces just the canvas-tokens-start/end block in the iframe's style
   // element) rather than forceCanvasRender — preset color pickers fire at
   // 60fps and a full iframe re-render per tick stutters the UI badly.
-  const bridge = getCanvasBridge() as any;
-  if (typeof bridge?.setCanvasTokensCSS === 'function') {
-    bridge.setCanvasTokensCSS(tokensCSS);
-  }
+  const bridge = getCanvasBridge();
+  bridge.setCanvasTokensCSS?.(tokensCSS);
   trace.action('node-ops:refresh-canvas-tokens', { tokensCSSLength: tokensCSS.length });
+
+  // Keep scoped CSS classes in sync whenever tokens / globals.css refresh
+  if (_pendingClassesRefreshFrame !== null) {
+    cancelAnimationFrame(_pendingClassesRefreshFrame);
+    _pendingClassesRefreshFrame = null;
+  }
+  refreshCanvasClassesImmediate();
+}
+
+/**
+ * Write live selector preview CSS into a dedicated `<style data-canvas-live-selector="true">`
+ * element appended after `[data-canvas-styles]` (never overwritten by `renderNodes()`),
+ * and forward across the sandbox bridge.
+ */
+export function setLiveSelectorCSS(css: string): void {
+  const root = getContentRoot();
+  if (root) {
+    let liveEl = root.querySelector('[data-canvas-live-selector]') as HTMLStyleElement | null;
+    if (!css) {
+      if (liveEl && liveEl.textContent !== '') liveEl.textContent = '';
+    } else {
+      if (!liveEl) {
+        liveEl = document.createElement('style');
+        liveEl.setAttribute('data-canvas-live-selector', 'true');
+        const canvasStyles = root.querySelector('[data-canvas-styles]');
+        if (canvasStyles && canvasStyles.nextSibling) {
+          root.insertBefore(liveEl, canvasStyles.nextSibling);
+        } else {
+          root.appendChild(liveEl);
+        }
+      }
+      if (liveEl.textContent !== css) liveEl.textContent = css;
+    }
+  }
+  getCanvasBridge().setLiveSelectorCSS?.(css);
+  trace.action('node-ops:set-live-selector-css', { length: css.length });
+}
+
+/** Clear any live selector preview CSS from the canvas and sandbox iframe. */
+export function clearLiveSelectorCSS(): void {
+  setLiveSelectorCSS('');
 }
 
 /**

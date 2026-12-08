@@ -54,7 +54,7 @@ import { emitAllMeasures, invalidateComputedCache } from './sandbox/measure';
 import { noteSandboxRender } from './sandbox/rect-emit';
 import {
   setCollectionGhostsHidden, setNodeHidden, patchStyles, patchMultipleStyles, injectCSS, removeCSS,
-  setCanvasTokenVar, loadFontInIframe, setCanvasTokensCSS, setInnerHTML, setAttribute,
+  setCanvasTokenVar, loadFontInIframe, setCanvasTokensCSS, setCanvasClassesCSS, setLiveSelectorCSS, setInnerHTML, setAttribute,
   setChildShapeAttribute, patchAttrsAndStyles, previewPatchStyles, previewRestoreStyles,
 } from './sandbox/style-handlers';
 import {
@@ -434,6 +434,8 @@ const api: SandboxApi = {
   setCanvasTokenVar,
   loadFontInIframe,
   setCanvasTokensCSS,
+  setCanvasClassesCSS,
+  setLiveSelectorCSS,
   setInnerHTML,
   setAttribute,
   setChildShapeAttribute,

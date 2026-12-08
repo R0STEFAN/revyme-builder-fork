@@ -36,7 +36,7 @@ import { positionOverlayInPortal, positionCanvasNodeOverlays, collectOverlayElsF
 import { applyStrokeAlignment, setElStyle, clearElStyle, applyInstanceWrapperClipParity } from './renderer/style-apply';
 import { initCanvasImagePreview, isPreviewAppliedSrc } from './renderer/canvas-image-preview';
 import { applyNodeCmsBindings, applyBindingDataToTree, applyLocaleOverrides, clearLocaleStyleResidue } from './renderer/bindings';
-import { extractCanvasGlobals, canvasThemeMode } from './canvas-theme';
+import { extractCanvasGlobals, canvasThemeMode, rewriteHoverPreviewSelectors } from './canvas-theme';
 import { isRtlLocale, RTL_TEXT_CSS } from '@/shared/rtl-text';
 import { scopeSvgMarkupIds, elementSvgScope } from '../shared/svg-id-scope';
 
@@ -990,6 +990,7 @@ export function renderNodes(
       fragment.appendChild(buildNodeElement(root, nodes, onNodeMouseDown));
     }
     container.replaceChildren(fragment);
+    _sigCache = null;
     resumeDOMObserver();
     return;
   }
@@ -1061,6 +1062,7 @@ export function renderNodes(
     // that holds @import/@font-face makes the browser re-process it (re-fetch /
     // re-apply the font), flashing custom-font text → FOUT on every pan/render.
     let fontsCSS = '';
+    let classesCSS = '';
     if (rawGlobalsCSS) {
       // Tokens = :root vars (+ the :root.dark values when the editor is in
       // dark mode) + @keyframes + theme blocks ONLY — the same extractor
@@ -1069,6 +1071,7 @@ export function renderNodes(
       const lifted = extractCanvasGlobals(rawGlobalsCSS, canvasThemeMode());
       tokensCSS = lifted.tokensCSS;
       fontsCSS = lifted.fontsCSS;
+      classesCSS = lifted.classesCSS;
     }
     // Tokens block contains :root vars, @keyframes, and theme blocks. Font
     // @imports were extracted separately above (they MUST appear before any
@@ -1089,7 +1092,7 @@ export function renderNodes(
     // overlay visible on a fresh page load. The overlay-edit-mode show rule
     // (`[data-id="x"][data-overlay-node]`, injected by Canvas.tsx) out-specifies
     // this base rule, so the edited overlay still appears.
-    const canvasOverrides = `[data-content-root] * { animation: none !important; transition: none !important; }\n`
+    const canvasOverrides = `[data-content-root]:not([data-state-preview-active]) * { animation: none !important; transition: none !important; }\n`
       + `[data-overlay-node] { display: none !important; }\n`
       + TICKER_CANVAS_CSS;
     // Component-instance carried CSS (raw) — the master's <style> block, flattened away during
@@ -1175,9 +1178,8 @@ export function renderNodes(
       ? (viewports ?? []).map((v) => renderWidth(v)).filter((w) => Number.isFinite(w) && w > 0).sort((a, b) => a - b)
       : null;
     let canvasCSS = pageCSSClean ? mediaToCanvasContainer(pageCSSClean, drawnLadder) : '';
-    canvasCSS = canvasCSS.replace(/:hover\s*\{/g, '[data-hover-preview]{');
-    let componentAfterCSS = mediaToCanvasContainer(componentAfterCSSRaw, drawnLadder)
-      .replace(/:hover\s*\{/g, '[data-hover-preview]{');
+    canvasCSS = rewriteHoverPreviewSelectors(canvasCSS);
+    let componentAfterCSS = rewriteHoverPreviewSelectors(mediaToCanvasContainer(componentAfterCSSRaw, drawnLadder));
     // Resolve vw/vh INSIDE the @container blocks per matching tile width —
     // native CSS would resolve them against the iframe window, so a
     // `clamp(…vw…) !important` override painted the same (huge) size on every
@@ -1187,6 +1189,14 @@ export function renderNodes(
     const unitWidths = drawnLadder ?? _allViewportWidthsAsc;
     canvasCSS = resolveContainerQueryUnits(canvasCSS, unitWidths, { drawnLadder: !!drawnLadder });
     componentAfterCSS = resolveContainerQueryUnits(componentAfterCSS, unitWidths, { drawnLadder: !!drawnLadder });
+    let scopedClassesCSS = classesCSS ? mediaToCanvasContainer(classesCSS, drawnLadder) : '';
+    if (scopedClassesCSS) {
+      scopedClassesCSS = rewriteHoverPreviewSelectors(scopedClassesCSS);
+      scopedClassesCSS = resolveContainerQueryUnits(scopedClassesCSS, unitWidths, { drawnLadder: !!drawnLadder });
+    }
+    const classesBlock = scopedClassesCSS
+      ? `/* canvas-classes-start */\n${scopedClassesCSS}\n/* canvas-classes-end */\n`
+      : '';
     // Component master → drop all responsive @container blocks so the inline base/desktop styles win on
     // every variant tile (the `!important` @container rules would otherwise resolve against each narrow
     // tile and collapse the text to the smallest breakpoint). Pairs with `_isComponentMaster` short-
@@ -1201,7 +1211,7 @@ export function renderNodes(
     // frequent rewrites of [data-canvas-styles] (per-render + imperative
     // inject/removeCanvasCSS, e.g. backdrop-filter toggling on pan) never
     // re-process the import/face → no custom-font FOUT.
-    const css = tokensBlock + canvasOverrides + canvasCSS + componentAfterCSS;
+    const css = tokensBlock + classesBlock + canvasOverrides + canvasCSS + componentAfterCSS;
     const styleEl = container.querySelector('[data-canvas-styles]') as HTMLStyleElement | null;
     // Imperative rules tagged with the `/*persist*/` body marker (overlay-mode
     // visibility/tint rules from Canvas.tsx) survive this rebuild wholesale —
@@ -1849,6 +1859,7 @@ export function renderNodes(
     if (nid && !activeVpNodeIds.has(nid)) el.remove();
   });
 
+  _sigCache = null;
   resumeDOMObserver();
 
   const duration = performance.now() - t0;
@@ -2903,6 +2914,11 @@ export function patchElement(
   // Once editing ends and mutations flush, the code has the correct viewBox — let Renderer apply it.
   const isFitSvg = node.type === 'svg' && node.id.endsWith('-svg');
   const isFitEditing = isFitSvg && el.querySelector('[data-editing]') !== null;
+  if (node.className) {
+    if (el.getAttribute('class') !== node.className) el.setAttribute('class', node.className);
+  } else if (!node.classNameExpression && el.hasAttribute('class')) {
+    el.removeAttribute('class');
+  }
   if (node.attrs) {
     for (const [key, value] of Object.entries(node.attrs)) {
       if (key === 'href' || key.toLowerCase() === 'srcset' || key.toLowerCase() === 'sizes') continue;
@@ -3819,6 +3835,10 @@ function buildNodeElement(
     : document.createElement(tag);
   el.setAttribute('data-node-id', idPrefix + node.id + idSuffix);
   el.setAttribute('data-id', node.id);
+
+  if (node.className) {
+    el.setAttribute('class', node.className);
+  }
 
   if (node.attrs) {
     for (const [key, value] of Object.entries(node.attrs)) {
