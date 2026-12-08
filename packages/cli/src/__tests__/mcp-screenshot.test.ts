@@ -165,6 +165,62 @@ describe('Task 4: Autonomous browserless screenshot fallback & MCP image blocks'
     });
   });
 
+  it('falls back to headless Playwright when active editor returns available: false (e.g. REVISION_MISMATCH)', async () => {
+    const fakePng = makeFakeScreenshotBuffer();
+    const page = {
+      setViewportSize: vi.fn().mockResolvedValue(undefined),
+      goto: vi.fn().mockResolvedValue(undefined),
+      waitForTimeout: vi.fn().mockResolvedValue(undefined),
+      evaluate: vi.fn().mockResolvedValue(undefined),
+      waitForFunction: vi.fn().mockResolvedValue(undefined),
+      screenshot: vi.fn().mockResolvedValue(fakePng),
+      locator: vi.fn().mockReturnValue({ first: () => ({ screenshot: vi.fn().mockResolvedValue(fakePng) }) }),
+    };
+    const launchBrowser = vi.fn().mockResolvedValue({
+      newPage: vi.fn().mockResolvedValue(page),
+      close: vi.fn().mockResolvedValue(undefined),
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.includes(':8082/rpc')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            result: {
+              available: false,
+              status: 'unavailable',
+              reason: 'REVISION_MISMATCH',
+            },
+          }),
+        } as any;
+      }
+      if (url.includes(':5175/preview/proj-mismatch')) {
+        return { ok: true, status: 200 } as any;
+      }
+      return { ok: false, status: 404 } as any;
+    }));
+
+    const svc = createBridgeScreenshotService(undefined, { launchBrowser });
+    const res = await svc.captureScreenshot({
+      snapshot: {
+        scope: { projectId: 'proj-mismatch', branchId: 'main', filePath: 'app/page.client.tsx' },
+        revision: 47,
+        files: new Map([['app/page.client.tsx', '<div data-id="root" />']]),
+      },
+      viewport: 'tablet',
+      nodeId: 'root',
+      format: 'png',
+    });
+
+    expect(launchBrowser).toHaveBeenCalledTimes(1);
+    expect(res.available).toBe(true);
+    expect(res.width).toBe(810);
+    expect(res.source).toBe('headless-chromium');
+    createdFiles.push(res.filePath);
+  });
+
   it('emits MCP image content blocks and omits large/file-backed dataUrl from JSON text output', () => {
     const bigBase64 = 'A'.repeat(700);
     const result = {

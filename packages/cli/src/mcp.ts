@@ -324,6 +324,21 @@ export async function captureHeadlessScreenshot({
         .catch(() => {});
     }
 
+    // Trigger IntersectionObserver (whileInView & SplitText view animations) across the full page
+    // before capturing a full-page screenshot, then scroll back to top and let animations settle.
+    await page.evaluate(async () => {
+      const totalHeight = Math.max(document.documentElement?.scrollHeight || 0, document.body?.scrollHeight || 0);
+      const step = Math.max(300, Math.floor((window.innerHeight || 900) * 0.65));
+      for (let y = 0; y <= totalHeight; y += step) {
+        window.scrollTo(0, y);
+        await new Promise((r) => setTimeout(r, 70));
+      }
+      window.scrollTo(0, 0);
+    }).catch(() => {});
+    if (typeof page.waitForTimeout === 'function') {
+      await page.waitForTimeout(800);
+    }
+
     const imgType = format === 'jpeg' ? 'jpeg' : 'png';
     const ext = imgType === 'jpeg' ? 'jpg' : 'png';
     const mime = imgType === 'jpeg' ? 'image/jpeg' : 'image/png';
@@ -466,6 +481,22 @@ export function createBridgeScreenshotService(
         }
         const payload = await response.json() as { ok?: boolean; result?: any; error?: string };
         if (!payload.ok) throw new Error(payload.error || 'Screenshot bridge returned an empty response');
+        if (payload.result?.available === false) {
+          const headlessFallback = await captureHeadlessScreenshot({
+            projectId: snapshot.scope.projectId,
+            filePath,
+            files: snapshot.files,
+            viewport,
+            nodeId,
+            format,
+            pixelRatio,
+            backgroundColor,
+            launchBrowser: deps?.launchBrowser,
+          });
+          if (headlessFallback?.available) {
+            return headlessFallback;
+          }
+        }
         return payload.result;
       } catch (err: any) {
         const errCode = err?.code || err?.cause?.code;
