@@ -129,10 +129,27 @@ export function routeMatches(route: string, pathname: string): boolean {
   return rs.length === ps.length;
 }
 
-/** The config in effect on `pathname`: an exact page, a dynamic-route page, then the site default. */
-export function resolveSmoothScroll(map: SmoothScrollMap, pathname: string): SmoothScrollConfig | null {
-  const p = pathname || '/';
+function matchSmoothScrollPages(map: SmoothScrollMap, pathname: string): SmoothScrollConfig | null {
+  const p = (pathname || '/').replace(/\/+$/, '') || '/';
   if (map.pages?.[p]) return map.pages[p];
   for (const [route, cfg] of Object.entries(map.pages ?? {})) if (routeMatches(route, p)) return cfg;
+  return null;
+}
+
+/** The config in effect on `pathname`: an exact page, a dynamic-route page, localized prefix fallback, then the site default. */
+export function resolveSmoothScroll(map: SmoothScrollMap, pathname: string, activeLocale?: string): SmoothScrollConfig | null {
+  const direct = matchSmoothScrollPages(map, pathname);
+  if (direct) return direct;
+  const parts = (pathname || '').split('/').filter(Boolean);
+  if (parts.length > 0 && activeLocale) {
+    const first = parts[0].toLowerCase();
+    const norm = activeLocale.toLowerCase();
+    const base = norm.split('-')[0];
+    if (first === norm || (base && first === base)) {
+      const unprefixed = '/' + parts.slice(1).join('/');
+      const localized = matchSmoothScrollPages(map, unprefixed);
+      if (localized) return localized;
+    }
+  }
   return map.__default ?? null;
 }

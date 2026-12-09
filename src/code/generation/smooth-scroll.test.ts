@@ -72,6 +72,19 @@ describe('Smooth Scroll codegen', () => {
     expect(() => parse(once, { sourceType: 'module', plugins: ['jsx', 'typescript'] })).not.toThrow();
   });
 
+  it('resolves localized routes (/en, /en/about) back to canonical unprefixed pages when activeLocale matches', () => {
+    const cfg = { ...createDefaultSmoothScroll(), intensity: 42 };
+    let map = setSmoothScrollInMap({ pages: {} }, '/', cfg);
+    map = setSmoothScrollInMap(map, '/about', cfg);
+
+    expect(resolveSmoothScroll(map, '/en', 'en')).toEqual(cfg);
+    expect(resolveSmoothScroll(map, '/en/about', 'en')).toEqual(cfg);
+    // Does not strip unknown non-locale routes
+    expect(resolveSmoothScroll(map, '/unknown', 'en')).toBeNull();
+    // Runtime controller includes locale-prefix fallback and v3 marker
+    expect(SMOOTH_SCROLL_CONTROLLER_SOURCE).toContain("querySelector('body [lang]')");
+  });
+
   it('a rebuilt (healed) layout keeps the mount', () => {
     const mounted = ensureSmoothScrollInLayout(ensureLayoutFile());
     const broken = mounted.replace('export default function RootLayout', 'export default function RootLayout((');
