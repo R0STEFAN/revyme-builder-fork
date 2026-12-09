@@ -4,6 +4,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { LocalServerManager, localServerManager, sanitizeId, parseBuildProgress, detectLanIpv4, type BuildProgress } from './local-server';
 import { saveProject, saveUpload } from './storage';
+import { prepareSiteFiles } from '../src/code/project/source-export';
 
 const TEST_DIR = path.resolve(process.cwd(), '.test-local-server', 'unit');
 const TEST_BUILDS_DIR = path.join(TEST_DIR, 'builds');
@@ -569,6 +570,37 @@ describe('LocalServerManager', () => {
       expect(cmd).toBe(process.execPath);
       expect(args[1]).toBe('build');
       expect(opts?.cwd).toBe(manager.getBuildDir('build-ok'));
+    });
+
+    it('runs prepareSiteFiles so the local build matches the published site', async () => {
+      const mockChild = createMockChild(1212);
+      mockSpawn.mockImplementation(() => {
+        setTimeout(() => {
+          mockChild.stdout.emit('data', Buffer.from('Compiled successfully'));
+          mockChild.emit('close', 0);
+        }, 10);
+        return mockChild;
+      });
+
+      // The dev server injects prepareSiteFiles through Vite's SSR runner.
+      manager.setPrepareFiles(async (files) => prepareSiteFiles(files));
+
+      const files = {
+        'app/page.client.tsx':
+          'export default () => <><img src="/api/uploads/hero.webp" /><img src="/api/uploads/logo.svg" /></>;',
+      };
+
+      const result = await manager.build('build-srcset', files);
+      expect(result.success).toBe(true);
+
+      const exported = fs.readFileSync(
+        path.join(manager.getBuildDir('build-srcset'), 'app/page.client.tsx'),
+        'utf8',
+      );
+      // Raster uploads get the -<w>w.webp srcSet the optimizer produces…
+      expect(exported).toContain('srcSet="/api/uploads/hero-320w.webp 320w');
+      // …while a vector keeps its plain src (no variants exist for it).
+      expect(exported).not.toContain('logo-320w.webp');
     });
 
     it('updates status and captures log on build error', async () => {

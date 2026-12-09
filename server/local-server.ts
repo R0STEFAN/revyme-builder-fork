@@ -9,6 +9,9 @@ import { writeJsonAtomicSync } from './fs-atomic';
 import { OPTIMIZE_IMAGES_SCRIPT, IMAGE_UTILS_TS } from '../src/shared/image-export-constants';
 import { ensureLinkResetInCss } from '../src/shared/link-reset';
 
+/** Publish preparation pipeline (prepareSiteFiles), injected by the dev server. */
+export type PrepareSiteFilesFn = (files: Record<string, string>) => Promise<Record<string, string>>;
+
 function extractReferencedUploads(files: Record<string, string> | Iterable<string>, allUploadFiles: string[]): Set<string> {
   const referenced = new Set<string>();
   const values = Array.isArray(files)
@@ -457,6 +460,7 @@ export class LocalServerManager {
   private readonly execFn: typeof exec;
   private readonly execSyncFn: typeof execSync;
   private readonly startupTimeoutMs: number;
+  private prepareFilesFn: PrepareSiteFilesFn | undefined;
 
   constructor(buildsDir?: string, options?: LocalServerOptions) {
     this.explicitBuildsDir = buildsDir || undefined;
@@ -465,6 +469,16 @@ export class LocalServerManager {
     this.execFn = options?.exec || exec;
     this.execSyncFn = options?.execSync || execSync;
     this.startupTimeoutMs = options?.startupTimeoutMs ?? 15000;
+  }
+
+  /**
+   * Wire the publish preparation pipeline (prepareSiteFiles) into local builds.
+   * The dev server injects it through Vite's SSR loader, which resolves the
+   * '@/…' aliases the app graph depends on — a static import here ends up in
+   * the config bundle where those aliases do not exist.
+   */
+  setPrepareFiles(fn: PrepareSiteFilesFn | undefined): void {
+    this.prepareFilesFn = fn;
   }
 
   private resolveBuildsDir(): string {
@@ -1163,9 +1177,13 @@ export class LocalServerManager {
     this.clearSuccessMarker(targetDir);
 
     try {
+      // Keep the hook in a local so a build without it stays fully synchronous
+      // (callers assert progress right after invoking build()).
+      const prepareFiles = this.prepareFilesFn;
       let targetFiles = files;
       if (files) {
-        this.exportProject(safeId, files);
+        targetFiles = prepareFiles ? await prepareFiles(files) : files;
+        this.exportProject(safeId, targetFiles);
       } else {
         const stored = getProject(safeId);
         if (!stored) {
@@ -1181,8 +1199,12 @@ export class LocalServerManager {
         if (branchId && stored.data?.branches?.[branchId]?.files) {
           exportFiles = stored.data.branches[branchId].files;
         }
-        targetFiles = exportFiles;
-        this.exportProject(safeId, exportFiles);
+        // Stored files are the raw project state; the client sends prepared
+        // files, so a programmatic rebuild must prepare here too, otherwise the
+        // local site differs from the published one (no responsive srcSet, no
+        // upgraded providers/overlays).
+        targetFiles = prepareFiles ? await prepareFiles(exportFiles) : exportFiles;
+        this.exportProject(safeId, targetFiles);
       }
 
       if (!fs.existsSync(targetDir)) {

@@ -1743,6 +1743,16 @@ export function selfHostApiPlugin(options?: SelfHostApiPluginOptions): Plugin {
     name: 'revyme-selfhost-api',
     configureServer(server) {
       setupMiddlewares(server.middlewares, server);
+      // Hand the local-server builder the publish preparation pipeline. It is
+      // loaded through Vite's SSR runner because the app graph imports through
+      // the '@/…' aliases, which a static import in this config bundle loses.
+      const ssrLoadModule = (server as any).ssrLoadModule;
+      if (typeof ssrLoadModule === 'function') {
+        manager.setPrepareFiles(async (files) => {
+          const mod = await ssrLoadModule.call(server, '/src/code/project/source-export.ts');
+          return mod.prepareSiteFiles(files);
+        });
+      }
       server.httpServer?.once('close', () => {
         watcher.close();
       });
