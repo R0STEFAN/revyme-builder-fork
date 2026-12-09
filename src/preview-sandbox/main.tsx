@@ -179,14 +179,30 @@ const compiledModuleCache: Map<string, any> = new Map();
 // / document.body). We do the same here: drop the wrapper, copy `lang`,
 // `className`, and `style` to the real document elements so the user's
 // styling and i18n still apply.
+let lastHtmlPropLang = '';
+let lastHtmlPropClasses: string[] = [];
+
 function unwrapDocumentTags(type: any, props: any): { handled: true; children: any } | { handled: false } {
   if (type !== 'html' && type !== 'body') return { handled: false };
   if (type === 'html' && props) {
-    if (typeof props.lang === 'string' && document.documentElement.lang !== props.lang) {
-      document.documentElement.lang = props.lang;
+    if (typeof props.lang === 'string' && props.lang !== lastHtmlPropLang) {
+      const isInitial = lastHtmlPropLang === '';
+      lastHtmlPropLang = props.lang;
+      if (!isInitial || !document.documentElement.lang) {
+        document.documentElement.lang = props.lang;
+      }
     }
     if (typeof props.className === 'string') {
-      document.documentElement.className = props.className;
+      const nextClasses = props.className.split(/\s+/).filter(Boolean);
+      for (const prevCls of lastHtmlPropClasses) {
+        if (!nextClasses.includes(prevCls)) {
+          document.documentElement.classList.remove(prevCls);
+        }
+      }
+      for (const cls of nextClasses) {
+        document.documentElement.classList.add(cls);
+      }
+      lastHtmlPropClasses = nextClasses;
     }
   }
   if (type === 'body' && props) {
