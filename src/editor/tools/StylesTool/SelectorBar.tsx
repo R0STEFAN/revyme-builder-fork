@@ -11,12 +11,13 @@ import {
   type StyleTarget,
 } from '@/code/stores/style-target-store';
 import { cssRulesIndexAtom, projectClassNamesAtom } from '@/code/stores/css-rules-store';
+import { containerOverridesAtom } from '@/code/stores/container-query-store';
 import { pseudoStylesAtom } from '@/code/stores/pseudo-store';
 import { activeLocaleAtom, isDefaultLocaleAtom } from '@/code/stores/locale-store';
 import { activeFilePathAtom } from '@/code/project/active-file-store';
 import { interactingViewportIdAtom } from '@/code/stores/viewport-store';
 import { useNodesComputed } from '@/code/stores/node-family';
-import { queueMutation } from '@/code/mutation/mutation-queue';
+import { queueMutation, setForceRender } from '@/code/mutation/mutation-queue';
 import { buildClassSelector } from '@/code/parsing/css-rules-parser';
 import { normalizePseudoKind, type PseudoKind } from '@/code/parsing/pseudo-parser';
 import { getCanvasBridge } from '@/canvas/canvas-bridge';
@@ -74,6 +75,7 @@ export function SelectorBar() {
   const [statePreview, setStatePreview] = useAtom(styleStatePreviewAtom);
   const cssRulesIndex = useAtomValue(cssRulesIndexAtom);
   const projectClassNames = useAtomValue(projectClassNamesAtom);
+  const containerOverridesMap = useAtomValue(containerOverridesAtom);
   const pseudoStylesMap = useAtomValue(pseudoStylesAtom);
   const activeLocale = useAtomValue(activeLocaleAtom);
   const isDefaultLocale = useAtomValue(isDefaultLocaleAtom);
@@ -86,9 +88,14 @@ export function SelectorBar() {
   const [moreStatesOpen, setMoreStatesOpen] = useState(false);
   const [customPseudoInput, setCustomPseudoInput] = useState('');
   const [customPseudoError, setCustomPseudoError] = useState(false);
+  const [inlineMenuOpen, setInlineMenuOpen] = useState(false);
+  const [convertMode, setConvertMode] = useState(false);
+  const [convertClassInput, setConvertClassInput] = useState('');
+  const [convertClassError, setConvertClassError] = useState(false);
 
   const addClassWrapperRef = useRef<HTMLDivElement>(null);
   const moreStatesRef = useRef<HTMLDivElement>(null);
+  const inlineMenuRef = useRef<HTMLDivElement>(null);
 
   const applyTarget = useCallback(
     (next: StyleTarget) => {
@@ -102,7 +109,7 @@ export function SelectorBar() {
 
   // Close dropdowns on outside click
   useEffect(() => {
-    if (!classDropdownOpen && !moreStatesOpen) return;
+    if (!classDropdownOpen && !moreStatesOpen && !inlineMenuOpen) return;
     const onMouseDown = (e: globalThis.MouseEvent) => {
       if (classDropdownOpen && addClassWrapperRef.current && !addClassWrapperRef.current.contains(e.target as Node)) {
         setClassDropdownOpen(false);
@@ -110,10 +117,15 @@ export function SelectorBar() {
       if (moreStatesOpen && moreStatesRef.current && !moreStatesRef.current.contains(e.target as Node)) {
         setMoreStatesOpen(false);
       }
+      if (inlineMenuOpen && inlineMenuRef.current && !inlineMenuRef.current.contains(e.target as Node)) {
+        setInlineMenuOpen(false);
+        setConvertMode(false);
+        setConvertClassError(false);
+      }
     };
     document.addEventListener('mousedown', onMouseDown);
     return () => document.removeEventListener('mousedown', onMouseDown);
-  }, [classDropdownOpen, moreStatesOpen]);
+  }, [classDropdownOpen, moreStatesOpen, inlineMenuOpen]);
 
   // Reset local inputs when node changes
   const nodeId = node?.id ?? null;
@@ -122,6 +134,10 @@ export function SelectorBar() {
     setClassDropdownOpen(false);
     setClassInputError(false);
     setMoreStatesOpen(false);
+    setInlineMenuOpen(false);
+    setConvertMode(false);
+    setConvertClassInput('');
+    setConvertClassError(false);
   }, [nodeId]);
 
   const classListKey = (node?.classList ?? []).join(' ');
@@ -216,6 +232,136 @@ export function SelectorBar() {
   if (!node) return null;
 
   const hasInlineStyles = Object.keys(node.styles ?? {}).length > 0;
+  const nodeContainerOverrides = containerOverridesMap.get(node.id);
+  const hasContainerOverrides = !!nodeContainerOverrides && nodeContainerOverrides.size > 0;
+  const nodePseudoEntries = pseudoStylesMap.get(node.id);
+  const hasInlinePseudos = !!nodePseudoEntries && Object.values(nodePseudoEntries).some((decls) => decls && Object.keys(decls).length > 0);
+  const hasAnyInlineStyles = hasInlineStyles || hasContainerOverrides || hasInlinePseudos;
+
+  const clearInlineStylesOnNode = () => {
+    const baseKeys = Object.keys(node.styles ?? {});
+    if (baseKeys.length > 0) {
+      const clearMap: Record<string, string> = {};
+      for (const k of baseKeys) clearMap[k] = '';
+      queueMutation({
+        type: 'updateStyles',
+        nodeId: node.id,
+        styles: clearMap,
+      });
+    }
+    if (hasContainerOverrides) {
+      queueMutation({
+        type: 'clearContainerStyles',
+        nodeId: node.id,
+      });
+    }
+    if (nodePseudoEntries) {
+      for (const [pseudo, decls] of Object.entries(nodePseudoEntries)) {
+        if (decls && Object.keys(decls).length > 0) {
+          queueMutation({
+            type: 'updatePseudoStyle',
+            nodeId: node.id,
+            pseudo: pseudo as PseudoKind,
+            styles: {},
+          });
+        }
+      }
+    }
+    clearLiveSelectorCSS();
+    setForceRender();
+  };
+
+  const handleClearInlineStyles = () => {
+    if (!hasAnyInlineStyles) return;
+    trace.action('selector-bar:clear-inline-styles', { nodeId: node.id });
+    clearInlineStylesOnNode();
+    setInlineMenuOpen(false);
+    setConvertMode(false);
+  };
+
+  const handleConvertInlineToClass = (rawName: string) => {
+    const trimmed = rawName.trim().replace(/^\.+/, '');
+    if (!CLASS_NAME_RE.test(trimmed)) {
+      setConvertClassError(true);
+      return;
+    }
+    setConvertClassError(false);
+
+    const filePath = preferredFileForClass(trimmed);
+    const baseSelector = `.${trimmed}`;
+    const baseStyles: Record<string, string> = { ...(node.styles ?? {}) };
+
+    trace.action('selector-bar:convert-inline-to-class', {
+      nodeId: node.id,
+      className: trimmed,
+      filePath,
+      propCount: Object.keys(baseStyles).length,
+      breakpointCount: nodeContainerOverrides?.size ?? 0,
+    });
+
+    // 1. Copy base inline styles (including typography preset vars & dimensions) to class rule
+    queueMutation({
+      type: 'updateClassRule',
+      filePath,
+      selector: baseSelector,
+      styles: baseStyles,
+      keepEmpty: true,
+    });
+
+    // 2. Copy responsive @media / @container overrides on this node into class breakpoints
+    if (nodeContainerOverrides) {
+      for (const [vpWidth, propsMap] of nodeContainerOverrides.entries()) {
+        const bpStyles = Object.fromEntries(propsMap.entries());
+        if (Object.keys(bpStyles).length > 0) {
+          queueMutation({
+            type: 'updateClassRule',
+            filePath,
+            selector: baseSelector,
+            vpWidth,
+            styles: bpStyles,
+          });
+        }
+      }
+    }
+
+    // 3. Copy inline pseudo styles (:hover, ::before, etc.) into class pseudo rules
+    if (nodePseudoEntries) {
+      for (const [pseudoKey, decls] of Object.entries(nodePseudoEntries)) {
+        if (!decls || Object.keys(decls).length === 0) continue;
+        const pseudoSel = buildClassSelector([trimmed], pseudoKey as PseudoKind);
+        if (pseudoSel) {
+          queueMutation({
+            type: 'updateClassRule',
+            filePath,
+            selector: pseudoSel,
+            styles: { ...decls },
+          });
+        }
+      }
+    }
+
+    // 4. Clear inline styles + container presets + inline pseudo styles from the element
+    clearInlineStylesOnNode();
+
+    // 5. Bind the new class to the element and select it in SelectorBar
+    if (!classList.includes(trimmed)) {
+      queueMutation({
+        type: 'setNodeClasses',
+        nodeId: node.id,
+        className: [...classList, trimmed].join(' '),
+      });
+    }
+
+    applyTarget({
+      kind: 'class',
+      classes: [trimmed],
+      filePath,
+    });
+
+    setConvertClassInput('');
+    setConvertMode(false);
+    setInlineMenuOpen(false);
+  };
 
   const preferredFileForClass = (cls: string): string => {
     const existing = cssRulesIndex.find((r) => r.baseClasses.includes(cls));
@@ -375,25 +521,149 @@ export function SelectorBar() {
     >
       {/* Row 1: Target Well (Inline + Class chips + Add class + Source + Sub-selector) */}
       <div className="flex flex-wrap items-center gap-1">
-        {/* Inline chip */}
-        <button
-          type="button"
-          onClick={() => applyTarget(DEFAULT_STYLE_TARGET)}
-          className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border cut-corners transition-colors cursor-pointer ${
+        {/* Inline chip + hover actions dropdown */}
+        <div
+          ref={inlineMenuRef}
+          className={`relative group inline-flex items-center border cut-corners transition-colors ${
             styleTarget.kind === 'inline'
               ? 'bg-amber-500/15 text-amber-400 border-amber-500/50'
               : 'bg-[var(--grid-line)] text-[var(--text-secondary)] border-[var(--control-border)] hover:text-[var(--text-primary)]'
           }`}
-          title="Edit inline styles on this element"
         >
-          <span>Inline</span>
-          {hasInlineStyles && (
-            <span
-              aria-hidden="true"
-              className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
-            />
+          <button
+            type="button"
+            onClick={() => applyTarget(DEFAULT_STYLE_TARGET)}
+            className="inline-flex items-center gap-1 pl-2 pr-1.5 group-hover:pr-1 py-0.5 text-[11px] font-medium bg-transparent border-none text-inherit cursor-pointer"
+            title="Edit inline styles on this element"
+          >
+            <span>Inline</span>
+            {hasAnyInlineStyles && (
+              <span
+                aria-hidden="true"
+                className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+              />
+            )}
+          </button>
+
+          <button
+            type="button"
+            aria-label="Element style actions"
+            aria-haspopup="menu"
+            aria-expanded={inlineMenuOpen}
+            title="Convert to class or clear inline styles"
+            onClick={(e) => {
+              e.stopPropagation();
+              setInlineMenuOpen((prev) => {
+                const next = !prev;
+                if (!next) {
+                  setConvertMode(false);
+                  setConvertClassError(false);
+                }
+                return next;
+              });
+              setClassDropdownOpen(false);
+              setMoreStatesOpen(false);
+            }}
+            className={`inline-flex items-center justify-center py-0.5 text-inherit bg-transparent border-none cursor-pointer transition-all overflow-hidden ${
+              inlineMenuOpen
+                ? 'w-4 pr-1 opacity-100'
+                : 'w-0 pr-0 opacity-0 group-hover:w-4 group-hover:pr-1 group-hover:opacity-100 group-focus-within:w-4 group-focus-within:pr-1 group-focus-within:opacity-100'
+            }`}
+          >
+            <svg width="9" height="9" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M3 4.5 6 7.5 9 4.5" />
+            </svg>
+          </button>
+
+          {inlineMenuOpen && (
+            <div
+              role="menu"
+              data-inline-actions-menu
+              className="absolute left-0 top-full mt-1 z-[10002] min-w-[184px] bg-[var(--dropdown-bg)] border border-[var(--border-light)] shadow-[var(--shadow-lg)] cut-corners p-1 flex flex-col gap-0.5"
+            >
+              {!convertMode ? (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!hasAnyInlineStyles}
+                    onClick={() => {
+                      setConvertMode(true);
+                      setConvertClassInput('');
+                      setConvertClassError(false);
+                    }}
+                    className="w-full px-2 py-1.5 text-left text-[11px] text-[var(--text-primary)] hover:bg-[var(--accent)] hover:text-[var(--accent-fg)] disabled:opacity-45 disabled:cursor-not-allowed cut-corners cursor-pointer bg-transparent border-none flex items-center justify-between gap-2"
+                  >
+                    <span>Convert to class</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!hasAnyInlineStyles}
+                    onClick={handleClearInlineStyles}
+                    className="w-full px-2 py-1.5 text-left text-[11px] text-red-400 hover:bg-red-500/15 disabled:opacity-45 disabled:cursor-not-allowed cut-corners cursor-pointer bg-transparent border-none flex items-center justify-between gap-2"
+                  >
+                    <span>Clear styles</span>
+                  </button>
+                </>
+              ) : (
+                <div className="p-1.5 flex flex-col gap-1.5">
+                  <span className="text-[10px] font-medium text-[var(--text-secondary)]">
+                    New class name
+                  </span>
+                  <input
+                    type="text"
+                    autoFocus
+                    value={convertClassInput}
+                    aria-label="Convert to class name"
+                    placeholder="hero-card"
+                    onChange={(e) => {
+                      setConvertClassInput(e.target.value);
+                      setConvertClassError(false);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleConvertInlineToClass(convertClassInput);
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setConvertMode(false);
+                        setConvertClassError(false);
+                      }
+                    }}
+                    className={`w-full h-6 px-1.5 text-[11px] font-mono bg-[var(--grid-line)] border text-[var(--text-primary)] placeholder:text-[var(--text-disabled)] cut-corners focus:outline-none ${
+                      convertClassError ? 'border-red-500' : 'border-[var(--control-border)] focus:border-[var(--border-focus)]'
+                    }`}
+                  />
+                  {convertClassError && (
+                    <span className="text-[10px] text-red-400">
+                      Use letters, digits, - or _
+                    </span>
+                  )}
+                  <div className="flex items-center justify-end gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConvertMode(false);
+                        setConvertClassError(false);
+                      }}
+                      className="px-2 py-0.5 text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] bg-transparent border border-[var(--control-border)] cut-corners cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleConvertInlineToClass(convertClassInput)}
+                      className="px-2 py-0.5 text-[10px] font-medium bg-[var(--accent)] text-[var(--accent-fg)] border border-[var(--accent)] cut-corners cursor-pointer"
+                    >
+                      Convert
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           )}
-        </button>
+        </div>
 
         {/* Class chips */}
         {classList.map((cls) => {

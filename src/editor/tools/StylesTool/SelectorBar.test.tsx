@@ -4,7 +4,7 @@ import { Provider, createStore } from 'jotai';
 import React from 'react';
 import { SelectorBar } from './SelectorBar';
 import { styleTargetAtom, styleStatePreviewAtom } from '@/code/stores/style-target-store';
-import { stableCodeAtom, nodesAtom } from '@/code/stores/store';
+import { stableCodeAtom, codeAtom, nodesAtom } from '@/code/stores/store';
 import { activeFilePathAtom } from '@/code/project/active-file-store';
 import { resetProjectFS } from '@/code/project/project-fs';
 import { activeLocaleAtom } from '@/code/stores/locale-store';
@@ -252,5 +252,124 @@ export default function Page() {
 
     fireEvent.click(screen.getByRole('button', { name: ':hover' }));
     expect(bridgeStub.setAttribute).toHaveBeenCalledWith('card-1', '', 'data-hover-preview', 'true');
+  });
+
+  it('opens Inline actions dropdown and converts inline + responsive + pseudo styles into a new class', () => {
+    const store = setupStore();
+    const pageWithOverrides = `'use client';
+export default function Page() {
+  return (
+    <>
+      <style>{\`
+        @media (max-width: 810px) {
+          [data-id="card-1"] { padding: 16px !important; }
+        }
+        [data-id="card-1"]:hover { opacity: 0.85; }
+      \`}</style>
+      <div data-id="root" style={{ width: '100%' }}>
+        <div data-id="card-1" className="hero-card glass" style={{ padding: '24px' }} />
+      </div>
+    </>
+  );
+}`;
+    store.set(stableCodeAtom, pageWithOverrides);
+    store.set(codeAtom, pageWithOverrides);
+
+    render(
+      <Provider store={store}>
+        <SelectorBar />
+      </Provider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Element style actions/i }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Convert to class/i }));
+
+    const nameInput = screen.getByLabelText(/Convert to class name/i);
+    fireEvent.change(nameInput, { target: { value: 'converted-card' } });
+    fireEvent.keyDown(nameInput, { key: 'Enter' });
+
+    expect(queueMutationMock).toHaveBeenCalledWith({
+      type: 'updateClassRule',
+      filePath: 'app/globals.css',
+      selector: '.converted-card',
+      styles: { padding: '24px' },
+      keepEmpty: true,
+    });
+    expect(queueMutationMock).toHaveBeenCalledWith({
+      type: 'updateClassRule',
+      filePath: 'app/globals.css',
+      selector: '.converted-card',
+      vpWidth: 810,
+      styles: { padding: '16px' },
+    });
+    expect(queueMutationMock).toHaveBeenCalledWith({
+      type: 'updateClassRule',
+      filePath: 'app/globals.css',
+      selector: '.converted-card:hover',
+      styles: { opacity: '0.85' },
+    });
+    expect(queueMutationMock).toHaveBeenCalledWith({
+      type: 'updateStyles',
+      nodeId: 'card-1',
+      styles: { padding: '' },
+    });
+    expect(queueMutationMock).toHaveBeenCalledWith({
+      type: 'clearContainerStyles',
+      nodeId: 'card-1',
+    });
+    expect(queueMutationMock).toHaveBeenCalledWith({
+      type: 'updatePseudoStyle',
+      nodeId: 'card-1',
+      pseudo: 'hover',
+      styles: {},
+    });
+    expect(queueMutationMock).toHaveBeenCalledWith({
+      type: 'setNodeClasses',
+      nodeId: 'card-1',
+      className: 'hero-card glass converted-card',
+    });
+    expect(store.get(styleTargetAtom)).toMatchObject({
+      kind: 'class',
+      classes: ['converted-card'],
+      filePath: 'app/globals.css',
+    });
+  });
+
+  it('clears all inline, responsive, and pseudo styles via Clear styles menu item', () => {
+    const store = setupStore();
+    store.set(
+      codeAtom,
+      `'use client';
+export default function Page() {
+  return (
+    <>
+      <style>{\`@media (max-width: 810px) { [data-id="card-1"] { padding: 16px !important; } }\`}</style>
+      <div data-id="root">
+        <div data-id="card-1" style={{ padding: '24px' }} />
+      </div>
+    </>
+  );
+}`,
+    );
+
+    render(
+      <Provider store={store}>
+        <SelectorBar />
+      </Provider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Element style actions/i }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Clear styles/i }));
+
+    expect(queueMutationMock).toHaveBeenCalledWith({
+      type: 'updateStyles',
+      nodeId: 'card-1',
+      styles: { padding: '' },
+    });
+    expect(queueMutationMock).toHaveBeenCalledWith({
+      type: 'clearContainerStyles',
+      nodeId: 'card-1',
+    });
+    expect(queueMutationMock).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'setNodeClasses' }));
   });
 });
