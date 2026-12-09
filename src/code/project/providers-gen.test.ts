@@ -248,7 +248,8 @@ describe('generated providers — link attributes runtime', () => {
         })};`,
       );
 
-    expect(src).toContain('@revyme-providers v10');
+    expect(src).toContain('@revyme-providers v11');
+    expect(src).toContain('ThemeClassSync');
     const start = src.indexOf('const REVYME_ROUTE_MANIFEST');
     const end = src.indexOf('function ProvidersNavRuntime');
     const runtimeTs = src.slice(start, end);

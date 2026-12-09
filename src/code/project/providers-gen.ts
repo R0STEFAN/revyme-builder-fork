@@ -23,7 +23,7 @@ import { RTL_TEXT_CSS } from '@/shared/rtl-text';
 
 /** Version marker — bump when the template shape changes so older generated
  *  providers are upgraded on load. */
-export const PROVIDERS_MARKER = '@revyme-providers v10';
+export const PROVIDERS_MARKER = '@revyme-providers v11';
 
 const REVYME_PREFETCH_RUNTIME_JS = `const REVYME_ROUTE_MANIFEST: Record<string, any> = {};
 
@@ -402,9 +402,9 @@ export function buildProvidersSource(config: I18nConfig): string {
 /** ${PROVIDERS_MARKER} — GENERATED from i18n/config.json (single locale: ${singleCode}).
  *  The editor regenerates this file when locales change. Do not hand-edit. */
 
-import { Suspense, useEffect } from 'react';
+import { Suspense, useEffect, useLayoutEffect, useRef } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
-import { ThemeProvider } from 'next-themes';
+import { ThemeProvider, useTheme } from 'next-themes';
 import { NextIntlClientProvider } from 'next-intl';
 
 ${singleImport}
@@ -490,6 +490,35 @@ function ProvidersNavRuntime() {
   return null;
 }
 
+const useIsoLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+
+function ThemeClassSync({ locale }: { locale: string }) {
+  const pathname = usePathname();
+  const { resolvedTheme } = useTheme();
+  const mountedRef = useRef(false);
+
+  useIsoLayoutEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      return;
+    }
+    if (resolvedTheme !== 'dark' && resolvedTheme !== 'light') return;
+    const root = document.documentElement;
+    if (resolvedTheme === 'dark') {
+      root.classList.remove('light');
+      root.classList.add('dark');
+      root.style.colorScheme = 'dark';
+    } else {
+      root.classList.remove('dark');
+      root.classList.add('light');
+      root.style.colorScheme = 'light';
+    }
+  }, [resolvedTheme, locale, pathname]);
+
+  return null;
+}
+
 export function Providers({ children, locale: propLocale }: { children: React.ReactNode; locale?: string }) {
   const locale = propLocale || DEFAULT_LOCALE;
 
@@ -510,6 +539,7 @@ export function Providers({ children, locale: propLocale }: { children: React.Re
           <style dangerouslySetInnerHTML={{ __html: RTL_TEXT_CSS }} />
           <Suspense fallback={null}>
             <ProvidersNavRuntime />
+            <ThemeClassSync locale={locale} />
           </Suspense>
           {children}
         </div>
@@ -530,9 +560,9 @@ export function Providers({ children, locale: propLocale }: { children: React.Re
 /** ${PROVIDERS_MARKER} — GENERATED from i18n/config.json (locales: ${codes.join(', ')}).
  *  The editor regenerates this file when locales change. Do not hand-edit. */
 
-import { Suspense, useEffect, useState } from 'react';
+import { Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
-import { ThemeProvider } from 'next-themes';
+import { ThemeProvider, useTheme } from 'next-themes';
 import { NextIntlClientProvider } from 'next-intl';
 
 ${imports}
@@ -636,6 +666,35 @@ function ProvidersNavRuntime() {
   return null;
 }
 
+const useIsoLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+
+function ThemeClassSync({ locale }: { locale: string }) {
+  const pathname = usePathname();
+  const { resolvedTheme } = useTheme();
+  const mountedRef = useRef(false);
+
+  useIsoLayoutEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      return;
+    }
+    if (resolvedTheme !== 'dark' && resolvedTheme !== 'light') return;
+    const root = document.documentElement;
+    if (resolvedTheme === 'dark') {
+      root.classList.remove('light');
+      root.classList.add('dark');
+      root.style.colorScheme = 'dark';
+    } else {
+      root.classList.remove('dark');
+      root.classList.add('light');
+      root.style.colorScheme = 'light';
+    }
+  }, [resolvedTheme, locale, pathname]);
+
+  return null;
+}
+
 function ProvidersShell({
   children,
   locale,
@@ -655,6 +714,7 @@ function ProvidersShell({
           <style dangerouslySetInnerHTML={{ __html: RTL_TEXT_CSS }} />
           <Suspense fallback={null}>
             <ProvidersNavRuntime />
+            <ThemeClassSync locale={locale} />
           </Suspense>
           {children}
         </div>
