@@ -62,6 +62,8 @@ describe('Smooth Scroll codegen', () => {
     expect(SMOOTH_SCROLL_CONTROLLER_SOURCE).toContain('prefers-reduced-motion');
     // The mirrored resolver's regexes survive the template literal escaping.
     expect(SMOOTH_SCROLL_CONTROLLER_SOURCE).toContain('/^\\[\\.\\.\\..+\\]$/');
+    expect(SMOOTH_SCROLL_CONTROLLER_SOURCE).toContain('lenis.reset()');
+    expect(SMOOTH_SCROLL_CONTROLLER_SOURCE).toContain('onNativeScrollFix');
   });
 
   it('mounts once in <body> of the root layout, with the import, and still parses', () => {
