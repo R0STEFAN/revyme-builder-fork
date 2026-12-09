@@ -162,6 +162,29 @@ function ensureTranslationsScaffold(ast: t.File, namespace: string): string {
   return hookVarName;
 }
 
+/** Unwrap transparent text runtime wrappers like <RevymeSplitText> so translations target the inner text instead of appending outside the wrapper. */
+function resolveTextCarrierElement(el: t.JSXElement): t.JSXElement {
+  const nonWs = el.children.filter((c) => c.type !== 'JSXText' || c.value.trim().length > 0);
+  if (nonWs.length === 1 && nonWs[0].type === 'JSXElement') {
+    const inner = nonWs[0];
+    if (inner.openingElement.name.type === 'JSXIdentifier' && inner.openingElement.name.name === 'RevymeSplitText') {
+      return inner;
+    }
+  }
+  return el;
+}
+
+function hasDirectTranslationCall(children: t.JSXElement['children']): boolean {
+  return children.some((child) => {
+    if (child.type !== 'JSXExpressionContainer') return false;
+    const expr = child.expression;
+    if (expr.type !== 'CallExpression') return false;
+    if (expr.callee.type !== 'Identifier') return false;
+    if (expr.callee.name === 'useResponsiveText') return false;
+    return true;
+  });
+}
+
 export function transformTextToTranslation(
   code: string,
   nodeId: string,
@@ -184,26 +207,18 @@ export function transformTextToTranslation(
 
   // ─── Replace the targeted element's text with `{t('<key>')}` ──────────
   findFirstElementByDataId(ast, nodeId, (path) => {
+    const carrier = resolveTextCarrierElement(path.node);
+
     // If the children already contain a `t('<key>')` JSX expression, skip —
     // subsequent edits in any locale only update messages JSON, not JSX.
-    const alreadyTranslated = path.node.children.some((child: any) => {
-      if (child.type !== 'JSXExpressionContainer') return false;
-      const expr = child.expression;
-      if (expr.type !== 'CallExpression') return false;
-      if (expr.callee.type !== 'Identifier') return false;
-      // Match any `<id>(...)` call — covers `t(...)`, `tr(...)`, etc.
-      // The user could rename their hook variable; we just need to know
-      // SOMETHING is doing the translation already so we don't double-wrap.
-      return true;
-    });
-    if (alreadyTranslated) {
+    if (hasDirectTranslationCall(carrier.children)) {
       path.stop();
       return;
     }
 
     // Capture the original text (concatenate JSXText children, strip whitespace).
     const textParts: string[] = [];
-    for (const child of path.node.children) {
+    for (const child of carrier.children) {
       if (child.type === 'JSXText') textParts.push(child.value);
     }
     originalText = textParts.join('').replace(/\s+/g, ' ').trim();
@@ -214,7 +229,7 @@ export function transformTextToTranslation(
     // pure-text leaves; mixed content is left alone above by the caller.
     const newChildren: any[] = [];
     let inserted = false;
-    for (const child of path.node.children) {
+    for (const child of carrier.children) {
       if (child.type === 'JSXText' && child.value.trim()) {
         if (!inserted) {
           newChildren.push(
@@ -235,7 +250,7 @@ export function transformTextToTranslation(
         )
       );
     }
-    path.node.children = newChildren;
+    carrier.children = newChildren;
     changed = true;
     path.stop();
   });
@@ -512,6 +527,12 @@ export function nodeHasTranslationCall(code: string, nodeId: string): boolean {
   let found = false;
   findFirstElementByDataId(ast, nodeId, (path) => {
     if (richTranslationKeyOf(path.node.openingElement) !== null) { found = true; path.stop(); return; }
+    const carrier = resolveTextCarrierElement(path.node);
+    if (carrier !== path.node) {
+      found = hasDirectTranslationCall(carrier.children);
+      path.stop();
+      return;
+    }
     found = path.node.children.some((child: any) => {
       if (child.type !== 'JSXExpressionContainer') return false;
       const expr = child.expression;

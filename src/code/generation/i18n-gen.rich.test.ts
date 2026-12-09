@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { transformRichTextToTranslation, nodeHasTranslationCall, nodeHasRichTranslation } from './i18n-gen';
+import { transformTextToTranslation, transformRichTextToTranslation, nodeHasTranslationCall, nodeHasRichTranslation } from './i18n-gen';
 import { parseJSXToNodes } from '../parsing/parser';
 import { checkFile } from '../oracle/check-file';
 
@@ -50,5 +50,26 @@ describe('rich translation round trip', () => {
     const legacy = page.replace('<strong>hello</strong> my', "<strong>{t('t1__r0')}</strong> my");
     const r = transformRichTextToTranslation(legacy, 't1', 't1', 'home', (k) => (k === 't1__r0' ? 'hello' : ''));
     expect(r.originalHtml).toContain('<strong>hello</strong> my');
+  });
+});
+
+describe('transformTextToTranslation with RevymeSplitText', () => {
+  it('replaces text inside RevymeSplitText instead of appending beside the wrapper', () => {
+    const splitPage = `'use client';
+import React from 'react';
+import { RevymeSplitText } from '@revyme/runtime';
+export default function Page() {
+  return <div data-id="root" style={{ position: 'relative' }}>
+    <h1 data-id="hero-h1" style={{ fontSize: '48px' }}><RevymeSplitText spec={{ animationType: 'word' }}>Light and Silence</RevymeSplitText></h1>
+  </div>;
+}`;
+    const res = transformTextToTranslation(splitPage, 'hero-h1', 'hero-h1', 'home');
+    expect(res.changed).toBe(true);
+    expect(res.originalText).toBe('Light and Silence');
+    expect(res.code).toContain('<RevymeSplitText spec={{');
+    expect(res.code).toContain('{t("hero-h1")}</RevymeSplitText></h1>');
+    expect(res.code).not.toContain('Light and Silence');
+    expect(nodeHasTranslationCall(res.code, 'hero-h1')).toBe(true);
+    expect(transformTextToTranslation(res.code, 'hero-h1', 'hero-h1', 'home').changed).toBe(false);
   });
 });
