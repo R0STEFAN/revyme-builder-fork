@@ -157,6 +157,8 @@ function revymeBuildSrcSetForUrl(url: string): string {
     const clean = url.split('?')[0].split('#')[0];
     const dot = clean.lastIndexOf('.');
     if (dot !== -1) {
+      const ext = clean.slice(dot).toLowerCase();
+      if (ext !== '.jpg' && ext !== '.jpeg' && ext !== '.png' && ext !== '.webp') return '';
       const base = clean.slice(0, dot);
       const ws = [320, 640, 768, 1024, 1280, 1920];
       return ws.map((w) => base + '-' + w + 'w.webp ' + w + 'w').join(', ');

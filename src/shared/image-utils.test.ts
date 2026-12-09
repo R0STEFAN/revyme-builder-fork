@@ -49,4 +49,17 @@ describe('getUploadSrcSet', () => {
     expect(getUploadSrcSet('')).toBeUndefined();
     expect(getUploadSrcSet(null)).toBeUndefined();
   });
+
+  it('returns undefined for formats the export never rasterizes', () => {
+    // A vector logo has no -320w.webp siblings; advertising them 404s the
+    // browser into showing a broken image instead of the SVG.
+    expect(getUploadSrcSet('/api/uploads/studio-logo.svg')).toBeUndefined();
+    expect(getUploadSrcSet('/uploads/anim.gif')).toBeUndefined();
+    expect(getUploadSrcSet('/api/uploads/anim.avif')).toBeUndefined();
+  });
+
+  it('keeps variants for raster formats regardless of case and query', () => {
+    expect(getUploadSrcSet('/uploads/photo.PNG')).toContain('/uploads/photo-320w.webp 320w');
+    expect(getUploadSrcSet('/uploads/photo.jpeg?v=2')).toContain('/uploads/photo-1920w.webp 1920w');
+  });
 });

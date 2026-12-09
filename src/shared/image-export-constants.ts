@@ -64,6 +64,9 @@ export function getUploadSrcSet(src: string | undefined | null): string | undefi
   const clean = src.split('?')[0].split('#')[0];
   const lastDot = clean.lastIndexOf('.');
   if (lastDot === -1) return undefined;
+  // Only raster formats get -<w>w.webp variants from the optimizer below.
+  const ext = clean.slice(lastDot).toLowerCase();
+  if (ext !== '.jpg' && ext !== '.jpeg' && ext !== '.png' && ext !== '.webp') return undefined;
   const basePath = clean.slice(0, lastDot);
   const widths = [320, 640, 768, 1024, 1280, 1920];
   return widths.map(w => \`\${basePath}-\${w}w.webp \${w}w\`).join(', ');

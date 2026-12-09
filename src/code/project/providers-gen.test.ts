@@ -306,4 +306,29 @@ describe('generated providers — link attributes runtime', () => {
       delete (window as any).__revyme_prefetch_installed;
     }
   });
+
+  it('preloads a non-raster upload by href instead of a missing srcset variant', () => {
+    document.head.innerHTML = '';
+    (window as any).__revymePreloadedImgs = undefined;
+
+    const src = buildProvidersSource(CFG).replace(
+      'const REVYME_ROUTE_MANIFEST: Record<string, any> = {};',
+      `const REVYME_ROUTE_MANIFEST: Record<string, any> = ${JSON.stringify({
+        '/logo': { images: [{ src: '/api/uploads/studio-logo.svg', sizes: '100vw' }] },
+      })};`,
+    );
+
+    const start = src.indexOf('const REVYME_ROUTE_MANIFEST');
+    const end = src.indexOf('function ProvidersNavRuntime');
+    const compiled = ts.transpileModule(src.slice(start, end), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+    }).outputText;
+    const run = new Function(`${compiled}\nreturn { revymePreloadForHref };`)();
+
+    run.revymePreloadForHref('/logo');
+    const links = Array.from(document.head.querySelectorAll('link[rel="preload"]')) as HTMLLinkElement[];
+    expect(links).toHaveLength(1);
+    expect(links[0].getAttribute('imagesrcset')).toBeNull();
+    expect(links[0].getAttribute('href')).toBe('/api/uploads/studio-logo.svg');
+  });
 });

@@ -4,6 +4,11 @@ import type { CmsImageOptimizationConfig } from '@/code/project/cms-api-config';
 
 export const RESPONSIVE_IMAGE_WIDTHS = [320, 640, 768, 1024, 1280, 1920] as const;
 
+/** Formats the export optimizer rasterizes into -<w>w.webp variants (see
+ *  OPTIMIZE_IMAGES_SCRIPT). Anything else — SVG, GIF, AVIF — ships as its single
+ *  original file, so advertising variant URLs would 404 into a broken image. */
+const RESPONSIVE_VARIANT_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
+
 export interface InferImageSizesOptions {
   width?: string | number | null;
   maxWidth?: string | number | null;
@@ -77,7 +82,7 @@ export function inferImageSizes(options?: InferImageSizesOptions | null): string
 
 /**
  * Generate responsive srcSet for image URLs hosted in uploads (/uploads/ or /api/uploads/).
- * Returns undefined for non-upload or non-string sources.
+ * Returns undefined for non-upload, non-string, and non-rasterizable sources.
  */
 export function getUploadSrcSet(src: string | undefined | null): string | undefined {
   if (!src || typeof src !== 'string') return undefined;
@@ -85,6 +90,7 @@ export function getUploadSrcSet(src: string | undefined | null): string | undefi
   const clean = src.split('?')[0].split('#')[0];
   const lastDot = clean.lastIndexOf('.');
   if (lastDot === -1) return undefined;
+  if (!RESPONSIVE_VARIANT_EXTS.has(clean.slice(lastDot).toLowerCase())) return undefined;
   const basePath = clean.slice(0, lastDot);
   return RESPONSIVE_IMAGE_WIDTHS.map((w) => `${basePath}-${w}w.webp ${w}w`).join(', ');
 }
