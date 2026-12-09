@@ -576,9 +576,10 @@ export function checkFile(
         IMPORT_ALLOWLIST.some((re) => re.test(src)) ||
         (isCodeComponent && CODE_COMPONENT_IMPORT_ALLOWLIST.some((re) => re.test(src)));
       if (!allowed) {
+        const extra = isCodeComponent ? ', lucide-react, clsx, embla-carousel*, ./<sibling>' : '';
         v.push({
           code: 'FORBIDDEN_IMPORT', tier: 2, line: path.node.loc?.start.line,
-          message: `Cannot import "${src}" — it does not resolve in this builder. Allowed imports: react, react-dom, framer-motion, next/*, next-themes, @revyme/runtime, @/components/*, @/icons/*, @/overrides/*, and marketplace share bundles (https://assets.revyme.app/components|vectors/<name>@<hash>.js — discover free ones via the marketplace browse tool). CSS imports are forbidden: all styling is inline style objects (that is what the properties panel edits).`,
+          message: `Cannot import "${src}" — it does not resolve in this builder. Allowed imports: react, react-dom, framer-motion, next/*, next-themes, next-intl, @revyme/runtime, @/components/*, @/icons/*, @/overrides/*${extra}, and marketplace share bundles (https://assets.revyme.app/components|vectors/<name>@<hash>.js — discover free ones via the marketplace browse tool). CSS imports are forbidden: all styling is inline style objects or app/globals.css class rules.`,
         });
       }
     },

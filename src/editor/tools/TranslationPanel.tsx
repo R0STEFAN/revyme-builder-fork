@@ -236,6 +236,20 @@ function LocaleField({ label, isDefault, initialValue, placeholder, onCommit }: 
         {isDefault && (
           <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-[var(--bg-hover)] text-[var(--text-disabled)]">Default</span>
         )}
+        {!isDefault && !value && placeholder.trim().length > 0 && (
+          <button
+            type="button"
+            data-translation-keep-default
+            title="Use default text and mark as translated"
+            onClick={() => {
+              setValue(placeholder);
+              onCommit(placeholder);
+            }}
+            className="ml-auto text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition-colors"
+          >
+            Same as default
+          </button>
+        )}
       </div>
       <textarea
         value={value}
@@ -295,8 +309,14 @@ function TranslationProgressPill() {
     let translated = 0;
     for (const [, n] of nodes) {
       if (isTextTranslatable(n)) {
-        total++;
-        if (readTranslationText({ filePath, key: n.id, locale: activeLocale }) !== null) translated++;
+        const stored = readTranslationText({ filePath, key: n.id, locale: activeLocale });
+        const hasLetters = /\p{L}/u.test(n.textContent ?? '');
+        if (stored !== null) {
+          total++;
+          translated++;
+        } else if (n.translationKey || n.richTranslation || hasLetters) {
+          total++;
+        }
       }
       for (const attr of localizableAttrs(n)) {
         total++;
