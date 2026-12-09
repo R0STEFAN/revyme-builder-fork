@@ -667,7 +667,15 @@ export class LocalServerManager {
           },
         );
       }
-      fs.writeFileSync(fullPath, fileContent, 'utf-8');
+      const dataUrlBase64Match =
+        relativePath.startsWith('public/') && typeof fileContent === 'string'
+          ? /^data:[^;]+;base64,(.+)$/.exec(fileContent)
+          : null;
+      if (dataUrlBase64Match) {
+        fs.writeFileSync(fullPath, Buffer.from(dataUrlBase64Match[1], 'base64'));
+      } else {
+        fs.writeFileSync(fullPath, fileContent, 'utf-8');
+      }
     }
 
     // Always refresh scaffold defaults unless the project supplies explicit overrides in `files`
@@ -913,11 +921,12 @@ export class LocalServerManager {
           if (!srcFile) continue;
           const destFile = path.join(targetPath, file);
           try {
-            if (!fs.existsSync(destFile) || fs.statSync(srcFile).mtimeMs > fs.statSync(destFile).mtimeMs) {
+            const srcStat = fs.statSync(srcFile);
+            const destStat = fs.existsSync(destFile) ? fs.statSync(destFile) : null;
+            if (!destStat || srcStat.mtimeMs > destStat.mtimeMs || srcStat.size !== destStat.size) {
               fs.copyFileSync(srcFile, destFile);
               try {
-                const stat = fs.statSync(srcFile);
-                fs.utimesSync(destFile, stat.atime, stat.mtime);
+                fs.utimesSync(destFile, srcStat.atime, srcStat.mtime);
               } catch {
                 // ignore
               }

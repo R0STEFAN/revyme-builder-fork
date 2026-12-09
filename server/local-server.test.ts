@@ -312,6 +312,33 @@ describe('LocalServerManager', () => {
       }
     });
 
+    it('decodes base64 data-URL upload entries in files map to binary bytes without clobbering synced binaries', () => {
+      const prevEnv = process.env.REVYME_DATA_DIR;
+      process.env.REVYME_DATA_DIR = TEST_STORAGE_DIR;
+      const uploadsDir = path.join(TEST_STORAGE_DIR, 'uploads');
+      fs.mkdirSync(uploadsDir, { recursive: true });
+      const rawPngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+      const uploadPath = path.join(uploadsDir, 'hero-portrait.png');
+      fs.writeFileSync(uploadPath, rawPngHeader);
+      const past = new Date(Date.now() - 60_000);
+      fs.utimesSync(uploadPath, past, past);
+
+      try {
+        const files: Record<string, string> = {
+          'app/page.tsx': 'export default () => <div><img src="/api/uploads/hero-portrait.png" alt="Hero" /><img src="/images/badge.png" alt="Badge" /></div>;',
+          'public/api/uploads/hero-portrait.png': `data:image/png;base64,${rawPngHeader.toString('base64')}`,
+          'public/images/badge.png': `data:image/png;base64,${rawPngHeader.toString('base64')}`,
+        };
+        const targetDir = manager.exportProject('test-base64-decode', files);
+        const writtenUpload = fs.readFileSync(path.join(targetDir, 'public', 'api', 'uploads', 'hero-portrait.png'));
+        const writtenImage = fs.readFileSync(path.join(targetDir, 'public', 'images', 'badge.png'));
+        expect(writtenUpload).toEqual(rawPngHeader);
+        expect(writtenImage).toEqual(rawPngHeader);
+      } finally {
+        restoreDataDir(prevEnv);
+      }
+    });
+
     it('optimizes images in public/uploads producing responsive WebP variants and ignores invalid images gracefully', async () => {
       const prevEnv = process.env.REVYME_DATA_DIR;
       process.env.REVYME_DATA_DIR = TEST_STORAGE_DIR;
