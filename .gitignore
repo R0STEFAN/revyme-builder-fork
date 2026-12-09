@@ -57,3 +57,6 @@ oss-release-plan/
 scratch/
 .test-local-server/
 .codex/
+
+# local project link state (machine-specific, never commit)
+.revymelocal/

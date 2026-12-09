@@ -7,11 +7,7 @@
           "node",
           "packages/cli/dist/main.js",
           "mcp"
-        ],
-        "environment": {
-          "REVYME_PROJECT_ID": "proj-1796809494005-m1ep38",
-          "REVYME_BRANCH_ID": "main"
-        }
+        ]
       }
     }
   }
