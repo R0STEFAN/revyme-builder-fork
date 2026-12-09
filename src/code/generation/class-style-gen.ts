@@ -126,11 +126,34 @@ function cleanupEmptyMediaBlock(css: string, mediaMaxWidth: number): string {
   return css;
 }
 
+/** True when an `@media` block only wraps `:root` tokens (never mix class rules into it or reorder it). */
+function isRootTokenMediaBlock(css: string, block: { openBrace: number; closeBrace: number }): boolean {
+  const inner = css.slice(block.openBrace + 1, block.closeBrace);
+  return /^\s*:root(?:\b|[\s.:[{])/.test(inner) && parseCssClassRules(inner, '__scan__', 'globals').length === 0;
+}
+
+/** Splice `blockText` immediately before byte offset `insertAt`, preserving clean blank-line spacing. */
+function insertBlockBefore(css: string, insertAt: number, blockText: string): string {
+  const before = css.slice(0, insertAt).replace(/[ \t\r\n]+$/, '');
+  const after = css.slice(insertAt).replace(/^[ \t]+/, '');
+  const prefix = before.length > 0 ? `${before}\n\n` : '';
+  const body = blockText.replace(/\s+$/, '');
+  return `${prefix}${body}\n\n${after}`;
+}
+
+/** Append `blockText` cleanly at the end of `css`. */
+function appendBlockAtEnd(css: string, blockText: string): string {
+  const base = css.trim().length > 0 ? `${css.replace(/\s+$/, '')}\n\n` : '';
+  const body = blockText.replace(/\s+$/, '');
+  return `${base}${body}\n`;
+}
+
 /**
  * Create, update, or delete declarations on a class-anchored CSS rule using byte-range splicing.
  * Empty string `''` deletes a property; if all declarations become empty (and `!options?.keepEmpty`),
  * the rule (and any now-empty `@media` wrapper) is removed.
- * Always emits unlayered CSS without `!important`.
+ * Always emits unlayered CSS without `!important`, keeping base rules above class `@media`
+ * blocks and keeping `@media (max-width: Npx)` blocks sorted widest-first.
  */
 export function updateClassRuleInCode(
   css: string,
@@ -189,9 +212,10 @@ export function updateClassRuleInCode(
     return css;
   }
 
+  const classMediaBlocks = findMediaBlockRanges(css).filter((b) => !isRootTokenMediaBlock(css, b));
+
   if (options?.mediaMaxWidth !== undefined) {
-    const blocks = findMediaBlockRanges(css);
-    const targetMedia = blocks.find((b) => b.maxWidth === options.mediaMaxWidth);
+    const targetMedia = classMediaBlocks.find((b) => b.maxWidth === options.mediaMaxWidth);
     if (targetMedia) {
       const mediaIndent = getLineIndentAt(css, targetMedia.start);
       const innerIndent = `${mediaIndent}  `;
@@ -204,15 +228,21 @@ export function updateClassRuleInCode(
     }
 
     const formattedRule = formatClassRule(normalizedSelector, nextStyles, '  ');
-    const mediaBlock = `@media (max-width: ${options.mediaMaxWidth}px) {\n  ${formattedRule}\n}\n`;
-    const base = css.trim().length > 0 ? `${css.replace(/\s+$/, '')}\n\n` : '';
-    return `${base}${mediaBlock}`;
+    const mediaBlock = `@media (max-width: ${options.mediaMaxWidth}px) {\n  ${formattedRule}\n}`;
+    const narrowerMedia = classMediaBlocks.find((b) => b.maxWidth < options.mediaMaxWidth!);
+    if (narrowerMedia) {
+      return insertBlockBefore(css, narrowerMedia.start, mediaBlock);
+    }
+    return appendBlockAtEnd(css, mediaBlock);
   }
 
-  // Emit UNLAYERED at root level (never wrap in @layer so unlayered resets never override classes)
+  // Emit UNLAYERED at root level (never wrap in @layer so unlayered resets never override classes),
+  // placed BEFORE any existing class @media blocks so base rules never shadow responsive overrides.
   const formattedRule = formatClassRule(normalizedSelector, nextStyles, '');
-  const base = css.trim().length > 0 ? `${css.replace(/\s+$/, '')}\n\n` : '';
-  return `${base}${formattedRule}\n`;
+  if (!options?.layer && classMediaBlocks.length > 0) {
+    return insertBlockBefore(css, classMediaBlocks[0].start, formattedRule);
+  }
+  return appendBlockAtEnd(css, formattedRule);
 }
 
 /**

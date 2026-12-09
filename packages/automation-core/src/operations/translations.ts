@@ -178,10 +178,10 @@ export const translationsSetOperation: Operation<
           nodeId: z.string().min(1),
           text: z.string(),
           rich: z.boolean().optional(),
-        }),
+        }).strict(),
       )
       .min(1, 'Items array must contain at least one translation'),
-  }),
+  }).strict(),
   async execute(snapshot, input) {
     const sync = syncSnapshotToProjectFS(snapshot);
     const config = getI18nConfig();

@@ -65,7 +65,8 @@ describe('sections.insert: base layouts', () => {
     const css = styleBlockOf(code);
     expect(css).toContain('[data-id="section-layout-grid"] { padding-top: var(--space-section-medium-md) !important;');
     expect(css).toContain('[data-id="lay-grid-items"] { grid-template-columns: repeat(2, 1fr) !important;');
-    expect(css).toContain('@media (max-width: 390px)');
+    expect(css).toContain('@media (max-width: 1199px) and (min-width: 809.02px)');
+    expect(css).toContain('@media (max-width: 809px)');
     expect(css).toContain('[data-id="lay-grid-items"] { grid-template-columns: 1fr !important;');
 
     // insertIndex 0 put the section before the existing child.

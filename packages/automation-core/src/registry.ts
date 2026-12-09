@@ -246,15 +246,31 @@ export class OperationRegistry {
       };
     }
 
-    // Normalize path parameter aliases (filePath, targetFile, path) across all operations
+    // Normalize path parameter aliases (filePath, targetFile, path) across operations without injecting
+    // undeclared alias keys that would trip .strict() schemas.
     let normalizedInput = input;
     if (input && typeof input === 'object' && !Array.isArray(input)) {
       const obj = { ...(input as Record<string, unknown>) };
+      const shape = (op.inputSchema as { shape?: Record<string, unknown> })?.shape;
+      const shapeKeys = shape && typeof shape === 'object' ? new Set(Object.keys(shape)) : null;
+      const acceptsAnyPath = shapeKeys
+        ? shapeKeys.has('filePath') || shapeKeys.has('targetFile') || shapeKeys.has('path')
+        : true;
       const pathVal = obj.filePath ?? obj.targetFile ?? obj.path;
-      if (typeof pathVal === 'string' && pathVal.length > 0) {
-        if (obj.filePath === undefined) obj.filePath = pathVal;
-        if (obj.targetFile === undefined) obj.targetFile = pathVal;
-        if (obj.path === undefined) obj.path = pathVal;
+      if (acceptsAnyPath && typeof pathVal === 'string' && pathVal.length > 0) {
+        if (shapeKeys) {
+          for (const alias of ['filePath', 'targetFile', 'path'] as const) {
+            if (shapeKeys.has(alias)) {
+              if (obj[alias] === undefined) obj[alias] = pathVal;
+            } else {
+              delete obj[alias];
+            }
+          }
+        } else {
+          if (obj.filePath === undefined) obj.filePath = pathVal;
+          if (obj.targetFile === undefined) obj.targetFile = pathVal;
+          if (obj.path === undefined) obj.path = pathVal;
+        }
       }
       normalizedInput = obj;
     }

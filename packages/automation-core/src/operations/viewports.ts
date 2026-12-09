@@ -58,7 +58,7 @@ export const viewportsListOperation: Operation<
   ownerTask: 'T07',
   inputSchema: z.object({
     filePath: z.string().optional(),
-  }),
+  }).strict(),
   async execute(snapshot, input) {
     const code = input.filePath ? snapshot.files.get(input.filePath) : undefined;
     const configured = resolveProjectViewports(code, snapshot);
@@ -104,7 +104,7 @@ export const viewportsSetOverrideOperation: Operation<
     styles: z.record(z.string(), z.string()),
     beside: z.string().min(1).optional(),
     side: z.enum(['right', 'below', 'left', 'above']).optional(),
-  }),
+  }).strict(),
   async execute(snapshot, input) {
     validateStylesNotForbiddenAuto(input.styles);
     const normalizedStyles = normalizeStylePatch(input.styles);

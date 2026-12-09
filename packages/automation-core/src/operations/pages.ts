@@ -5,6 +5,7 @@ import { defaultRegistry } from '../registry';
 import * as t from '@babel/types';
 import { parseJSX, traverse } from '@/code/parsing/ast-utils';
 import { generate } from '@/code/generation/generator-utils';
+import { defaultCanvasBlock } from '@/code/project/canvas-config';
 
 const TEMPLATE_PAGE_ROOT_STYLE = {
   position: 'relative',
@@ -332,18 +333,7 @@ export default function Page() {
 
     const clientCode = `'use client';
 
-/** @canvas {
-  "viewports": [
-    { "id": "desktop", "label": "Desktop", "width": 1200, "height": "auto", "isPrimary": true, "order": 0 },
-    { "id": "tablet", "label": "Tablet", "width": 810, "height": "auto", "isPrimary": false, "order": 1 },
-    { "id": "mobile", "label": "Mobile", "width": 390, "height": "auto", "isPrimary": false, "order": 2 }
-  ],
-  "positions": {
-    "desktop": { "x": 0, "y": 0 },
-    "tablet": { "x": 1260, "y": 0 },
-    "mobile": { "x": 2130, "y": 0 }
-  }
-} */
+${defaultCanvasBlock({ height: 'auto' })}
 
 import React from 'react';
 

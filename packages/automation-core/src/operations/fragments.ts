@@ -20,6 +20,7 @@ import { parsePresetTokens } from '@/code/generation/preset-gen';
 import { groupTypographyPresets, upsertTypographyResponsiveBlock, type TypoPreset } from './typography';
 
 import { parseCanvasConfig, updateCanvasConfigInCode, defaultViewports, defaultPositions } from '@/code/project/canvas-config';
+import { isStartModelLadder } from '@/code/project/breakpoint-ladder';
 import { updateContainerQueryStyle } from '@/code/generation/generator-styles';
 import { DEFAULT_VIEWPORTS } from './viewports';
 import { BREAKPOINT_ALIASES, resolveBreakpointWidth, resolveProjectViewports } from './styles';
@@ -278,13 +279,24 @@ function ensureStandardViewportsInCode(code: string, force: boolean): string {
   let positions = hasViewports ? { ...canvas!.positions } : defaultPositions(viewports);
   let changed = false;
 
-  for (const stdVp of DEFAULT_VIEWPORTS) {
+  const startModel = isStartModelLadder(viewports);
+  const primaryVp = viewports.find((v) => v.isPrimary) ?? viewports[0];
+  const standardViewports: Array<{ id: string; label: string; width: number; designWidth?: number }> = startModel
+    ? defaultViewports().map((vp) =>
+        vp.id === 'tablet' && primaryVp && primaryVp.width > (vp.designWidth ?? vp.width)
+          ? { id: vp.id, label: vp.label, width: primaryVp.width - 1, designWidth: vp.designWidth }
+          : { id: vp.id, label: vp.label, width: vp.width, ...(vp.designWidth ? { designWidth: vp.designWidth } : {}) },
+      )
+    : DEFAULT_VIEWPORTS.map((vp) => ({ id: vp.id, label: vp.name, width: vp.width }));
+
+  for (const stdVp of standardViewports) {
     const exists = viewports.some(
       (v) =>
         v.id.toLowerCase() === stdVp.id.toLowerCase() ||
-        v.label.toLowerCase() === stdVp.name.toLowerCase() ||
+        v.label.toLowerCase() === stdVp.label.toLowerCase() ||
         v.width === stdVp.width ||
-        v.designWidth === stdVp.width
+        v.designWidth === stdVp.width ||
+        (stdVp.designWidth !== undefined && (v.designWidth === stdVp.designWidth || v.width === stdVp.designWidth)),
     );
     if (!exists) {
       const rightmost = viewports.reduce((right, v) => {
@@ -293,10 +305,11 @@ function ensureStandardViewportsInCode(code: string, force: boolean): string {
         return Math.max(right, pos.x + renderedW);
       }, 0);
 
-      const added = {
+      const added: ViewportConfig = {
         id: stdVp.id,
-        label: stdVp.name,
+        label: stdVp.label,
         width: stdVp.width,
+        ...(stdVp.designWidth !== undefined ? { designWidth: stdVp.designWidth } : {}),
         isPrimary: false,
         order: Math.max(-1, ...viewports.map((v) => v.order ?? 0)) + 1,
         x: rightmost + VIEWPORT_GAP,

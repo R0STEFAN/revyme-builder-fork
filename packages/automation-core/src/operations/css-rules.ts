@@ -94,7 +94,7 @@ const cssRuleInputSchema = z.object({
   breakpoint: z.union([z.string(), z.number()]).optional().describe('Optional responsive breakpoint ("tablet", "mobile", "md", "sm", or pixel width)'),
   layer: z.string().optional(),
   keepEmpty: z.boolean().optional(),
-});
+}).strict();
 
 // 1. cssRules.list
 export const cssRulesListOperation: Operation<
@@ -110,7 +110,7 @@ export const cssRulesListOperation: Operation<
   ownerTask: 'T26',
   inputSchema: z.object({
     filePath: z.string().optional().describe('Optional CSS or TSX file path to inspect; defaults to app/globals.css + active page'),
-  }),
+  }).strict(),
   async execute(snapshot, input) {
     if (input.filePath) {
       if (!snapshot.files.has(input.filePath)) {
@@ -163,7 +163,7 @@ export const cssRulesSetOperation: Operation<
   ownerTask: 'T26',
   inputSchema: cssRuleInputSchema.extend({
     filePath: z.string().optional().describe('Target CSS or page TSX file path (defaults to "app/globals.css")'),
-  }),
+  }).strict(),
   async execute(snapshot, input) {
     const targetPath = resolveCssFileTarget(snapshot, input.filePath);
     const selector = validateClassSelector(input.selector);
@@ -231,7 +231,7 @@ export const cssRulesBatchSetOperation: Operation<
   inputSchema: z.object({
     filePath: z.string().optional().describe('Target CSS or page TSX file path (defaults to "app/globals.css")'),
     rules: z.array(cssRuleInputSchema).min(1),
-  }),
+  }).strict(),
   async execute(snapshot, input) {
     const targetPath = resolveCssFileTarget(snapshot, input.filePath);
     const isCssFile = targetPath.endsWith('.css');
@@ -291,7 +291,7 @@ export const cssRulesRemoveOperation: Operation<
     filePath: z.string().optional().describe('Target CSS or page TSX file path (defaults to "app/globals.css")'),
     selector: z.string().min(1),
     breakpoint: z.union([z.string(), z.number()]).optional(),
-  }),
+  }).strict(),
   async execute(snapshot, input) {
     const targetPath = resolveCssFileTarget(snapshot, input.filePath);
     const selector = validateClassSelector(input.selector);

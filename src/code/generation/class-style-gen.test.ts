@@ -72,4 +72,36 @@ describe('class-style-gen', () => {
     expect(rules2[1].selector).toBe('.card:hover');
     expect(rules2[1].styles).toEqual({ transform: 'translateY(-4px)' });
   });
+
+  it('keeps base class rules above @media blocks and sorts @media blocks widest-first without touching :root token queries', () => {
+    const withTokensAndMobile = [
+      ':root { --typo-h1-size: 76px; }',
+      '@media (max-width: 809px) {',
+      '  :root { --typo-h1-size: 44px; }',
+      '}',
+      '',
+      '.old-base { color: black; }',
+      '',
+      '@media (max-width: 640px) {',
+      '  .grid { grid-template-columns: 1fr; }',
+      '}',
+      '',
+    ].join('\n');
+
+    // Adding a wider @media (max-width: 810px) must insert BEFORE @media (max-width: 640px)
+    const withTablet = updateClassRuleInCode(withTokensAndMobile, '.grid', { gridTemplateColumns: 'repeat(2, 1fr)' }, { mediaMaxWidth: 810 });
+    expect(withTablet.indexOf('@media (max-width: 810px)')).toBeLessThan(withTablet.indexOf('@media (max-width: 640px)'));
+
+    // Adding a base rule later must still place it BEFORE @media (max-width: 810px) and AFTER :root tokens
+    const withLateBase = updateClassRuleInCode(withTablet, '.grid', { gridTemplateColumns: 'repeat(4, 1fr)' });
+    const rootTokenMediaIdx = withLateBase.indexOf('@media (max-width: 809px)');
+    const baseGridIdx = withLateBase.indexOf('.grid {\n  grid-template-columns: repeat(4, 1fr);');
+    const tabletMediaIdx = withLateBase.indexOf('@media (max-width: 810px)');
+    const mobileMediaIdx = withLateBase.indexOf('@media (max-width: 640px)');
+
+    expect(rootTokenMediaIdx).toBeGreaterThan(-1);
+    expect(baseGridIdx).toBeGreaterThan(rootTokenMediaIdx);
+    expect(baseGridIdx).toBeLessThan(tabletMediaIdx);
+    expect(tabletMediaIdx).toBeLessThan(mobileMediaIdx);
+  });
 });

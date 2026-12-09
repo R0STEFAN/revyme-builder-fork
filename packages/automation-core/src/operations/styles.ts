@@ -206,7 +206,7 @@ export const stylesGetOperation: Operation<
     filePath: z.string().optional(),
     nodeId: z.string().min(1),
     variantName: z.string().min(1).optional(),
-  }),
+  }).strict(),
   async execute(snapshot, input) {
     const { code } = getTargetFile(snapshot, input.filePath);
     const nodes = parseJSXToNodes(code);
@@ -324,7 +324,7 @@ export const stylesSetOperation: Operation<
     breakpoint: z.union([z.string(), z.number()]).optional(),
     pseudo: z.string().optional(),
     variantName: z.string().min(1).optional(),
-  }),
+  }).strict(),
   async execute(snapshot, input) {
     validateStylesNotForbiddenAuto(input.styles);
     const normalizedStyles = normalizeStylePatch(input.styles, {}, undefined, 'style', {
@@ -391,7 +391,7 @@ export const stylesRemoveOperation: Operation<
     breakpoint: z.union([z.string(), z.number()]).optional(),
     pseudo: z.string().optional(),
     variantName: z.string().min(1).optional(),
-  }),
+  }).strict(),
   async execute(snapshot, input) {
     const { path, code } = getTargetFile(snapshot, input.filePath);
     const { node, effectiveNodeId } = resolveTargetNode(parseJSXToNodes(code), input.nodeId);

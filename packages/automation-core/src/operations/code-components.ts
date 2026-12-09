@@ -86,7 +86,7 @@ export const codeComponentsCreateInputSchema = z.object({
   defaultWidth: z.union([z.number().positive(), z.string().regex(FLUID_DIM_RE, 'Expected px number or 100%/auto/fit-content/fill')]).optional(),
   defaultHeight: z.union([z.number().positive(), z.string().regex(FLUID_DIM_RE, 'Expected px number or 100%/auto/fit-content/fill')]).optional(),
   isSection: z.boolean().optional(),
-});
+}).strict();
 
 export type CodeComponentsCreateInput = z.infer<typeof codeComponentsCreateInputSchema>;
 

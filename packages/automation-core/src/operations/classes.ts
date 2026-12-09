@@ -64,7 +64,7 @@ export const classesSetOperation: Operation<
     filePath: z.string().optional(),
     nodeId: z.string().min(1),
     className: z.string().describe('Space-separated CSS class list; empty/whitespace removes the className attribute'),
-  }),
+  }).strict(),
   async execute(snapshot, input) {
     const { path, code } = getTargetFile(snapshot, input.filePath);
     const { node, effectiveNodeId } = resolveTargetNode(parseJSXToNodes(code), input.nodeId);
@@ -107,7 +107,7 @@ export const classesAddOperation: Operation<
     filePath: z.string().optional(),
     nodeId: z.string().min(1),
     classes: z.array(z.string().min(1)).min(1),
-  }),
+  }).strict(),
   async execute(snapshot, input) {
     const { path, code } = getTargetFile(snapshot, input.filePath);
     const { node, effectiveNodeId } = resolveTargetNode(parseJSXToNodes(code), input.nodeId);
@@ -155,7 +155,7 @@ export const classesRemoveOperation: Operation<
     filePath: z.string().optional(),
     nodeId: z.string().min(1),
     classes: z.array(z.string().min(1)).min(1),
-  }),
+  }).strict(),
   async execute(snapshot, input) {
     const { path, code } = getTargetFile(snapshot, input.filePath);
     const { node, effectiveNodeId } = resolveTargetNode(parseJSXToNodes(code), input.nodeId);

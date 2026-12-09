@@ -807,15 +807,15 @@ export default function Page() {
     expect(result.warnings).toEqual([]);
     expect(config.viewports.map((v) => v.id)).toEqual(['desktop', 'tablet', 'mobile']);
     expect(config.viewports.find((v) => v.id === 'desktop')).toMatchObject({ width: 1200, isPrimary: true, height: 'auto' });
-    expect(config.viewports.find((v) => v.id === 'tablet')).toMatchObject({ width: 810, isPrimary: false });
-    expect(config.viewports.find((v) => v.id === 'mobile')).toMatchObject({ width: 390, isPrimary: false });
+    expect(config.viewports.find((v) => v.id === 'tablet')).toMatchObject({ width: 1199, designWidth: 810, isPrimary: false });
+    expect(config.viewports.find((v) => v.id === 'mobile')).toMatchObject({ width: 809, designWidth: 390, isPrimary: false });
     for (const v of config.viewports) {
       expect(config.positions[v.id]).toBeDefined();
     }
-    // Bands are keyed by the widths of the tiles that were just declared
+    // Start-model bands cover tablets (809.02–1199px) and all phones (<= 809px) while keeping 810/390 canvas tiles
     const css = styleBlockOf(code);
-    expect(css).toContain('@media (max-width: 810px) and (min-width: 390.02px) {');
-    expect(css).toContain('@media (max-width: 390px) {');
+    expect(css).toContain('@media (max-width: 1199px) and (min-width: 809.02px) {');
+    expect(css).toContain('@media (max-width: 809px) {');
 
     expect(checkFile(code, { kind: 'page' }).map((v) => v.code)).not.toContain('CANVAS_VIEWPORT_BREAKPOINT_MISMATCH');
   });
@@ -845,8 +845,8 @@ export default function Page() {
     expect(code.indexOf('/** @canvas')).toBeGreaterThan(code.indexOf("'use client'"));
     expect(code.indexOf('/** @canvas')).toBeLessThan(code.indexOf("import React"));
     const css = styleBlockOf(code);
-    expect(css).toContain('@media (max-width: 810px) and (min-width: 390.02px) {');
-    expect(css).toContain('@media (max-width: 390px) {');
+    expect(css).toContain('@media (max-width: 1199px) and (min-width: 809.02px) {');
+    expect(css).toContain('@media (max-width: 809px) {');
   });
 
   it('leaves the viewports of a page that declares none alone when the fragment has no responsive overrides', async () => {

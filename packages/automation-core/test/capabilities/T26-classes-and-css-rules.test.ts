@@ -153,6 +153,34 @@ describe('T26: classes.*, cssRules.*, fragments({ css }), and meta.guide', () =>
     expect(resRemove.changes[0].content).not.toContain('@media (max-width: 390px)');
   });
 
+  it('rejects unrecognized keys like vpWidth on cssRules and styles schemas instead of stripping them', () => {
+    const batchOp = defaultRegistry.get('cssRules.batchSet')!;
+    const setOp = defaultRegistry.get('cssRules.set')!;
+    const stylesSetOp = defaultRegistry.get('styles.set')!;
+
+    expect(
+      batchOp.inputSchema.safeParse({
+        rules: [{ selector: '.card', vpWidth: 810, styles: { padding: '12px' } }],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      setOp.inputSchema.safeParse({
+        selector: '.card',
+        vpWidth: 810,
+        styles: { padding: '12px' },
+      }).success,
+    ).toBe(false);
+
+    expect(
+      stylesSetOp.inputSchema.safeParse({
+        nodeId: 'n1',
+        vpWidth: 810,
+        styles: { padding: '12px' },
+      }).success,
+    ).toBe(false);
+  });
+
   it('supports cssRules.set and cssRules.remove targeting a page <style> block', async () => {
     const setOp = defaultRegistry.get('cssRules.set')!;
     const removeOp = defaultRegistry.get('cssRules.remove')!;
