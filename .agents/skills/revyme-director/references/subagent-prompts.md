@@ -70,7 +70,7 @@ HOW THE ENGINE HELPS YOU:
   - Cascades inherited text styles from wrapper containers to leaf text elements.
   - Adds position: 'relative', data-pinned="true" on absolute nodes, flex: '0 0 auto', string order, and auto-wires <form>/<input>.
   - Expands inset and logical spacing (paddingInline, marginBlock), normalizes solid background -> backgroundColor, folds backgroundColor + backgroundImage into gradients, preserves CSS transition* properties by default, and sorts shorthand order.
-  - fragments.insert({ jsx, css }) and cssRules.batchSet merge unlayered CSS rules (no !important) into app/globals.css (or page <style> via cssTarget: 'page') so className, @keyframes, and descendant :hover rules render and stay editable in StylesTool.
+  - fragments.insert({ jsx, css }) and cssRules.batchSet merge unlayered CSS rules (no !important) into app/globals.css (or page <style> via cssTarget: 'page') with auto-sorted cascade (base rules above descending @media blocks; strict `breakpoint` key, never `vpWidth`) so className, @keyframes, and descendant :hover rules render and stay editable in StylesTool.
 - validatePlan only blocks Tier 3 fatal errors (SYNTAX_ERROR, UNRESOLVED_IMPORT, DUPLICATE_DATA_ID, missing form destination, invalid image src, crashers).
 
 RULES:
@@ -132,7 +132,7 @@ RULES & CONSTRAINTS:
    - Swap sibling duplicates via components.replace.
    - Add interactive/responsive states via variants.create and edit them via styles.set({ ..., variantName: 'Hover' }) + connections.create.
 3. Responsive Breakpoint Polish:
-   - Check 810px (Tablet) and 390px (Mobile) via viewports.setOverride or styles.set({ ..., breakpoint: 'mobile' }) wherever fluid CSS needs breakpoint-specific adjustments.
+   - Check 810px (Tablet) and 390px (Mobile, Start Model band <= 809px) via viewports.setOverride or styles.set({ ..., breakpoint: 'mobile' }) wherever fluid CSS needs breakpoint-specific adjustments.
 4. Output: Return extracted components, applied effects, and viewport adjustments.
 ```
 

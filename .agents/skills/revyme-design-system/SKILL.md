@@ -46,5 +46,6 @@ For quick standalone sections or one-off UI edits without tokens/components, use
 - Connect child slots inside components: `slots.list`, `slots.connect`, `slots.disconnect`, `slots.reorder`.
 
 ## 5. Responsive Viewports (`viewports.*`)
-- List configured breakpoints (default Desktop `1200px`, Tablet `810px`, Mobile `390px`): `viewports.list`.
-- Override node layout/styles at a specific breakpoint without breaking primary Desktop styles: `viewports.setOverride` (`styles.set` also accepts `viewport`).
+- List configured breakpoints: `viewports.list`. New pages created via `pages.create` or expanded via `fragments.insert` use the **Start Model** (`Desktop 1200px`, `Tablet`: `designWidth 810` / `width 1199`, `Mobile`: `designWidth 390` / `width 809`), so canvas tiles render at `810px`/`390px` while `@media (max-width: 809px)` covers real phones up to `809px`.
+- Override node layout/styles at a specific breakpoint without breaking primary Desktop styles: `viewports.setOverride` (`styles.set` and `cssRules.*` accept strict `breakpoint` names/widths — never `vpWidth`).
+- Class rules written via `cssRules.set` / `cssRules.batchSet` automatically place base rules above class `@media` blocks and sort `@media (max-width: Npx)` blocks descending (`810px` → `640px` → `420px`).

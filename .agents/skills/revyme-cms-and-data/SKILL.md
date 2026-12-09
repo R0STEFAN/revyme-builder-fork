@@ -33,4 +33,4 @@ Use this skill for structured content collections, external API data fetching, i
 
 ## 5. Multi-Locale Sites (`locales.*`, `translations.*`)
 - Configure supported languages and URL routes: `locales.get`, `locales.add`, `locales.setDefault`, `locales.routes.sync`, `locales.switcher.add`.
-- Populate per-locale copy, attributes, styles, and CMS items: `translations.set`, `translations.attribute.set`, `translations.style.set`, `translations.cmsItem.set`, `translations.instanceProp.set`.
+- Populate per-locale copy, attributes, styles, and CMS items: `translations.set`, `translations.attribute.set`, `translations.style.set`, `translations.cmsItem.set`, `translations.instanceProp.set`. For universal strings with letters (e.g. brand names, emails), commit explicit entries via `translations.set` (or **"Same as default"** in `TranslationPanel`); numeric/symbol-only strings (`64+`, `120 / 35`) are automatically excluded from missing-translation penalties.

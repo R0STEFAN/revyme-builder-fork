@@ -35,7 +35,7 @@ When you insert pure JSX through `fragments.insert` or `fragments.replace`, `pac
 
 ### B. What Actually Matters (Tier-3 Gate & Real Boundaries)
 `validatePlan` only blocks **Tier 3** fatal errors (`SYNTAX_ERROR`, `UNRESOLVED_IMPORT`, `DUPLICATE_DATA_ID`, `RESOLVE_EMPTY`, `PAGE_ROOT_REQUIRED`, `STRING_STYLE_ATTR`, `FORM_NO_DESTINATION`, `CMS_IMAGE_SRC_WRAP`, `RESOLVE_STYLE_DROPPED`, `WOULD_CRASH`) and ignores Tier 1–2 dialect noise. Keep only these hard boundaries in mind:
-1. **CSS Classes & Inline Styles (`style={{ ... }}` + `className`)**: Both inline `style={{ ... }}` and semantic `className` rules (with CSS `transition`, `@keyframes`, descendant `:hover` such as `.card:hover img`, and `@media`) are natively supported and visually editable in `StylesTool` (`SelectorBar` + `StateStrip` + `TransitionControl`). Batch CSS + JSX cleanly via `cssRules.batchSet` + `fragments.insert({ jsx, css })` (unlayered, no `!important`), and manage node classes with `classes.*` (`classes.set`, `classes.add`, `classes.remove`). Avoid raw uncompiled Tailwind utility classes unless the project's `app/globals.css` compiles them.
+1. **CSS Classes & Inline Styles (`style={{ ... }}` + `className`)**: Both inline `style={{ ... }}` and semantic `className` rules (with CSS `transition`, `@keyframes`, descendant `:hover` such as `.card:hover img`, and `@media`) are natively supported and visually editable in `StylesTool` (`SelectorBar` + `StateStrip` + `TransitionControl`). Batch CSS + JSX cleanly via `cssRules.batchSet` + `fragments.insert({ jsx, css })` (unlayered, no `!important`; `cssRules.*` uses strict `breakpoint` validation — never `vpWidth` — and automatically keeps base rules above class `@media` blocks sorted widest-first), and manage node classes with `classes.*` (`classes.set`, `classes.add`, `classes.remove`). Avoid raw uncompiled Tailwind utility classes unless the project's `app/globals.css` compiles them.
 2. **Architecture Decision Matrix & `codeFiles.submit` Boundary**:
    - **Canvas JSX + CSS classes** (`fragments.insert({ jsx, css })`, `cssRules.batchSet`, `classes.*`) for layout and editorial sections.
    - **Design Components** (`components.extract`, `variants.create`) for multi-variant reusable primitives.
@@ -47,7 +47,7 @@ When you insert pure JSX through `fragments.insert` or `fragments.replace`, `pac
    - **Single-element inline CSS state** (`:hover`, `:active`, `:focus-visible`, `:disabled`, `::before`, `::after`): use `styles.set({ nodeId, pseudo })`.
    - **Spring physics / scroll reveals**: use `motion.set` / `motion.preset.apply` (`prop: 'whileInView'` auto-injects `viewport={{ once: true }}`; pass `viewportOnce: false` only when intentionally repeating), `textEffects.*`, or `siteEffects.*`.
    - **Multi-variant component interaction** (explicit variant state machine): use `components.extract` + `variants.create` + `connections.create`.
-5. **Standard Responsive Viewports**: Desktop `1200px`, Tablet `810px`, Mobile `390px`.
+5. **Standard Responsive Viewports (Start Model)**: Canvas tiles draw at Desktop `1200px`, Tablet `810px` (`width: 1199`), Mobile `390px` (`width: 809`) — `pages.create` and `fragments.insert` scaffold this Start Model automatically so `@media (max-width: 809px)` covers real `390px–430px+` phones. When authoring custom CSS class breakpoints in `cssRules.batchSet`, prefer explicit ranges like `breakpoint: 810` and `breakpoint: 640` cleanly.
 
 ---
 
