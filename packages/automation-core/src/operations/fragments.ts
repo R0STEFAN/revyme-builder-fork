@@ -396,6 +396,7 @@ function ingestedToNodeDef(
     delete attrs['typography'];
 
     const cleanName = matchedPreset.name;
+    const hadExplicitFontSize = Boolean(styles.fontSize && !styles.fontSize.startsWith('var(--typo-'));
     // Preserve explicit inline typography overrides (e.g. color: 'var(--color-accent)')
     // when binding a preset via fontFamily token or preset="..." attribute.
     if (!styles.fontFamily) styles.fontFamily = `var(--typo-${cleanName}-font)`;
@@ -414,8 +415,8 @@ function ingestedToNodeDef(
       delete styles.WebkitTextStroke;
     }
 
-    // Collect responsive tiers if present
-    if (matchedPreset.responsiveTiers.md?.size || matchedPreset.responsiveTiers.sm?.size) {
+    // Collect responsive tiers if present (skip when node explicitly specifies its own fontSize)
+    if (!hadExplicitFontSize && (matchedPreset.responsiveTiers.md?.size || matchedPreset.responsiveTiers.sm?.size)) {
       const minDefault = Number(matchedPreset.values['min-default'] || 1200);
       const minMd = Number(matchedPreset.values['min-md'] || 600);
       const rules: string[] = [];

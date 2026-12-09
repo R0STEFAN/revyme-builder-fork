@@ -999,4 +999,35 @@ export default function Page() {
     }));
     expect(validation).toEqual({ ok: true, issues: [] });
   });
+
+  it('does not cascade inline color onto className-styled controls and preserves explicit fontSize against preset responsive rules', async () => {
+    setPageCanvas(FLAT_VIEWPORTS_BLOCK);
+    files.set(
+      'app/globals.css',
+      `:root {
+  --typo-display-font: "Cormorant Garamond", serif;
+  --typo-display-size: 64px;
+  --typo-display-size-md: 48px;
+  --typo-display-size-sm: 36px;
+}
+`
+    );
+
+    const fragment = `
+      <div style={{ color: 'var(--color-text, #232824)' }}>
+        <span data-id="brand-wordmark" style={{ fontFamily: 'var(--typo-display-font)', fontSize: '21px' }}>Studio</span>
+        <a data-id="cta-pill" href="#contact" className="sv-btn-primary">Book now</a>
+      </div>
+    `;
+
+    const op = defaultRegistry.get('fragments.insert')!;
+    const result = await op.execute(snapshot, { parentId: 'root', fragment }, context);
+    applyChanges(result.changes);
+
+    const code = files.get('app/page.client.tsx')!;
+    const nodes = parseJSXToNodes(code);
+    expect(nodes.get('cta-pill')?.styles.color).toBeUndefined();
+    expect(code).not.toContain('[data-id="brand-wordmark"] { font-size: var(--typo-display-size-md)');
+    expect(code).not.toContain('[data-id="brand-wordmark"] { font-size: var(--typo-display-size-sm)');
+  });
 });

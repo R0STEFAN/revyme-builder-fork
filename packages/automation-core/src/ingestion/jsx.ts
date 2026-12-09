@@ -583,16 +583,18 @@ function cascadeInheritedTextProps(
 
     const isTextOrControl = Boolean(child.text) || TEXT_OR_INTERACTIVE_TAGS.has(child.tag);
     if (isTextOrControl) {
-      let applied = false;
-      for (const [prop, val] of Object.entries(inherited)) {
-        if (!child.styles) child.styles = {};
-        if (child.styles[prop] === undefined) {
-          child.styles[prop] = val;
-          applied = true;
+      if (!child.props?.className) {
+        let applied = false;
+        for (const [prop, val] of Object.entries(inherited)) {
+          if (!child.styles) child.styles = {};
+          if (child.styles[prop] === undefined) {
+            child.styles[prop] = val;
+            applied = true;
+          }
         }
-      }
-      if (applied) {
-        reporter?.recordNormalization('CASCADE_TEXT_STYLES', child.id, '', Object.keys(inherited).join(','));
+        if (applied) {
+          reporter?.recordNormalization('CASCADE_TEXT_STYLES', child.id, '', Object.keys(inherited).join(','));
+        }
       }
       if (child.children && child.children.length > 0) {
         const nextInherited: Record<string, string | number> = { ...inherited };
@@ -645,7 +647,8 @@ function autoHealNodeAndSubtree(
   }
 
   // 2. Cascade inherited text props from pure wrapper frames down to leaf text/controls
-  if (!textContent && children.length > 0 && !TEXT_OR_INTERACTIVE_TAGS.has(tagName)) {
+  // (skip wrapper frames styled via className so parent CSS cascade works cleanly)
+  if (!hasClassName && !textContent && children.length > 0 && !TEXT_OR_INTERACTIVE_TAGS.has(tagName)) {
     const cascaded: Record<string, string | number> = {};
     for (const key of INHERITED_TEXT_STYLE_KEYS) {
       if (normalizedStyles[key] !== undefined) {
