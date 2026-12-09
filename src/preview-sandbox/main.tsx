@@ -280,6 +280,56 @@ function esm<T extends Record<string, any>>(exports: T): T & { __esModule: true 
   return { ...exports, __esModule: true };
 }
 
+const PREVIEW_GOOGLE_FONT_CACHE = new Set<string>();
+function ensurePreviewGoogleFontLoaded(family: string, weight?: string | string[]): void {
+  if (typeof document === 'undefined' || !family) return;
+  const weightSpec = Array.isArray(weight)
+    ? weight.join(';')
+    : typeof weight === 'string' && weight !== 'variable'
+      ? weight
+      : '300;400;500;600;700';
+  const cacheKey = `${family}:${weightSpec}`;
+  if (PREVIEW_GOOGLE_FONT_CACHE.has(cacheKey)) return;
+  PREVIEW_GOOGLE_FONT_CACHE.add(cacheKey);
+  const link = document.createElement('link');
+  link.rel = 'stylesheet';
+  link.href = `https://fonts.googleapis.com/css2?family=${encodeURIComponent(family).replace(/%20/g, '+')}:wght@${weightSpec}&display=swap`;
+  document.head.appendChild(link);
+}
+
+const nextFontGoogleStub = new Proxy(
+  { __esModule: true },
+  {
+    get(_target, prop) {
+      if (prop === '__esModule') return true;
+      if (prop === 'default') return nextFontGoogleStub;
+      const family = String(prop).replace(/_/g, ' ');
+      return (options?: { variable?: string; weight?: string | string[] }) => {
+        ensurePreviewGoogleFontLoaded(family, options?.weight);
+        const cls = options?.variable
+          ? `next-font-${options.variable.replace(/^--/, '')}`
+          : `next-font-${String(prop).toLowerCase()}`;
+        if (typeof document !== 'undefined' && options?.variable) {
+          const styleId = `next-font-var-${cls}`;
+          if (!document.getElementById(styleId)) {
+            const st = document.createElement('style');
+            st.id = styleId;
+            st.textContent = `.${cls} { ${options.variable}: '${family}', sans-serif; }`;
+            document.head.appendChild(st);
+          }
+        }
+        return {
+          className: cls,
+          variable: cls,
+          style: { fontFamily: `'${family}', sans-serif` },
+        };
+      };
+    },
+  },
+);
+
+const nextFontLocalShim = () => ({ className: '', variable: '', style: {} });
+
 const MODULE_MAP: Record<string, any> = {
   react: React,
   'react/jsx-runtime': esm({ jsx: previewJsx, jsxs: previewJsxs, Fragment: React.Fragment }),
@@ -289,6 +339,8 @@ const MODULE_MAP: Record<string, any> = {
   'next/link': esm({ default: LinkShim }),
   'next/image': esm({ default: ImageShim }),
   'next/navigation': esm({ useRouter: useRouterShim, usePathname, useSearchParams, useParams: useParamsShim }),
+  'next/font/google': nextFontGoogleStub,
+  'next/font/local': esm({ default: nextFontLocalShim }),
   // Server-only modules — stubbed so client-rendered preview doesn't crash.
   'next/headers': esm({ cookies: () => new Map(), headers: () => new Map() }),
   'next/cache': esm({

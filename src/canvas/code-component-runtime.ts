@@ -432,6 +432,19 @@ const MODULE_MAP: Record<string, any> = {
   'next-intl': nextIntlStub,
   'next/navigation': nextNavigationStub,
   'next/link': nextLinkStub,
+  'next/font/google': new Proxy({ __esModule: true }, {
+    get(_target, prop) {
+      if (prop === '__esModule') return true;
+      if (prop === 'default') return {};
+      const family = String(prop).replace(/_/g, ' ');
+      return (opts?: { variable?: string }) => ({
+        className: opts?.variable ? `next-font-${opts.variable.replace(/^--/, '')}` : '',
+        variable: opts?.variable ? `next-font-${opts.variable.replace(/^--/, '')}` : '',
+        style: { fontFamily: `'${family}', sans-serif` },
+      });
+    },
+  }),
+  'next/font/local': { __esModule: true, default: () => ({ className: '', variable: '', style: {} }) },
   'clsx': { default: clsxImpl, clsx: clsxImpl },
   'lucide-react': lucideReactFallback,
   'embla-carousel': { default: EmblaCarousel, EmblaCarousel },
