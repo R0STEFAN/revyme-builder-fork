@@ -21,6 +21,7 @@ import { getProjectId } from '@/backend/project-id';
 import { BranchIcon } from '@/shared/icons';
 import { toast } from 'sonner';
 import { trace } from '@/shared/debug-trace';
+import { generateQrMatrix } from '@/shared/qr-code';
 
 // ─── Inline icons ────────────────────────────────────────────────────────────
 
@@ -115,6 +116,44 @@ function Copy({ size = 12, className }: IconProps) {
   );
 }
 
+function QrCodeSvg({ value, size = 148 }: { value: string; size?: number }) {
+  const matrix = React.useMemo(() => {
+    try {
+      return generateQrMatrix(value);
+    } catch {
+      return null;
+    }
+  }, [value]);
+
+  if (!matrix) return null;
+  const dim = matrix.length;
+  const quiet = 2;
+  const total = dim + quiet * 2;
+  const rects: string[] = [];
+  for (let r = 0; r < dim; r++) {
+    for (let c = 0; c < dim; c++) {
+      if (matrix[r][c]) {
+        rects.push(`M${c + quiet},${r + quiet}h1v1h-1z`);
+      }
+    }
+  }
+
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox={`0 0 ${total} ${total}`}
+      shapeRendering="crispEdges"
+      role="img"
+      aria-label={`QR code for ${value}`}
+      className="block rounded bg-white p-1.5"
+    >
+      <rect width={total} height={total} fill="#ffffff" />
+      <path d={rects.join('')} fill="#111111" />
+    </svg>
+  );
+}
+
 export function stripAnsi(str: string): string {
   return str
     .replace(/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g, '')
@@ -140,6 +179,7 @@ export function LocalServerDropdown({ open, onClose, onStatusChange }: LocalServ
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [showLog, setShowLog] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [phonePreview, setPhonePreview] = useState(false);
 
   useEffect(() => {
     setCopied(false);
@@ -393,7 +433,8 @@ export function LocalServerDropdown({ open, onClose, onStatusChange }: LocalServ
     badgeLabel = 'Error';
   }
 
-  const liveUrl = isRunning ? (status?.url || `http://localhost:${status?.port || port}`) : null;
+  const liveUrl = isRunning ? (status?.url || `http://127.0.0.1:${status?.port || port}`) : null;
+  const phoneUrl = isRunning ? (status?.lanUrl || null) : null;
 
   return (
     <AnimatePresence>
@@ -470,23 +511,80 @@ export function LocalServerDropdown({ open, onClose, onStatusChange }: LocalServ
             </div>
           </div>
 
-          {/* URL link when running */}
+          {/* URL link & Phone preview QR when running */}
           {liveUrl && (
-            <a
-              href={liveUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs text-[var(--accent)] hover:underline bg-[var(--bg-surface,rgba(0,0,0,0.2))] rounded border border-[var(--border-light)] transition-colors group"
-            >
-              <div className="flex items-center gap-1.5 truncate">
-                <Globe size={13} className="shrink-0 text-[var(--text-secondary)]" />
-                <span className="truncate font-mono text-[11px]">{liveUrl}</span>
+            <div className="flex flex-col gap-2">
+              <a
+                href={liveUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs text-[var(--accent)] hover:underline bg-[var(--bg-surface,rgba(0,0,0,0.2))] rounded border border-[var(--border-light)] transition-colors group"
+              >
+                <div className="flex items-center gap-1.5 truncate">
+                  <Globe size={13} className="shrink-0 text-[var(--text-secondary)]" />
+                  <span className="truncate font-mono text-[11px]">{liveUrl}</span>
+                </div>
+                <span className="flex items-center gap-1 text-[10px] text-[var(--text-secondary)] group-hover:text-[var(--text-primary)] shrink-0">
+                  Open in new tab
+                  <ExternalLink size={12} />
+                </span>
+              </a>
+
+              <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs bg-[var(--bg-surface,rgba(0,0,0,0.16))] rounded border border-[var(--border-light)]">
+                <div className="flex flex-col min-w-0">
+                  <span className="text-[11px] font-medium text-[var(--text-primary)]">Phone preview</span>
+                  <span className="text-[10px] text-[var(--text-tertiary)] truncate">
+                    {phoneUrl ? 'Same Wi-Fi QR access' : 'Wi-Fi LAN IP unavailable'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Phone preview"
+                  aria-checked={phonePreview}
+                  onClick={() => setPhonePreview((prev) => !prev)}
+                  className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+                    phonePreview
+                      ? 'bg-[var(--accent)] border-[var(--accent)]'
+                      : 'bg-[var(--grid-line,rgba(255,255,255,0.12))] border-[var(--border-light)]'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                      phonePreview ? 'translate-x-4' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
               </div>
-              <span className="flex items-center gap-1 text-[10px] text-[var(--text-secondary)] group-hover:text-[var(--text-primary)] shrink-0">
-                Open in new tab
-                <ExternalLink size={12} />
-              </span>
-            </a>
+
+              {phonePreview && (
+                <div
+                  data-testid="phone-preview-qr"
+                  className="flex flex-col items-center gap-2 p-2.5 bg-[var(--bg-surface,rgba(0,0,0,0.2))] rounded border border-[var(--border-light)]"
+                >
+                  {phoneUrl ? (
+                    <>
+                      <QrCodeSvg value={phoneUrl} size={148} />
+                      <a
+                        href={phoneUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-mono text-[11px] text-[var(--accent)] hover:underline break-all text-center"
+                      >
+                        {phoneUrl}
+                      </a>
+                      <span className="text-[10px] text-[var(--text-tertiary)] text-center">
+                        Scan with your phone camera on the same Wi-Fi network
+                      </span>
+                    </>
+                  ) : (
+                    <span className="text-[11px] text-[var(--text-secondary)] text-center">
+                      No active Wi-Fi/LAN IPv4 address was detected on this machine.
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
           )}
 
           {/* Port input row */}

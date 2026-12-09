@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
-import { LocalServerManager, localServerManager, sanitizeId, parseBuildProgress, type BuildProgress } from './local-server';
+import { LocalServerManager, localServerManager, sanitizeId, parseBuildProgress, detectLanIpv4, type BuildProgress } from './local-server';
 import { saveProject, saveUpload } from './storage';
 
 const TEST_DIR = path.resolve(process.cwd(), '.test-local-server', 'unit');
@@ -710,13 +710,15 @@ describe('LocalServerManager', () => {
 
       expect(status.status).toBe('running');
       expect(status.port).toBe(3000);
-      expect(status.url).toBe('http://localhost:3000');
+      expect(status.url).toBe('http://127.0.0.1:3000');
       expect(status.pid).toBe(4444);
 
       expect(mockSpawn).toHaveBeenCalledTimes(1);
       const [cmd, args, opts] = mockSpawn.mock.calls[0];
       expect(cmd).toBe(process.execPath);
       expect(args[1]).toBe('start');
+      expect(args).toContain('-H');
+      expect(args).toContain('0.0.0.0');
       expect(args).toContain('-p');
       expect(args).toContain('3000');
       expect(opts?.cwd).toBe(manager.getBuildDir('start-ok'));
@@ -853,6 +855,24 @@ describe('LocalServerManager', () => {
           expect.anything()
         );
       }
+    });
+  });
+
+  describe('detectLanIpv4', () => {
+    it('prefers real Wi-Fi RFC1918 LAN IPv4 addresses over virtual adapters and link-local IPs', () => {
+      const ip = detectLanIpv4({
+        'vEthernet (WSL)': [
+          { address: '172.28.96.1', netmask: '255.255.240.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: false, cidr: '172.28.96.1/20' },
+        ],
+        'Wi-Fi': [
+          { address: 'fe80::1', netmask: 'ffff:ffff:ffff:ffff::', family: 'IPv6', mac: '00:00:00:00:00:00', internal: false, cidr: 'fe80::1/64', scopeid: 0 },
+          { address: '192.168.1.42', netmask: '255.255.255.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: false, cidr: '192.168.1.42/24' },
+        ],
+        Loopback: [
+          { address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' },
+        ],
+      });
+      expect(ip).toBe('192.168.1.42');
     });
   });
 });

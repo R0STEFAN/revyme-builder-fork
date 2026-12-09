@@ -55,7 +55,8 @@ describe('LocalServerDropdown', () => {
     vi.mocked(localServerClient.startLocalServer).mockResolvedValue({
       status: 'running',
       port: 3000,
-      url: 'http://localhost:3000',
+      url: 'http://127.0.0.1:3000',
+      lanUrl: 'http://192.168.1.50:3000',
       isBuilt: true,
       lastBuiltAt: Date.now(),
       lastError: null,
@@ -107,7 +108,8 @@ describe('LocalServerDropdown', () => {
     vi.mocked(localServerClient.fetchLocalServerStatus).mockResolvedValue({
       status: 'running',
       port: 3000,
-      url: 'http://localhost:3000',
+      url: 'http://127.0.0.1:3000',
+      lanUrl: 'http://192.168.1.50:3000',
       isBuilt: true,
       lastBuiltAt: Date.now(),
       lastError: null,
@@ -121,9 +123,9 @@ describe('LocalServerDropdown', () => {
     });
 
     // Check URL link
-    const link = screen.getByRole('link', { name: /http:\/\/localhost:3000/i });
+    const link = screen.getByRole('link', { name: /http:\/\/127\.0\.0\.1:3000/i });
     expect(link).toBeTruthy();
-    expect(link.getAttribute('href')).toBe('http://localhost:3000');
+    expect(link.getAttribute('href')).toBe('http://127.0.0.1:3000');
     expect(link.getAttribute('target')).toBe('_blank');
     expect(link.getAttribute('rel')).toContain('noopener');
 
@@ -550,5 +552,36 @@ export default function BlogPost({ params }) { return <div>Post</div>; }`;
 
     expect(screen.getByText('76%')).toBeTruthy();
     expect(screen.getByText('Building (76%)')).toBeTruthy();
+  });
+
+  it('toggles Phone preview switch and displays QR code for LAN URL', async () => {
+    vi.mocked(localServerClient.fetchLocalServerStatus).mockResolvedValue({
+      status: 'running',
+      port: 3000,
+      url: 'http://127.0.0.1:3000',
+      lanUrl: 'http://192.168.1.50:3000',
+      isBuilt: true,
+      lastBuiltAt: Date.now(),
+      lastError: null,
+      pid: 9999,
+    });
+
+    render(<LocalServerDropdown open={true} onClose={() => {}} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Running: 3000')).toBeTruthy();
+    });
+
+    const switchBtn = screen.getByRole('switch', { name: /phone preview/i });
+    expect(switchBtn.getAttribute('aria-checked')).toBe('false');
+    expect(screen.queryByTestId('phone-preview-qr')).toBeNull();
+
+    fireEvent.click(switchBtn);
+
+    expect(switchBtn.getAttribute('aria-checked')).toBe('true');
+    const qrPanel = screen.getByTestId('phone-preview-qr');
+    expect(qrPanel).toBeTruthy();
+    expect(screen.getByRole('img', { name: /qr code for http:\/\/192\.168\.1\.50:3000/i })).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'http://192.168.1.50:3000' })).toBeTruthy();
   });
 });

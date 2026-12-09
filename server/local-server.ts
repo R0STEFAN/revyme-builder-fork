@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn, exec, execSync, type ChildProcess } from 'node:child_process';
 import sharp from 'sharp';
@@ -71,6 +72,7 @@ export interface LocalServerStatus {
   status: LocalServerState;
   port: number | null;
   url: string | null;
+  lanUrl?: string | null;
   isBuilt: boolean;
   lastBuiltAt: number | null;
   lastError: string | null;
@@ -95,6 +97,7 @@ interface ProjectServerRecord {
   status: LocalServerState;
   port: number | null;
   url: string | null;
+  lanUrl?: string | null;
   isBuilt: boolean;
   lastBuiltAt: number | null;
   lastError: string | null;
@@ -106,6 +109,39 @@ interface ProjectServerRecord {
   buildStartedAt?: number | null;
   buildFinishedAt?: number | null;
   liveLogs?: string[];
+}
+
+export function detectLanIpv4(
+  interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.networkInterfaces(),
+): string | null {
+  let bestIp: string | null = null;
+  let bestScore = -Infinity;
+
+  for (const [ifName, entries] of Object.entries(interfaces)) {
+    if (!entries) continue;
+    for (const info of entries) {
+      const fam = String(info.family);
+      if ((fam !== 'IPv4' && fam !== '4') || info.internal) continue;
+      const addr = info.address;
+      if (!addr || addr.startsWith('169.254.')) continue;
+
+      let score = 0;
+      if (addr.startsWith('192.168.')) score += 120;
+      else if (addr.startsWith('10.') || /^172\.(1[6-9]|2\d|3[01])\./.test(addr)) score += 100;
+
+      if (/wi-?fi|wlan|ethernet|en\d/i.test(ifName)) score += 50;
+      if (/vethernet|hyper-v|wsl|docker|vmware|virtualbox|vbox|tailscale|zerotier|loopback|utun/i.test(ifName)) {
+        score -= 150;
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestIp = addr;
+      }
+    }
+  }
+
+  return bestIp;
 }
 
 export function sanitizeId(id: string): string {
@@ -1428,7 +1464,7 @@ export class LocalServerManager {
       let startupLog = '';
       let runtimeErrorLog = '';
 
-      const child = this.spawnFn(process.execPath, [nextBin, 'start', '-p', String(port)], {
+      const child = this.spawnFn(process.execPath, [nextBin, 'start', '-H', '0.0.0.0', '-p', String(port)], {
         cwd: targetDir,
         env: cleanProcessEnv({
           NODE_ENV: 'production',
@@ -1439,7 +1475,9 @@ export class LocalServerManager {
       record.proc = child;
       record.pid = child.pid ?? null;
       record.port = port;
-      record.url = `http://localhost:${port}`;
+      record.url = `http://127.0.0.1:${port}`;
+      const lanIp = detectLanIpv4();
+      record.lanUrl = lanIp ? `http://${lanIp}:${port}` : null;
 
       const finishReady = () => {
         if (!settled) {
@@ -1460,6 +1498,7 @@ export class LocalServerManager {
           record.pid = null;
           record.port = port;
           record.url = null;
+          record.lanUrl = null;
           record.lastError = stripAnsi(errorMsg.trim());
           resolve(this.getStatus(safeId));
         }
@@ -1515,6 +1554,7 @@ export class LocalServerManager {
           record.pid = null;
           record.port = null;
           record.url = null;
+          record.lanUrl = null;
           if (record.isStopping || code === 0 || signal === 'SIGTERM' || signal === 'SIGKILL') {
             record.status = 'idle';
             record.lastError = null;
@@ -1540,6 +1580,7 @@ export class LocalServerManager {
       record.pid = null;
       record.port = null;
       record.url = null;
+      record.lanUrl = null;
       record.status = 'idle';
       record.lastError = null;
       record.buildProgress = null;
@@ -1556,6 +1597,7 @@ export class LocalServerManager {
       record.pid = null;
       record.port = null;
       record.url = null;
+      record.lanUrl = null;
     }
 
     if (targetPort && !PROTECTED_PORTS.has(targetPort)) {
@@ -1595,6 +1637,13 @@ export class LocalServerManager {
       }
     }
 
+    const activeLanIp = record?.status === 'running' && record.port && !record.lanUrl
+      ? detectLanIpv4()
+      : null;
+    const lanUrl = record?.status === 'running'
+      ? (record.lanUrl ?? (activeLanIp && record.port ? `http://${activeLanIp}:${record.port}` : null))
+      : null;
+
     const statusObj: LocalServerStatus = {
       status: record?.status ?? 'idle',
       port: record?.port ?? null,
@@ -1605,6 +1654,10 @@ export class LocalServerManager {
       pid: record?.pid ?? null,
       buildProgress: record?.buildProgress ?? null,
     };
+
+    if (lanUrl) {
+      statusObj.lanUrl = lanUrl;
+    }
 
     if (record?.buildId) {
       statusObj.buildId = record.buildId;
@@ -1646,6 +1699,7 @@ export class LocalServerManager {
         record.port = null;
       }
       record.url = null;
+      record.lanUrl = null;
       record.status = 'idle';
       record.lastError = null;
       record.buildProgress = null;

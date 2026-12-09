@@ -29,6 +29,7 @@ export interface LocalServerStatus {
   status: LocalServerState;
   port: number | null;
   url: string | null;
+  lanUrl?: string | null;
   isBuilt: boolean;
   lastBuiltAt: number | null;
   lastError: string | null;
