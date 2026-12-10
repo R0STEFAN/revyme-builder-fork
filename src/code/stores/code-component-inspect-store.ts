@@ -36,7 +36,7 @@ export const codeComponentInteractionModeAtom: WritableAtom<
   [CodeComponentInteractionMode],
   void
 > = atom(
-  (get) => get(codeComponentInspectContextAtom)?.interactionMode ?? 'select',
+  (get) => (get(isVisualCodeComponentModeAtom) ? get(codeComponentInspectContextAtom)?.interactionMode ?? 'select' : 'select'),
   (get, set, mode: CodeComponentInteractionMode) => {
     const ctx = get(codeComponentInspectContextAtom);
     if (!ctx || ctx.interactionMode === mode) return;

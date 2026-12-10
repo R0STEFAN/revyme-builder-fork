@@ -18,6 +18,8 @@ import { splitViewportKey } from '../generation/template-route-gen';
 import { parseAsync } from '../parsing/async-parser';
 import { activeCodeAtom, activeFilePathAtom, isComponentFilePath, isComponentLikeFilePath, isLayoutFile, getLayoutForPage, getLayoutClientPath, filePathToSlug } from '../project/active-file-store';
 import { projectFS, projectVersionAtom } from '../project/project-fs';
+import { codeComponentInspectContextAtom, type CodeComponentInspectContext } from './code-component-inspect-store';
+import { hasComponentControls } from '../components/controls-parser';
 import { trace } from '@/shared/debug-trace';
 import { deepEqualPlain } from '@/shared/deep-equal';
 
@@ -156,6 +158,7 @@ let _cachedFilePath: string = '';
 // version. Including the version in the cache key forces re-parse so
 // CodeComponentHost re-syncs and the live React mount picks up new source.
 let _cachedVersion: number = -1;
+let _cachedPropCmsMapKey: string = '';
 
 /** Node IDENTITY preservation across re-parses. A fresh parse emits ALL-NEW
  *  node objects — for a one-node edit on an ~860-node page, the other ~859
@@ -208,13 +211,23 @@ function preserveNodeIdentities(
  *  touching codeAtom — the memo keys are seeded, so the later atom read (the
  *  deferred fan-out's setCode) is a pure MEMO HIT: one parse per restore,
  *  atoms and imperative callers always agree. */
-function deriveAndCacheNodes(code: string, filePath: string, version: number): void {
+function deriveAndCacheNodes(
+  code: string,
+  filePath: string,
+  version: number,
+  inspectCtx?: CodeComponentInspectContext | null,
+): void {
       // Previous-generation map — after the parse + merge below, unchanged
       // nodes get their old object identity back (see preserveNodeIdentities).
       const prevNodes = _cachedNodes;
 
       _cachedFilePath = filePath;
       _cachedVersion = version;
+      const isCodeCompInspect = isComponentFilePath(filePath) && hasComponentControls(code);
+      const propCmsMap = isCodeCompInspect && inspectCtx?.filePath === filePath
+        ? inspectCtx.propCmsMap
+        : undefined;
+      _cachedPropCmsMapKey = propCmsMap ? JSON.stringify(propCmsMap) : '';
       const pt0 = performance.now();
       _cachedCode = code;
 
@@ -261,9 +274,12 @@ function deriveAndCacheNodes(code: string, filePath: string, version: number): v
       // committed, `shouldSkipLaggingForcedRender` then vetoed the render for
       // that exact id, and the dragged element stayed unmounted until mouseup
       // (user trace 2026-08-04). Undo/redo's restore seed had the same hole.
+      const parseOpts = isCodeCompInspect
+        ? { codeComponentInspect: true, propCmsMap }
+        : undefined;
       _cachedNodes = (hasComponents || hasIconSets || hasCdnImport)
-        ? parseProjectFile(filePath, projectFS, code, undefined)
-        : parseJSXToNodes(code);
+        ? parseProjectFile(filePath, projectFS, code, undefined, parseOpts)
+        : parseJSXToNodes(code, undefined, parseOpts);
 
       trace.fn('nodesAtom:parse', {
         duration: `${(performance.now() - pt0).toFixed(1)}ms`,
@@ -637,7 +653,7 @@ export function seedNodesForCode(code: string, versionOffset = 0): Map<string, C
   // whole page (~100ms) right when the selection overlay's catch-up poll
   // needed the thread.
   const version = store.get(projectVersionAtom) + versionOffset;
-  deriveAndCacheNodes(code, filePath, version);
+  deriveAndCacheNodes(code, filePath, version, store.get(codeComponentInspectContextAtom));
   trace.fn('store.seedNodesForCode', { filePath, version, nodeCount: _cachedNodes.size });
   return _cachedNodes;
 }
@@ -647,12 +663,22 @@ export const nodesAtom = atom(
     const code = get(codeAtom);
     const filePath = get(activeFilePathAtom);
     const version = get(projectVersionAtom);
+    const inspectCtx = get(codeComponentInspectContextAtom);
+    const inspectKey =
+      inspectCtx?.filePath === filePath && inspectCtx.propCmsMap
+        ? JSON.stringify(inspectCtx.propCmsMap)
+        : '';
 
     // Re-parse on code change, active-file change, OR project-version bump
     // (which fires when ANY file in projectFS changes — including master
     // files this page's instances depend on).
-    if (code !== _cachedCode || filePath !== _cachedFilePath || version !== _cachedVersion) {
-      deriveAndCacheNodes(code, filePath, version);
+    if (
+      code !== _cachedCode ||
+      filePath !== _cachedFilePath ||
+      version !== _cachedVersion ||
+      inspectKey !== _cachedPropCmsMapKey
+    ) {
+      deriveAndCacheNodes(code, filePath, version, inspectCtx);
     }
     return _cachedNodes;
   },

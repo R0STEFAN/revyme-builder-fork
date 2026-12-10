@@ -12,7 +12,14 @@ import { renderWidth } from '@/shared/types';
 // module is the single source. Each caller passes its setters + the target
 // component file + variant, the helper handles the rest.
 
-import { hasComponentControls } from '@/code/components/controls-parser';
+import {
+  hasComponentControls,
+  parseComponentControlsMeta,
+  parseCodeComponentDefaultSize,
+  extractControlDefaults,
+} from '@/code/components/controls-parser';
+import { analyzeCodeComponentVisualMode } from '@/code/components/visual-editability';
+import { codeComponentInspectContextAtom } from '@/code/stores/code-component-inspect-store';
 import { isComponentFilePath, isComponentLikeFilePath, isIconSetFilePath, switchActiveFile, getHomePageFilePath } from '@/code/project/active-file-store';
 import { syncQueueCode, flushNow } from '@/code/mutation/mutation-queue';
 import { projectFS } from '@/code/project/project-fs';
@@ -140,6 +147,20 @@ export function computeFileEntryBounds(
   // zoom to that ONE variant viewport instead of the entire grid —
   // mirrors what the container-set path does for `focusNodeId`.
   if (isComponentFilePath(filePath)) {
+    if (hasComponentControls(code)) {
+      const inspectCtx = getDefaultStore().get(codeComponentInspectContextAtom);
+      const w =
+        (inspectCtx?.filePath === filePath ? inspectCtx.artboardWidth : undefined)
+        ?? parseCodeComponentDefaultSize(code).width
+        ?? 1200;
+      return {
+        left: 0,
+        top: 0,
+        width: w,
+        height: Math.round(w * 0.625),
+        estimated: true,
+      };
+    }
     const variants = parseVariantConfig(code);
     if (variants.length === 0) return null;
     // Entering a component ALWAYS centers on a SINGLE variant viewport —
@@ -428,6 +449,14 @@ export interface EnterComponentOptions {
    *     user was before clicking.
    */
   entryMode?: 'library' | 'instance';
+  /** Preview props extracted from the double-clicked Code Component instance. */
+  instancePreviewProps?: Record<string, any>;
+  /** Rendered width of the double-clicked Code Component instance. */
+  instanceWidth?: number;
+  /** Optional propName -> cmsSlug map inferred from the clicked page instance. */
+  propCmsMap?: Record<string, string>;
+  /** Force opening the raw code editor overlay instead of Visual Code Component Mode. */
+  forceCodeEditor?: boolean;
 }
 
 /**
@@ -445,23 +474,80 @@ export function enterComponentFile(
 ): void {
   const { fromFilePath, componentFilePath, initialVariant = 'default', focusNodeId, focusVariantName, entryMode = 'instance' } = options;
 
-  // Code components: no master canvas to navigate into.
+  // Code components: enter Visual Code Component Mode for Level 1/2, or
+  // short-circuit to component tool / code editor for Level 0, forceCodeEditor,
+  // or callers explicitly requesting the code overlay (openCodeEditor without revealComponentTool).
   const compCode = projectFS.readFile(componentFilePath);
   if (compCode && hasComponentControls(compCode)) {
-    // Canvas double-click on an instance passes `revealComponentTool`: scroll
-    // the properties panel to the Component tool + flash it ("here is where
-    // you edit this") instead of throwing the user into the full code
-    // overlay. The overlay stays reachable via the library panel and the
-    // tool's own Edit Code button (those callers pass only openCodeEditor).
-    if (setters.revealComponentTool) {
-      trace.action('enter-component:reveal-component-tool', { componentFilePath });
-      setters.revealComponentTool();
-      return;
-    }
-    if (setters.openCodeEditor) {
-      trace.action('enter-component:open-code-editor', { componentFilePath });
-      setters.openCodeEditor(componentFilePath);
-      return;
+    const wantsCodeEditor = Boolean(
+      options.forceCodeEditor || (setters.openCodeEditor && !setters.revealComponentTool),
+    );
+    if (!wantsCodeEditor) {
+      const report = analyzeCodeComponentVisualMode(compCode);
+      if (report.level >= 1) {
+        if (fromFilePath === componentFilePath) {
+          trace.action('enter-component:noop-same-file', { componentFilePath });
+          return;
+        }
+        const meta = parseComponentControlsMeta(compCode);
+        const defaults = meta?.controls ? extractControlDefaults(meta.controls) : {};
+        const previewProps: Record<string, any> = { ...defaults };
+        if (options.instancePreviewProps) {
+          for (const [key, val] of Object.entries(options.instancePreviewProps)) {
+            if (val !== undefined) {
+              previewProps[key] = val;
+            }
+          }
+        }
+        const defaultSize = parseCodeComponentDefaultSize(compCode);
+        const artboardWidth =
+          (typeof options.instanceWidth === 'number' && Number.isFinite(options.instanceWidth) && options.instanceWidth > 0
+            ? Math.round(options.instanceWidth)
+            : undefined)
+          ?? defaultSize.width
+          ?? 1200;
+
+        trace.action('enter-component:visual-code-component', {
+          componentFilePath,
+          level: report.level,
+          artboardWidth,
+        });
+
+        getDefaultStore().set(codeComponentInspectContextAtom, {
+          filePath: componentFilePath,
+          editability: report,
+          previewProps,
+          artboardWidth,
+          artboardHeight: 'auto',
+          interactionMode: 'select',
+          activeCloneIndex: 0,
+          remountNonce: 0,
+          propCmsMap: options.propCmsMap,
+        });
+        // Fall through into standard component master navigation
+      } else {
+        if (setters.revealComponentTool) {
+          trace.action('enter-component:reveal-component-tool', { componentFilePath });
+          setters.revealComponentTool();
+          return;
+        }
+        if (setters.openCodeEditor) {
+          trace.action('enter-component:open-code-editor', { componentFilePath });
+          setters.openCodeEditor(componentFilePath);
+          return;
+        }
+      }
+    } else {
+      if (setters.revealComponentTool) {
+        trace.action('enter-component:reveal-component-tool', { componentFilePath });
+        setters.revealComponentTool();
+        return;
+      }
+      if (setters.openCodeEditor) {
+        trace.action('enter-component:open-code-editor', { componentFilePath });
+        setters.openCodeEditor(componentFilePath);
+        return;
+      }
     }
   }
 

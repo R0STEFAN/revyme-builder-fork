@@ -18,7 +18,13 @@
 import { liftCodeOverrides, restoreCodeOverrides, pruneUnusedOverrideImports, setCodeOverridesInCode, type CodeOverrideRef } from '../generation/code-override-gen';
 import { liftTickers, restoreTickers, setTickerInCode, type TickerConfig } from '../generation/ticker-gen';
 import { SCROLL_TARGET_EXPR } from '@/shared/scroll-target';
-import { getAllCachedNodes, getNodeFromCache, canvasInteractingAtom, setPreferCacheSnapshot } from '@/code/stores/store';
+import { getAllCachedNodes, getNodeFromCache, canvasInteractingAtom, setPreferCacheSnapshot, selectedIdsAtom } from '@/code/stores/store';
+import { isCodeComponentSource } from '../oracle/checks/shared';
+import { updateCodeComponentStyleSurgical, ensureNodeDataIdSurgical } from '../generation/code-component-surgical-gen';
+import { reorderCodeComponentNodeSurgical } from '../generation/code-component-reorder-surgical';
+import { rebindCodeComponentCmsFieldSurgical, type CmsRebindTarget } from '../generation/code-component-cms-rebind';
+import { parseJSX, findAttribute } from '../parsing/ast-utils';
+import { findIndexedCodeElement } from '../components/code-component-element-ids';
 import { registerExternalWriteRefresh } from './external-write-registry';
 import { sanitizeDataName } from '@/shared/id-utils';
 import { canvasRootFlowReset } from '@/shared/flex-helpers';
@@ -707,7 +713,45 @@ export type Mutation =
   | { type: 'removeClassRule'; filePath: string; selector: string; vpWidth?: number }
   /** Update a Code Component instance prop (flat or nested path like `items[1].title`). */
   | { type: 'updateCodeComponentPropPath'; nodeId: string; propPath: string; value: string; fallbackRootValue?: unknown }
+  /** Surgically rebind an `itemVar.field` CMS expression inside a Code Component. */
+  | { type: 'rebindCodeComponentCmsField'; nodeId: string; itemVar: string; target: CmsRebindTarget; newFieldId: string }
   ;
+
+const pendingMintedSelections: Array<{ oldId: string; newId: string }> = [];
+
+function queueMintedCodeComponentSelection(oldId: string, newId: string): void {
+  if (!oldId || !newId || oldId === newId) return;
+  pendingMintedSelections.push({ oldId, newId });
+}
+
+function clearPendingMintedSelections(): void {
+  pendingMintedSelections.length = 0;
+}
+
+function flushPendingMintedSelections(): void {
+  if (pendingMintedSelections.length === 0) return;
+  const items = pendingMintedSelections.splice(0);
+  const store = getDefaultStore();
+  let sel = store.get(selectedIdsAtom);
+  let changed = false;
+  for (const { oldId, newId } of items) {
+    if (sel.includes(oldId)) {
+      sel = sel.map((id) => (id === oldId ? newId : id));
+      changed = true;
+      trace.action('mutation-queue:promote-minted-selection', { oldId, newId });
+    }
+  }
+  if (changed) store.set(selectedIdsAtom, sel);
+}
+
+function hasDynamicClassNameExpr(code: string, nodeId: string): boolean {
+  const ast = parseJSX(code);
+  if (!ast) return false;
+  const el = findIndexedCodeElement(ast, nodeId);
+  if (!el) return false;
+  const attr = findAttribute(el.node.openingElement, 'className');
+  return !!attr?.value && attr.value.type === 'JSXExpressionContainer';
+}
 
 // ─── Queue State ───────────────────────────────────────────────────────────
 
@@ -1286,95 +1330,99 @@ export function flushNow(scope?: QueueScope): void {
        (m.styles.width !== undefined || m.styles.height !== undefined) &&
        isDesignInstanceNode(m.nodeId)),
     );
-    let code = healDuplicateLayoutAttrs(currentCode);
+    const isCodeComp = isCodeComponentSource(currentCode);
+    clearPendingMintedSelections();
+    let code = isCodeComp ? currentCode : healDuplicateLayoutAttrs(currentCode);
     for (const m of mutations) {
       code = applyMutation(code, m);
     }
     // globals.css side-effect writes are committed at this point regardless of
     // what the syntax gate below decides about the PAGE code — announce them.
     bumpVersionForGlobalsCssMutations(mutations);
-    code = reglideInsertedParents(code, mutations);
-    // A `__mqN` / `__activeLocale` gate below a hook that reads it renders in the
-    // canvas and crashes the live site — lift it (text pre-check; parses only on a hit).
-    code = hoistRenderGatesInCode(code);
-    // Heal any overlay runtime orphaned by a structural mutation BEFORE import
-    // sync (so the re-declared useState keeps the React import). PRUNE first —
-    // drop duplicate/orphan overlay elements left by a fragile canvas↔viewport
-    // round-trip (the "ghost overlay") — THEN re-declare state only for the
-    // survivors.
-    if (mutations.some(m => OVERLAY_STRUCTURAL_TYPES.has(m.type))) {
-      code = stripOverlaysNestedInOverlaysInCode(code);
-      code = liftNestedCanvasOverlaysToRoot(code);
-      code = pruneOverlayDuplicatesInCode(code);
-      code = healDanglingOverlayState(code);
-      code = healMissingOverlayEffectsInCode(code);
-      code = healUnwrappedOverlayInCode(code);
-      // LAST — the wrapper must be whole before the block can be relocated.
-      code = healMisplacedOverlayInCode(code);
+    if (!isCodeComp) {
+      code = reglideInsertedParents(code, mutations);
+      // A `__mqN` / `__activeLocale` gate below a hook that reads it renders in the
+      // canvas and crashes the live site — lift it (text pre-check; parses only on a hit).
+      code = hoistRenderGatesInCode(code);
+      // Heal any overlay runtime orphaned by a structural mutation BEFORE import
+      // sync (so the re-declared useState keeps the React import). PRUNE first —
+      // drop duplicate/orphan overlay elements left by a fragile canvas↔viewport
+      // round-trip (the "ghost overlay") — THEN re-declare state only for the
+      // survivors.
+      if (mutations.some(m => OVERLAY_STRUCTURAL_TYPES.has(m.type))) {
+        code = stripOverlaysNestedInOverlaysInCode(code);
+        code = liftNestedCanvasOverlaysToRoot(code);
+        code = pruneOverlayDuplicatesInCode(code);
+        code = healDanglingOverlayState(code);
+        code = healMissingOverlayEffectsInCode(code);
+        code = healUnwrappedOverlayInCode(code);
+        // LAST — the wrapper must be whole before the block can be relocated.
+        code = healMisplacedOverlayInCode(code);
+      }
+      // Sync imports for mutations that change what the file uses.
+      // Without this the async `processQueue` path picks it up, but
+      // every creator (Frame/Text/Layout/Shape/Sketch) ends with a
+      // synchronous `flushNow()` — which previously skipped the import
+      // sync. Visible symptom: drawing a frame on a non-primary variant
+      // queued `setVariantVisibility` (wrapping the JSX in
+      // `<AnimatePresence>`) but the framer-motion import line never
+      // got `AnimatePresence` added → live preview crashes with
+      // `ReferenceError: AnimatePresence is not defined`.
+      if (mutations.some(m => IMPORT_AFFECTING_TYPES.has(m.type))) {
+        code = syncImports(code);
+      }
+      // SELF-HEAL dangling `{item.field}` text + `${item.field}` style stranded in
+      // `canvasNodes` by a drag-out (a whole CMS row's children dangle at module
+      // scope). This is the SYNCHRONOUS drag-commit path — without the heal here it
+      // committed the live binding (canvas showed item-0's resolved data on mouse-up,
+      // only fixed by a later async processQueue). Mirrors the processQueue heal.
+      if (code.indexOf('const canvasNodes') !== -1) {
+        code = healDanglingCanvasNodeBindings(code, resolveDetailPageRow(code));
+        // A drag-out writes the rotation into BOTH channels across two mutations
+        // of one flush (the move's fold, then the drag's own transform), and the
+        // canvas applies both — doubling the angle. Collapse to one here, where
+        // the whole batch is visible.
+        code = enforceSingleRotationChannelInCode(code);
+        // A search field / dynamic CMS filter pasted onto the canvas references a
+        // page useState var at module scope → "X is not defined". Neutralize it.
+        code = dormantizePageVarBindingsInCanvas(code);
+      }
+      // A Search Field pasted into a VIEWPORT of a page that doesn't declare its var
+      // → undeclared `searchX` ref → crash. Neutralize the MISSING ones (page tree
+      // too, not just canvasNodes); the marker stays so the tool shows "Missing".
+      code = neutralizeMissingSearchFieldsInCode(code);
+      // ROOT-CAUSE HEAL for the sticky-residue class: components written before
+      // the CSS_NEUTRAL_FALLBACK seed carry `default: {}` next to sparse variant
+      // entries — framer-motion never resets a prop the target variant doesn't
+      // mention, so those values STICK on live after any breakpoint pass. The
+      // user can't know WHICH node is corrupted, so ANY edit to the file re-seeds
+      // every variant object. Cheap scan-only no-op when nothing is missing;
+      // validate-or-revert inside (can never make the file worse).
+      code = healSparseVariantDefaults(code);
+      // Drop a variant-entry SHORTHAND stranded behind its own longhands — applied
+      // in key order it nullifies every side, so the entry paints as zero.
+      code = healStrandedVariantShorthands(code);
+      // Strip string style="…" attrs the old shape-edit round-trip baked onto
+      // svg shape children — a string style prop crashes real React (preview +
+      // published site) while the canvas renders fine. Cheap indexOf no-op gate
+      // inside; removal-only.
+      code = healShapeStringStyleAttrsInCode(code);
+      // Converge drift-era stray @media bands onto the page's own @canvas
+      // viewport keys (config-revert-era pages carry bands keyed at widths no
+      // viewport has — panel override lookups miss, resizes strand them).
+      // Cheap keys-vs-config gate inside; no-op on healthy pages.
+      code = normalizeResponsiveBandKeys(code);
+      code = healDanglingModuleJsxInCode(code);
+      // Repair `[data-id="…" someAttr={…}]::after` — a JSX attribute spliced into
+      // a <style> selector by a generator that located the node with a raw
+      // indexOf. Kills the CSS rule AND means the intended write never landed.
+      code = healStyleBlockSelectorAttrsInCode(code);
+      // Repair event handlers that transition between variants `connections` has
+      // no edge for. Such a handler is INVISIBLE — the Interactions panel reads
+      // `connections`, so it shows nothing to remove while the runtime still
+      // fires. Scan-only no-op when every transition is backed.
+      code = healDriftedConnectionHandlersInCode(code);
     }
-    // Sync imports for mutations that change what the file uses.
-    // Without this the async `processQueue` path picks it up, but
-    // every creator (Frame/Text/Layout/Shape/Sketch) ends with a
-    // synchronous `flushNow()` — which previously skipped the import
-    // sync. Visible symptom: drawing a frame on a non-primary variant
-    // queued `setVariantVisibility` (wrapping the JSX in
-    // `<AnimatePresence>`) but the framer-motion import line never
-    // got `AnimatePresence` added → live preview crashes with
-    // `ReferenceError: AnimatePresence is not defined`.
-    if (mutations.some(m => IMPORT_AFFECTING_TYPES.has(m.type))) {
-      code = syncImports(code);
-    }
-    // SELF-HEAL dangling `{item.field}` text + `${item.field}` style stranded in
-    // `canvasNodes` by a drag-out (a whole CMS row's children dangle at module
-    // scope). This is the SYNCHRONOUS drag-commit path — without the heal here it
-    // committed the live binding (canvas showed item-0's resolved data on mouse-up,
-    // only fixed by a later async processQueue). Mirrors the processQueue heal.
-    if (code.indexOf('const canvasNodes') !== -1) {
-      code = healDanglingCanvasNodeBindings(code, resolveDetailPageRow(code));
-      // A drag-out writes the rotation into BOTH channels across two mutations
-      // of one flush (the move's fold, then the drag's own transform), and the
-      // canvas applies both — doubling the angle. Collapse to one here, where
-      // the whole batch is visible.
-      code = enforceSingleRotationChannelInCode(code);
-      // A search field / dynamic CMS filter pasted onto the canvas references a
-      // page useState var at module scope → "X is not defined". Neutralize it.
-      code = dormantizePageVarBindingsInCanvas(code);
-    }
-    // A Search Field pasted into a VIEWPORT of a page that doesn't declare its var
-    // → undeclared `searchX` ref → crash. Neutralize the MISSING ones (page tree
-    // too, not just canvasNodes); the marker stays so the tool shows "Missing".
-    code = neutralizeMissingSearchFieldsInCode(code);
-    // ROOT-CAUSE HEAL for the sticky-residue class: components written before
-    // the CSS_NEUTRAL_FALLBACK seed carry `default: {}` next to sparse variant
-    // entries — framer-motion never resets a prop the target variant doesn't
-    // mention, so those values STICK on live after any breakpoint pass. The
-    // user can't know WHICH node is corrupted, so ANY edit to the file re-seeds
-    // every variant object. Cheap scan-only no-op when nothing is missing;
-    // validate-or-revert inside (can never make the file worse).
-    code = healSparseVariantDefaults(code);
-    // Drop a variant-entry SHORTHAND stranded behind its own longhands — applied
-    // in key order it nullifies every side, so the entry paints as zero.
-    code = healStrandedVariantShorthands(code);
-    // Strip string style="…" attrs the old shape-edit round-trip baked onto
-    // svg shape children — a string style prop crashes real React (preview +
-    // published site) while the canvas renders fine. Cheap indexOf no-op gate
-    // inside; removal-only.
-    code = healShapeStringStyleAttrsInCode(code);
-    // Converge drift-era stray @media bands onto the page's own @canvas
-    // viewport keys (config-revert-era pages carry bands keyed at widths no
-    // viewport has — panel override lookups miss, resizes strand them).
-    // Cheap keys-vs-config gate inside; no-op on healthy pages.
-    code = normalizeResponsiveBandKeys(code);
-    code = healDanglingModuleJsxInCode(code);
-    // Repair `[data-id="…" someAttr={…}]::after` — a JSX attribute spliced into
-    // a <style> selector by a generator that located the node with a raw
-    // indexOf. Kills the CSS rule AND means the intended write never landed.
-    code = healStyleBlockSelectorAttrsInCode(code);
-    // Repair event handlers that transition between variants `connections` has
-    // no edge for. Such a handler is INVISIBLE — the Interactions panel reads
-    // `connections`, so it shows nothing to remove while the runtime still
-    // fires. Scan-only no-op when every transition is backed.
-    code = healDriftedConnectionHandlersInCode(code);
 
     // SYNTAX GATE for the synchronous path. `processQueue` has always validated
     // + rolled back, but `flushNow` — which EVERY creator and the overlay tool
@@ -1405,6 +1453,7 @@ export function flushNow(scope?: QueueScope): void {
       // repair such a file.
       const wasAlreadyInvalid = syncValidationError ? validateGeneratedCode(codeBefore) : null;
       if (syncValidationError && !wasAlreadyInvalid) {
+        clearPendingMintedSelections();
         // ROLL BACK: leave `currentCode` on the last good string and report.
         // Same contract as the async path — the mutations are dropped, the file
         // on disk is untouched, and the user keeps a working page.
@@ -1446,6 +1495,7 @@ export function flushNow(scope?: QueueScope): void {
     } else {
       cancelDeferredFanOut(); // a synchronous flush supersedes any pending drop fan-out
       onFlush?.(code);
+      flushPendingMintedSelections();
     }
   }
 
@@ -1485,6 +1535,7 @@ function scheduleDeferredFanOut(delayMs = 32, kind: 'drop' | 'restore' = 'drop')
     _deferKind = null;
     setPreferCacheSnapshot(false);
     onFlush?.(currentCode);
+    flushPendingMintedSelections();
     onAfterFlush?.();
   }, delayMs) as unknown as number;
 }
@@ -2380,36 +2431,40 @@ function processQueue(): void {
   trace.action('mutation-queue:process', { count: mutations.length });
 
   // Apply mutations to the code string
-  let code = healDuplicateLayoutAttrs(currentCode);
+  const isCodeComp = isCodeComponentSource(currentCode);
+  clearPendingMintedSelections();
+  let code = isCodeComp ? currentCode : healDuplicateLayoutAttrs(currentCode);
   for (const m of mutations) {
     code = applyMutation(code, m);
   }
   // globals.css side-effect writes are committed at this point regardless of
   // what validation below decides about the PAGE code — announce them.
   bumpVersionForGlobalsCssMutations(mutations);
-  code = reglideInsertedParents(code, mutations);
-  // Gates below their readers crash the live site — see the flushNow twin.
-  code = hoistRenderGatesInCode(code);
+  if (!isCodeComp) {
+    code = reglideInsertedParents(code, mutations);
+    // Gates below their readers crash the live site — see the flushNow twin.
+    code = hoistRenderGatesInCode(code);
 
-  // Prune duplicate/orphan overlay elements (ghost from a canvas↔viewport
-  // round-trip), THEN heal overlay runtime orphaned by a structural mutation
-  // (before import sync).
-  if (mutations.some(m => OVERLAY_STRUCTURAL_TYPES.has(m.type))) {
-    code = stripOverlaysNestedInOverlaysInCode(code);
-    code = liftNestedCanvasOverlaysToRoot(code);
-    code = pruneOverlayDuplicatesInCode(code);
-    code = healDanglingOverlayState(code);
-    code = healMissingOverlayEffectsInCode(code);
-    code = healUnwrappedOverlayInCode(code);
-    // LAST — the wrapper must be whole before the block can be relocated.
-    code = healMisplacedOverlayInCode(code);
-  }
+    // Prune duplicate/orphan overlay elements (ghost from a canvas↔viewport
+    // round-trip), THEN heal overlay runtime orphaned by a structural mutation
+    // (before import sync).
+    if (mutations.some(m => OVERLAY_STRUCTURAL_TYPES.has(m.type))) {
+      code = stripOverlaysNestedInOverlaysInCode(code);
+      code = liftNestedCanvasOverlaysToRoot(code);
+      code = pruneOverlayDuplicatesInCode(code);
+      code = healDanglingOverlayState(code);
+      code = healMissingOverlayEffectsInCode(code);
+      code = healUnwrappedOverlayInCode(code);
+      // LAST — the wrapper must be whole before the block can be relocated.
+      code = healMisplacedOverlayInCode(code);
+    }
 
-  // Sync imports — only when mutations might change what's imported
-  // (not for pure style/position/text changes which are the hot path)
-  const needsImportSync = mutations.some(m => IMPORT_AFFECTING_TYPES.has(m.type));
-  if (needsImportSync) {
-    code = syncImports(code);
+    // Sync imports — only when mutations might change what's imported
+    // (not for pure style/position/text changes which are the hot path)
+    const needsImportSync = mutations.some(m => IMPORT_AFFECTING_TYPES.has(m.type));
+    if (needsImportSync) {
+      code = syncImports(code);
+    }
   }
 
   const duration = performance.now() - t0;
@@ -2421,70 +2476,72 @@ function processQueue(): void {
   // every preset color-picker tick is enough to drop framerate during the
   // drag. The page code can't have become invalid if no character changed.
   const codeChanged = code !== currentCode;
-  // SELF-HEAL a dangling `{item.field}` TEXT child stranded in `canvasNodes` (e.g. a
-  // CMS element dragged out of a paginated list before the iterator-detection fix) →
-  // dormantize it (placeholder + Missing) so it stops blocking EVERY later mutation.
-  if (codeChanged && code.indexOf('const canvasNodes') !== -1) {
-    code = healDanglingCanvasNodeBindings(code, resolveDetailPageRow(code));
-    // Same one-channel collapse as the synchronous drag-commit path above: the
-    // rotation must not land in `rotate` AND `transform`, or it applies twice.
-    code = enforceSingleRotationChannelInCode(code);
-    // A whole <form> dragged onto the canvas carries onSubmit + FormSubmit
-    // initialVariant + responsive-attr __mq gates that reference page-fn vars
-    // out of scope in module-scope canvasNodes → dormantize them (no crash).
-    code = dormantizeFormBindingsInCanvas(code);
-    // A search field / dynamic CMS filter pasted onto the canvas references a
-    // page useState var (searchX) at module scope → "searchX is not defined".
-    code = dormantizePageVarBindingsInCanvas(code);
-  }
-  // A Search Field pasted into a VIEWPORT of a page that doesn't declare its var
-  // → undeclared `searchX` ref → crash. Neutralize the MISSING ones everywhere
-  // (page tree, not just canvasNodes); the marker stays so the tool shows "Missing".
-  if (codeChanged) code = neutralizeMissingSearchFieldsInCode(code);
-  // SELF-HEAL an orphaned Form Submit `initialVariant={formState<X> === …}` whose
-  // lifecycle useState is gone (instance dragged out of its form) → strip the
-  // dangling binding so it stops blocking every later mutation. Keeps the spec.
-  if (codeChanged) {
-    // A DUPLICATE `const [formState<X>, …]` is a SyntaxError that takes the whole
-    // component off the canvas — and once it's on disk the UI can't reach it to
-    // fix it. Runs before the missing-declaration healer so a file that is both
-    // duplicated here and missing one elsewhere lands with exactly one of each.
-    code = dedupeFormStateDeclarations(code);
-    // Re-declare a formState<X> that's referenced (onSubmit setter — INCLUDING
-    // setter-only files — or a FormSubmit binding) but undeclared — e.g. a form
-    // made into a component whose lifecycle useState stayed in the page. Runs
-    // BEFORE the orphan strip: declaring is the convergent repair (the binding
-    // keeps working at 'idle'), whereas stripping the binding first used to
-    // leave a setter-only onSubmit this healer couldn't see — a dangling
-    // identifier that blocked every later mutation (2026-08-26).
-    code = healMissingFormStateDeclarations(code);
-    // Orphan strip is now the backstop for shapes the re-declare can't reach.
-    code = healOrphanedFormStateBindings(code);
-    // Same shape for the locale hook: pasting a localized collection list
-    // carries `{localizeRows(coll, __activeLocale).map(…)}` to a page that
-    // never declared it. The orphan sweep already handles the reverse.
-    code = healMissingLocaleHook(code);
-    // ROOT-CAUSE HEAL for the sticky-residue class (mirrors the flushNow hook):
-    // re-seed every sparse variant default so pre-CSS_NEUTRAL_FALLBACK
-    // components repair on ANY edit — the user can't know WHICH node carries
-    // `default: {}`. Scan-only no-op when healthy; validate-or-revert inside.
-    code = healSparseVariantDefaults(code);
-    // Drop a variant-entry SHORTHAND stranded behind its own longhands — applied
-    // in key order it nullifies every side, so the entry paints as zero.
-    code = healStrandedVariantShorthands(code);
-    // Converge drift-era stray @media bands onto the page's @canvas viewport
-    // keys (mirrors the flushNow hook; cheap gate inside).
-    code = normalizeResponsiveBandKeys(code);
-    code = healDanglingModuleJsxInCode(code);
-    // Repair `[data-id="…" someAttr={…}]::after` — a JSX attribute spliced into
-    // a <style> selector by a generator that located the node with a raw
-    // indexOf. Kills the CSS rule AND means the intended write never landed.
-    code = healStyleBlockSelectorAttrsInCode(code);
-    // Repair event handlers that transition between variants `connections` has
-    // no edge for. Such a handler is INVISIBLE — the Interactions panel reads
-    // `connections`, so it shows nothing to remove while the runtime still
-    // fires. Scan-only no-op when every transition is backed.
-    code = healDriftedConnectionHandlersInCode(code);
+  if (!isCodeComp) {
+    // SELF-HEAL a dangling `{item.field}` TEXT child stranded in `canvasNodes` (e.g. a
+    // CMS element dragged out of a paginated list before the iterator-detection fix) →
+    // dormantize it (placeholder + Missing) so it stops blocking EVERY later mutation.
+    if (codeChanged && code.indexOf('const canvasNodes') !== -1) {
+      code = healDanglingCanvasNodeBindings(code, resolveDetailPageRow(code));
+      // Same one-channel collapse as the synchronous drag-commit path above: the
+      // rotation must not land in `rotate` AND `transform`, or it applies twice.
+      code = enforceSingleRotationChannelInCode(code);
+      // A whole <form> dragged onto the canvas carries onSubmit + FormSubmit
+      // initialVariant + responsive-attr __mq gates that reference page-fn vars
+      // out of scope in module-scope canvasNodes → dormantize them (no crash).
+      code = dormantizeFormBindingsInCanvas(code);
+      // A search field / dynamic CMS filter pasted onto the canvas references a
+      // page useState var (searchX) at module scope → "searchX is not defined".
+      code = dormantizePageVarBindingsInCanvas(code);
+    }
+    // A Search Field pasted into a VIEWPORT of a page that doesn't declare its var
+    // → undeclared `searchX` ref → crash. Neutralize the MISSING ones everywhere
+    // (page tree, not just canvasNodes); the marker stays so the tool shows "Missing".
+    if (codeChanged) code = neutralizeMissingSearchFieldsInCode(code);
+    // SELF-HEAL an orphaned Form Submit `initialVariant={formState<X> === …}` whose
+    // lifecycle useState is gone (instance dragged out of its form) → strip the
+    // dangling binding so it stops blocking every later mutation. Keeps the spec.
+    if (codeChanged) {
+      // A DUPLICATE `const [formState<X>, …]` is a SyntaxError that takes the whole
+      // component off the canvas — and once it's on disk the UI can't reach it to
+      // fix it. Runs before the missing-declaration healer so a file that is both
+      // duplicated here and missing one elsewhere lands with exactly one of each.
+      code = dedupeFormStateDeclarations(code);
+      // Re-declare a formState<X> that's referenced (onSubmit setter — INCLUDING
+      // setter-only files — or a FormSubmit binding) but undeclared — e.g. a form
+      // made into a component whose lifecycle useState stayed in the page. Runs
+      // BEFORE the orphan strip: declaring is the convergent repair (the binding
+      // keeps working at 'idle'), whereas stripping the binding first used to
+      // leave a setter-only onSubmit this healer couldn't see — a dangling
+      // identifier that blocked every later mutation (2026-08-26).
+      code = healMissingFormStateDeclarations(code);
+      // Orphan strip is now the backstop for shapes the re-declare can't reach.
+      code = healOrphanedFormStateBindings(code);
+      // Same shape for the locale hook: pasting a localized collection list
+      // carries `{localizeRows(coll, __activeLocale).map(…)}` to a page that
+      // never declared it. The orphan sweep already handles the reverse.
+      code = healMissingLocaleHook(code);
+      // ROOT-CAUSE HEAL for the sticky-residue class (mirrors the flushNow hook):
+      // re-seed every sparse variant default so pre-CSS_NEUTRAL_FALLBACK
+      // components repair on ANY edit — the user can't know WHICH node carries
+      // `default: {}`. Scan-only no-op when healthy; validate-or-revert inside.
+      code = healSparseVariantDefaults(code);
+      // Drop a variant-entry SHORTHAND stranded behind its own longhands — applied
+      // in key order it nullifies every side, so the entry paints as zero.
+      code = healStrandedVariantShorthands(code);
+      // Converge drift-era stray @media bands onto the page's @canvas viewport
+      // keys (mirrors the flushNow hook; cheap gate inside).
+      code = normalizeResponsiveBandKeys(code);
+      code = healDanglingModuleJsxInCode(code);
+      // Repair `[data-id="…" someAttr={…}]::after` — a JSX attribute spliced into
+      // a <style> selector by a generator that located the node with a raw
+      // indexOf. Kills the CSS rule AND means the intended write never landed.
+      code = healStyleBlockSelectorAttrsInCode(code);
+      // Repair event handlers that transition between variants `connections` has
+      // no edge for. Such a handler is INVISIBLE — the Interactions panel reads
+      // `connections`, so it shows nothing to remove while the runtime still
+      // fires. Scan-only no-op when every transition is backed.
+      code = healDriftedConnectionHandlersInCode(code);
+    }
   }
   const validationError = codeChanged ? validateGeneratedCode(code) : null;
   // Only block damage THIS flush caused — the same contract `flushNow` has
@@ -2507,6 +2564,7 @@ function processQueue(): void {
     });
   }
   if (validationError && !wasAlreadyInvalid) {
+    clearPendingMintedSelections();
     const detail: MutationErrorDetail = {
       message: validationError,
       mutationTypes: mutations.map(m => m.type),
@@ -2536,6 +2594,7 @@ function processQueue(): void {
   const doFlush = () => {
     idleCallbackId = null;
     onFlush?.(code);
+    flushPendingMintedSelections();
     onAfterFlush?.();
     isProcessing = false;
 
@@ -2615,6 +2674,9 @@ function healDuplicateLayoutAttrs(code: string): string {
 }
 
 function applyMutation(code: string, mutation: Mutation): string {
+  if (isCodeComponentSource(code)) {
+    return applyMutationCore(code, mutation);
+  }
   // Code overrides: lift every `<Override>` wrapper so generators see the plain
   // JSX they were written for, then put each back around its element (a
   // deleted element drops its wrapper). See code-override-gen.ts.
@@ -2669,9 +2731,23 @@ function applyMutationCore(code: string, mutation: Mutation): string {
     return code;
   }
 
+  const isCodeComp = isCodeComponentSource(code);
   try {
     switch (mutation.type) {
       case 'updateStyles': {
+        if (isCodeComp) {
+          const res = updateCodeComponentStyleSurgical(code, mutation.nodeId, mutation.styles);
+          if (res.mintedDataId) {
+            queueMintedCodeComponentSelection(mutation.nodeId, res.resolvedNodeId);
+          }
+          if (res.skippedDynamicKeys.length > 0) {
+            trace.action('mutation-queue:code-component-skipped-dynamic-styles', {
+              nodeId: mutation.nodeId,
+              skippedDynamicKeys: res.skippedDynamicKeys,
+            });
+          }
+          return res.code;
+        }
         // Design-instance dims: hug-aware branch writer (also migrates legacy
         // prop-dialect files on first touch) — see isDesignInstanceNode.
         let mutStyles = mutation.styles;
@@ -2724,6 +2800,10 @@ function applyMutationCore(code: string, mutation: Mutation): string {
       }
 
       case 'updateContainerStyle':
+        if (isCodeComp) {
+          trace.action('mutation-queue:code-component-unsupported', { type: mutation.type });
+          return code;
+        }
         return updateContainerQueryStyle(code, mutation.nodeId, mutation.maxWidth, mutation.styles);
 
       case 'clearContainerStyles':
@@ -2738,6 +2818,10 @@ function applyMutationCore(code: string, mutation: Mutation): string {
         );
 
       case 'addNode': {
+        if (isCodeComp) {
+          trace.action('mutation-queue:code-component-unsupported', { type: mutation.type });
+          return code;
+        }
         let next = addNodeInCode(code, mutation.parentId, mutation.node, mutation.index, mutation.insertBeforeId);
         // CMS field auto-bind: a drop from the Insert > CMS > Fields panel
         // carries a `data-cms-field="<slug>:<fieldId>"` hint. If it lands
@@ -2797,6 +2881,10 @@ function applyMutationCore(code: string, mutation: Mutation): string {
       }
 
       case 'addCanvasNode': {
+        if (isCodeComp) {
+          trace.action('mutation-queue:code-component-unsupported', { type: mutation.type });
+          return code;
+        }
         let next = addCanvasNodeInCode(code, mutation.node);
         // Form dropped on the CANVAS (floating, outside any viewport): still
         // swap the submit <button> for a <FormSubmit> instance so it reads as a
@@ -2834,8 +2922,22 @@ function applyMutationCore(code: string, mutation: Mutation): string {
       case 'setTicker':
         return setTickerInCode(code, mutation.nodeId, mutation.ticker);
 
-      case 'reorder':
+      case 'reorder': {
+        if (isCodeComp) {
+          const res = reorderCodeComponentNodeSurgical(code, mutation.nodeId, mutation.parentId, mutation.index);
+          if (!res.moved) {
+            trace.warn('mutation-queue:code-component-reorder-skipped', {
+              nodeId: mutation.nodeId,
+              parentId: mutation.parentId,
+              index: mutation.index,
+              reason: res.reason,
+            });
+            return code;
+          }
+          return res.code;
+        }
         return reorderNodeInCode(code, mutation.nodeId, mutation.parentId, mutation.index);
+      }
 
       case 'duplicateCollectionToCanvas':
         // Replica drag-out clone of a CMS collection list — COPY the literal
@@ -2845,6 +2947,31 @@ function applyMutationCore(code: string, mutation: Mutation): string {
         return duplicateCollectionListToCanvasInCode(code, mutation.nodeId, mutation.source, mutation.suffix, mutation.styles);
 
       case 'move': {
+        if (isCodeComp) {
+          if (!mutation.newParentId) {
+            trace.action('mutation-queue:code-component-unsupported', {
+              type: mutation.type,
+              reason: 'cannot-hoist-to-canvasNodes',
+            });
+            return code;
+          }
+          const res = reorderCodeComponentNodeSurgical(
+            code,
+            mutation.nodeId,
+            mutation.newParentId,
+            mutation.index ?? 0,
+          );
+          if (!res.moved) {
+            trace.warn('mutation-queue:code-component-move-skipped', {
+              nodeId: mutation.nodeId,
+              newParentId: mutation.newParentId,
+              index: mutation.index ?? 0,
+              reason: res.reason,
+            });
+            return code;
+          }
+          return res.code;
+        }
         // Auto-disconnect slot wiring before the move. A slot-hoisted
         // canvas node lives as `const cn_<id> = <jsx/>` and is referenced
         // by every component slot it's wired into. Reparent/unparent
@@ -3147,6 +3274,10 @@ function applyMutationCore(code: string, mutation: Mutation): string {
       }
 
       case 'updateChildrenHTML': {
+        if (isCodeComp) {
+          trace.action('mutation-queue:code-component-unsupported', { type: mutation.type });
+          return code;
+        }
         // Text-anim nodes: multi-paragraph TipTap commits arrive as `<p>...</p>`, which if written
         // as real `<p>` JSX children would bake in as literal characters or invalid nesting in headings.
         // We normalize paragraph wrappers to `<br />` and preserve rich inline marks (`<span>`, `<strong>`, etc.).
@@ -3195,6 +3326,10 @@ function applyMutationCore(code: string, mutation: Mutation): string {
       }
 
       case 'removeNode': {
+        if (isCodeComp) {
+          trace.action('mutation-queue:code-component-unsupported', { type: mutation.type });
+          return code;
+        }
         // Deleting the Load More instance / infinite-scroll sentinel IS
         // "remove pagination" for its list: the element lives inside the
         // `{vis < slug.length && …}` guard, so stripping only the JSX left
@@ -4060,8 +4195,20 @@ function applyMutationCore(code: string, mutation: Mutation): string {
         return code;
 
       // ─── CSS Class & Class Rule mutations ───────────────────────────────────
-      case 'setNodeClasses':
+      case 'setNodeClasses': {
+        if (isCodeComp) {
+          if (hasDynamicClassNameExpr(code, mutation.nodeId)) {
+            trace.warn('mutation-queue:code-component-skip-dynamic-class', { nodeId: mutation.nodeId });
+            return code;
+          }
+          const ensured = ensureNodeDataIdSurgical(code, mutation.nodeId);
+          if (ensured.mintedDataId) {
+            queueMintedCodeComponentSelection(mutation.nodeId, ensured.resolvedNodeId);
+          }
+          return setNodeClassNameInCode(ensured.code, ensured.resolvedNodeId, mutation.className);
+        }
         return setNodeClassNameInCode(code, mutation.nodeId, mutation.className);
+      }
       case 'updateClassRule': {
         if (mutation.filePath === 'app/globals.css') {
           const css = projectFS.readFile('app/globals.css') ?? '';
@@ -4212,6 +4359,17 @@ function applyMutationCore(code: string, mutation: Mutation): string {
           mutation.value,
           mutation.fallbackRootValue,
         );
+
+      case 'rebindCodeComponentCmsField': {
+        const res = rebindCodeComponentCmsFieldSurgical(
+          code,
+          mutation.nodeId,
+          mutation.itemVar,
+          mutation.target,
+          mutation.newFieldId,
+        );
+        return res.code;
+      }
 
       default:
         trace.error('mutation-queue', `Unknown mutation type: ${(mutation as any).type}`);

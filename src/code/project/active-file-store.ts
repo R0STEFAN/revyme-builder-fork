@@ -9,12 +9,14 @@ import { isCanvasBusy, isLockHolderScoped } from '../stores/agent-run-lock-store
 import { toast } from 'sonner';
 import { setForceRender } from '../mutation/mutation-queue';
 import { overlayEditingIdAtom } from '../stores/overlay-store';
+import { codeComponentInspectContextAtom } from '../stores/code-component-inspect-store';
 import { parseComponentName } from '../components/component-ops';
 import { COMMENTS_FILE_PATH, parseComments, serializeComments } from './comments-config';
 import { bumpProjectVersion, modifyProjectFile } from './modify-file';
 import { clearBridgeReadCaches } from '@/canvas/canvas-bridge';
 import { trace } from '@/shared/debug-trace';
 import { healMissingInstanceDataIds } from '@/code/parsing/heal-data-ids';
+import { isCodeComponentSource } from '@/code/oracle/checks/shared';
 import { syncLocaleRoutes } from './locale-route-ops';
 import { getI18nConfig } from './locale-ops';
 import { normalizePageRootShell } from '../generation/page-root-shell';
@@ -594,13 +596,17 @@ export function switchActiveFile(
   // silently no-ops (drag-out reverts on the next parse — user report
   // 2026-07-30). `modifyProjectFile` is safe here: `to` is not the active
   // file yet, so the queue's currentCode is untouched.
-  modifyProjectFile(to, (code) => healMissingInstanceDataIds(code).code);
+  modifyProjectFile(to, (code) => (isCodeComponentSource(code) ? code : healMissingInstanceDataIds(code).code));
   setters.setActiveFile(to);
   // Bump the project version so derived atoms (stable nodes/code, anything
   // gated on `projectVersionAtom`) re-evaluate after the switch lands.
   bumpProjectVersion();
   // Clear overlay mode on page switch
   getDefaultStore().set(overlayEditingIdAtom, null);
+  const inspectCtx = getDefaultStore().get(codeComponentInspectContextAtom);
+  if (inspectCtx && inspectCtx.filePath !== to) {
+    getDefaultStore().set(codeComponentInspectContextAtom, null);
+  }
   // Wipe the bridge's read caches so the next selection/hover/slot-handle
   // poll doesn't read stale rect/corners entries from the previous file
   // — same data-id can appear in both files (e.g. a Marquee carried into

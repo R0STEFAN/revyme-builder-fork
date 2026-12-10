@@ -10,6 +10,8 @@ import { activeFilePathAtom, activeCodeAtom, isComponentFilePath, isIconSetFileP
 import { projectVersionAtom, projectFS } from '../project/project-fs';
 import { parseCanvasConfig, updateCanvasConfigInCode, defaultViewports } from '../project/canvas-config';
 import { parseVariantConfig } from '../variants/variant-config';
+import { codeComponentInspectContextAtom } from './code-component-inspect-store';
+import { hasComponentControls, parseCodeComponentDefaultSize } from '../components/controls-parser';
 import { VIEWPORT_GAP, DEFAULT_VIEWPORT_WIDTH } from '@/shared/constants';
 import { trace } from '@/shared/debug-trace';
 import { notifyExternalActiveFileWrite } from '../mutation/external-write-registry';
@@ -258,6 +260,22 @@ export const visibleViewportsAtom = atom<ViewportConfig[]>((get) => {
   const filePath = get(activeFilePathAtom);
   if (isComponentFilePath(filePath)) {
     const code = get(activeCodeAtom);
+    if (hasComponentControls(code)) {
+      const inspectCtx = get(codeComponentInspectContextAtom);
+      const artboardWidth =
+        (inspectCtx?.filePath === filePath ? inspectCtx.artboardWidth : undefined)
+        ?? parseCodeComponentDefaultSize(code).width
+        ?? 1200;
+      return [{
+        id: 'desktop',
+        label: 'Component',
+        width: artboardWidth,
+        isPrimary: true,
+        order: 0,
+        x: 0,
+        y: 0,
+      }];
+    }
     const variants = parseVariantConfig(code);
     return variants.map((v, i) => ({
       id: v.name === 'default' ? 'desktop' : v.name,

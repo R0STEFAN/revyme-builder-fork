@@ -64,9 +64,13 @@ describe('code-component-inspect-store', () => {
       activeCloneIndex: 0,
       remountNonce: 0,
     });
+    store.set(activeFilePathAtom, 'components/Gallery.tsx');
     store.set(codeComponentInteractionModeAtom, 'interact');
     expect(store.get(codeComponentInteractionModeAtom)).toBe('interact');
     expect(store.get(codeComponentInspectContextAtom)?.interactionMode).toBe('interact');
+    // Leaving the component file reverts interactionMode read to 'select'
+    store.set(activeFilePathAtom, 'app/page.client.tsx');
+    expect(store.get(codeComponentInteractionModeAtom)).toBe('select');
     expect(store.get(codeComponentLinkedCloneRectsAtom).size).toBe(0);
   });
 });

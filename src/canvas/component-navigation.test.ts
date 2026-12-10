@@ -88,7 +88,7 @@ describe('enterComponentFile — code component entry routing', () => {
   beforeEach(() => {
     projectFS.writeFile('components/Kaleido.tsx', `
 /** @controls { "wedges": { "type": "number" } } */
-function Kaleido() { return <div />; }
+function Kaleido() { return <canvas />; }
 export default Kaleido;
 `);
   });

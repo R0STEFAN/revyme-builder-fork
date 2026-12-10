@@ -212,3 +212,21 @@ export function findControlDef(
   }
   return undefined;
 }
+
+/**
+ * Recursively collect default values from a `@controls` map, flattening nested `group` controls.
+ */
+export function extractControlDefaults(
+  controls: Record<string, ComponentControlDef> | undefined | null,
+): Record<string, any> {
+  if (!controls) return {};
+  const defaults: Record<string, any> = {};
+  for (const [key, def] of Object.entries(controls)) {
+    if (def.type === 'group' && def.controls) {
+      Object.assign(defaults, extractControlDefaults(def.controls));
+    } else if (def.default !== undefined) {
+      defaults[key] = def.default;
+    }
+  }
+  return defaults;
+}
