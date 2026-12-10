@@ -1,4 +1,9 @@
 import { describe, it, expect } from 'vitest';
+import { createStore } from 'jotai';
+import { projectFS } from '@/code/project/project-fs';
+import { activeFilePathAtom, activeCodeAtom } from '@/code/project/active-file-store';
+import { visibleViewportsAtom } from '@/code/stores/viewport-store';
+import { codeComponentInspectContextAtom } from '@/code/stores/code-component-inspect-store';
 import { canShowAddVariantAffordance } from './AddVariantUI';
 import { canShowVariantConnectionHandle } from './ConnectionHandle';
 import { selectLabeledNodeEntries } from '../selection/CanvasNodeNameDisplay';
@@ -124,5 +129,39 @@ describe('selectLabeledNodeEntries deduplication in visual code component mode',
       { id: 'card-root', vpId: 'desktop' },
       { id: 'card-root', vpId: 'variant-1' },
     ]);
+  });
+});
+
+describe('visibleViewportsAtom artboard width switching', () => {
+  it('propagates inspectContext.artboardWidth even when a code component has no @controls', () => {
+    const store = createStore();
+    projectFS.writeFile('components/GalleryNoControls.tsx', 'export default function GalleryNoControls() { return <section />; }');
+    store.set(activeFilePathAtom, 'components/GalleryNoControls.tsx');
+    store.set(activeCodeAtom, 'export default function GalleryNoControls() { return <section />; }');
+    store.set(codeComponentInspectContextAtom, {
+      filePath: 'components/GalleryNoControls.tsx',
+      editability: {
+        level: 2,
+        reason: 'ok',
+        editableElementCount: 2,
+        hasCssClasses: false,
+        hasCmsBindings: false,
+        supportsStructuralReorder: true,
+      },
+      previewProps: {},
+      artboardWidth: 470,
+      artboardHeight: 'auto',
+      interactionMode: 'select',
+      activeCloneIndex: 0,
+      remountNonce: 0,
+    });
+
+    expect(store.get(visibleViewportsAtom)[0]?.width).toBe(470);
+
+    store.set(codeComponentInspectContextAtom, (prev) => (prev ? { ...prev, artboardWidth: 810 } : prev));
+    expect(store.get(visibleViewportsAtom)[0]?.width).toBe(810);
+
+    store.set(codeComponentInspectContextAtom, (prev) => (prev ? { ...prev, artboardWidth: 390 } : prev));
+    expect(store.get(visibleViewportsAtom)[0]?.width).toBe(390);
   });
 });

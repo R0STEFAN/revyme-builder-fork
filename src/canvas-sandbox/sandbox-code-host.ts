@@ -929,7 +929,27 @@ function renderLiveStyleEl(rootHint?: HTMLElement | null): void {
   el.textContent = rules.join('\n');
 }
 
+/**
+ * Rewrite width-based @media queries inside a Code Component's runtime <style> tags
+ * to @container queries so switching Desktop/Tablet/Mobile widths in the inspector
+ * triggers responsive layout rules inside the sized shell container.
+ */
+export function rewriteCodeComponentMediaToContainer(css: string): string {
+  if (!css || !css.includes('@media')) return css;
+  return css.replace(
+    /@media\s+(?:only\s+)?(?:(?:screen|all)\s+and\s+)?(\([^{]*\b(?:min-|max-)?width\b[^{]*)\{/gi,
+    '@container $1{',
+  );
+}
+
 function syncInspectorDomIds(mountEl: HTMLElement, activeCloneIndex = 0): void {
+  mountEl.querySelectorAll('style').forEach((styleEl) => {
+    const raw = styleEl.textContent || '';
+    const rewritten = rewriteCodeComponentMediaToContainer(raw);
+    if (rewritten !== raw) {
+      styleEl.textContent = rewritten;
+    }
+  });
   const groups = new Map<string, HTMLElement[]>();
   const elements = mountEl.querySelectorAll<HTMLElement>('[data-cc-id]');
   for (const el of Array.from(elements)) {
@@ -1003,6 +1023,12 @@ export function mountCodeComponentInspector(
   if (!vpEl) {
     trace.warn('sandbox-code-host:inspector-missing-viewport', {});
     return;
+  }
+
+  if (vpWidth > 0) {
+    vpEl.style.width = `${vpWidth}px`;
+    vpEl.setAttribute('data-viewport-width', String(vpWidth));
+    vpEl.style.containerType = 'inline-size';
   }
 
   if (interactionMode === 'interact') {

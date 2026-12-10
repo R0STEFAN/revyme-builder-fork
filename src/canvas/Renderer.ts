@@ -1202,7 +1202,7 @@ export function renderNodes(
     // every variant tile (the `!important` @container rules would otherwise resolve against each narrow
     // tile and collapse the text to the smallest breakpoint). Pairs with `_isComponentMaster` short-
     // circuiting the patchElement merge. Real page tiles keep their responsive CSS.
-    if (_isComponentMaster) {
+    if (_isComponentMaster && !codeComponentInspect) {
       canvasCSS = stripResponsiveBlocks(canvasCSS);
       componentAfterCSS = stripResponsiveBlocks(componentAfterCSS);
     }

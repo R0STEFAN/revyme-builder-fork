@@ -151,6 +151,7 @@ export function useRendererSync(
   const activeRouteParams = useAtomValue(activePreviewRouteParamsAtom);
   const vpPositions = useAtomValue(viewportPositionsAtom);
   const isVisualCodeComponentMode = useAtomValue(isVisualCodeComponentModeAtom);
+  const inspectArtboardWidth = isVisualCodeComponentMode ? activeViewports[0]?.width : undefined;
 
   useEffect(() => {
     setPreviewRouteParams(activeRouteParams);
@@ -512,7 +513,7 @@ export function useRendererSync(
     // re-renders the canvas immediately (otherwise the panel would update
     // but ghost copies on canvas would stay stale until another mutation
     // triggered a render).
-  }, [renderer, nodes, vpPositions, setSelectedIds, startTextEdit, commitTextEdit, activeLocale, localeOverrides, sandboxReady, cmsSchemas, cmsData, cmsPageMeta, previewItem, activeRouteParams, activeFilePath, listDatasets, isVisualCodeComponentMode]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [renderer, nodes, vpPositions, setSelectedIds, startTextEdit, commitTextEdit, activeLocale, localeOverrides, sandboxReady, cmsSchemas, cmsData, cmsPageMeta, previewItem, activeRouteParams, activeFilePath, listDatasets, isVisualCodeComponentMode, inspectArtboardWidth]); // eslint-disable-line react-hooks/exhaustive-deps
 
 
   // ─── Viewport headers render effect ─────────────────────────────────────

@@ -6,6 +6,7 @@ import {
   setCodeComponentInteractMode,
   patchCodeComponentLiveStyles,
   clearCodeComponentLiveStyles,
+  rewriteCodeComponentMediaToContainer,
 } from './sandbox-code-host';
 
 const GALLERY = `
@@ -167,5 +168,50 @@ describe('sandbox-code-host visual inspector mode', () => {
     );
     expect(root.querySelector('[data-cc-inspector-mount]')).not.toBeNull();
     expect(root.querySelectorAll('[data-cc-id="card"]').length).toBe(2);
+  });
+
+  it('updates viewport shell width and rewrites @media width rules to @container on width switches', async () => {
+    const responsiveCode = `
+import React from 'react';
+export default function ResponsiveGallery() {
+  return (
+    <section data-id="gal">
+      <style>{\`
+        @media screen and (max-width: 768px) { .grid { display: block; } }
+        @media (prefers-reduced-motion: reduce) { .grid { transition: none; } }
+      \`}</style>
+      <div className="grid">Card</div>
+    </section>
+  );
+}
+`;
+    const root = document.createElement('div');
+    root.setAttribute('data-content-root', '');
+    const vp = document.createElement('div');
+    vp.setAttribute('data-viewport', 'desktop');
+    root.appendChild(vp);
+    document.body.appendChild(root);
+
+    mountCodeComponentInspector(root, responsiveCode, {}, 470, 'select', 0);
+    await new Promise((r) => setTimeout(r, 25));
+    expect(vp.style.width).toBe('470px');
+    expect(vp.getAttribute('data-viewport-width')).toBe('470');
+    expect(vp.style.containerType).toBe('inline-size');
+    const styleText = root.querySelector('[data-cc-inspector-mount] style')?.textContent ?? '';
+    expect(styleText).toContain('@container (max-width: 768px)');
+    expect(styleText).toContain('@media (prefers-reduced-motion: reduce)');
+
+    mountCodeComponentInspector(root, responsiveCode, {}, 1280, 'select', 0);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(vp.style.width).toBe('1280px');
+    expect(vp.getAttribute('data-viewport-width')).toBe('1280');
+
+    mountCodeComponentInspector(root, responsiveCode, {}, 390, 'select', 0);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(vp.style.width).toBe('390px');
+    expect(vp.getAttribute('data-viewport-width')).toBe('390');
+
+    expect(rewriteCodeComponentMediaToContainer('@media only screen and (min-width: 810px) { .a {} }'))
+      .toBe('@container (min-width: 810px) { .a {} }');
   });
 });

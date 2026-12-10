@@ -260,8 +260,8 @@ export const visibleViewportsAtom = atom<ViewportConfig[]>((get) => {
   const filePath = get(activeFilePathAtom);
   if (isComponentFilePath(filePath)) {
     const code = get(activeCodeAtom);
-    if (hasComponentControls(code)) {
-      const inspectCtx = get(codeComponentInspectContextAtom);
+    const inspectCtx = get(codeComponentInspectContextAtom);
+    if (hasComponentControls(code) || inspectCtx?.filePath === filePath) {
       const artboardWidth =
         (inspectCtx?.filePath === filePath ? inspectCtx.artboardWidth : undefined)
         ?? parseCodeComponentDefaultSize(code).width
