@@ -6,6 +6,7 @@ import { SelectorBar } from './SelectorBar';
 import { styleTargetAtom, styleStatePreviewAtom } from '@/code/stores/style-target-store';
 import { stableCodeAtom, codeAtom, nodesAtom } from '@/code/stores/store';
 import { activeFilePathAtom } from '@/code/project/active-file-store';
+import { codeComponentInspectContextAtom } from '@/code/stores/code-component-inspect-store';
 import { resetProjectFS } from '@/code/project/project-fs';
 import { activeLocaleAtom } from '@/code/stores/locale-store';
 import { setActiveBridge, type CanvasBridge } from '@/canvas/canvas-bridge';
@@ -371,5 +372,77 @@ export default function Page() {
       nodeId: 'card-1',
     });
     expect(queueMutationMock).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'setNodeClasses' }));
+  });
+
+  it('renders clickable dynamic class pills with ⟨⟩ indicator, expression tooltip, Shift combo-click, and no × remove button', () => {
+    const store = setupStore();
+    store.set(activeFilePathAtom, 'components/Tabs.tsx');
+    store.set(codeComponentInspectContextAtom, {
+      filePath: 'components/Tabs.tsx',
+      editability: {
+        level: 2,
+        reason: 'ok',
+        editableElementCount: 2,
+        hasCssClasses: true,
+        hasCmsBindings: false,
+        supportsStructuralReorder: true,
+      },
+      previewProps: {},
+      artboardWidth: 1200,
+      artboardHeight: 'auto',
+      interactionMode: 'select',
+      activeCloneIndex: 0,
+      remountNonce: 0,
+    });
+    mockState.override = {
+      nodeId: '__cc_1',
+      node: {
+        id: '__cc_1',
+        type: 'button',
+        name: 'Tab',
+        classList: [],
+        classNameExpression: "clsx('tab-btn', active && 'is-active')",
+        detectedDynamicClasses: ['tab-btn', 'is-active'],
+        styles: {},
+        children: [],
+        parentId: '__cc_0',
+      },
+      styles: {},
+      styleTarget: { kind: 'inline' },
+      setStyleTarget: vi.fn(),
+    };
+
+    const { container } = render(
+      <Provider store={store}>
+        <SelectorBar />
+      </Provider>,
+    );
+
+    const dynamicPills = container.querySelectorAll('[data-dynamic-class="true"]');
+    expect(dynamicPills).toHaveLength(2);
+    expect(dynamicPills[0].textContent).toContain('⟨⟩');
+    expect(dynamicPills[0].textContent).toContain('.tab-btn');
+    expect(dynamicPills[1].textContent).toContain('.is-active');
+    expect(dynamicPills[1].getAttribute('title')).toContain("clsx('tab-btn', active && 'is-active')");
+
+    // No JSX removal button for dynamic classes
+    expect(screen.queryByRole('button', { name: /Remove class tab-btn/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Remove class is-active/i })).toBeNull();
+
+    // Clicking a pill selects class target
+    fireEvent.click(dynamicPills[1]);
+    expect(store.get(styleTargetAtom)).toMatchObject({
+      kind: 'class',
+      classes: ['is-active'],
+      filePath: 'components/Tabs.tsx',
+    });
+
+    // Shift+click combo-selects while preserving detected order
+    fireEvent.click(dynamicPills[0], { shiftKey: true });
+    expect(store.get(styleTargetAtom)).toMatchObject({
+      kind: 'class',
+      classes: ['tab-btn', 'is-active'],
+      filePath: 'components/Tabs.tsx',
+    });
   });
 });

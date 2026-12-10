@@ -53,6 +53,8 @@ import { toKebab } from '@/shared/css-utils';
 import { getCanvasBridge } from '@/canvas/canvas-bridge';
 import { detectValueSource, BORDER_LONGHANDS, type ValueSource } from '@/code/features/variable-ops';
 import { isComponentFileAtom } from '@/code/stores/store';
+import { isVisualCodeComponentModeAtom } from '@/code/stores/code-component-inspect-store';
+import type { CmsRebindTarget } from '@/code/generation/code-component-cms-rebind';
 import { activeFilePathAtom } from '@/code/project/active-file-store';
 import { isIconSetFilePath } from '@/code/project/file-path-kind';
 import { MOTION_TRANSFORM_PROPS } from '@/shared/motion-transform';
@@ -127,6 +129,10 @@ export interface ControlContextValue {
   activeSelector: string | null;
   /** Per-property provenance indicating where each resolved value comes from */
   styleProvenance: Record<string, PropertyProvenance>;
+  /** Dynamic style properties (`style={{ prop: expr }}`) that cannot be overwritten by static inline writes. */
+  dynamicStyleKeys?: Record<string, string>;
+  /** True when editing a Code Component in Visual Code Component Inspector mode. */
+  isVisualCodeComponentMode: boolean;
   /** Clear an inline override for `property` on the selected nodes without mutating class rules */
   clearInlineOverride: (property: string) => void;
 
@@ -237,6 +243,7 @@ export function ControlProvider({ children }: { children: ReactNode }) {
   }, [setStyleTargetRaw]);
 
   const isComponentFile = useAtomValue(isComponentFileAtom);
+  const isVisualCodeComponentMode = useAtomValue(isVisualCodeComponentModeAtom);
   const isIconSetFile = isIconSetFilePath(useAtomValue(activeFilePathAtom) ?? '');
   const pageVariables = useAtomValue(pageVariablesAtom);
 
@@ -411,11 +418,12 @@ export function ControlProvider({ children }: { children: ReactNode }) {
         return prev.pseudo !== undefined ? DEFAULT_STYLE_TARGET : prev;
       }
       const nextClassList = node?.classList;
+      const nextDynamicClasses = node?.detectedDynamicClasses;
       if (
         node &&
-        nextClassList &&
+        (nextClassList || nextDynamicClasses) &&
         prev.classes.length > 0 &&
-        prev.classes.every((c) => nextClassList.includes(c))
+        prev.classes.every((c) => Boolean(nextClassList?.includes(c) || nextDynamicClasses?.includes(c)))
       ) {
         if (prev.pseudo === undefined) return prev;
         const nextTarget: StyleTarget = {
@@ -754,8 +762,30 @@ export function ControlProvider({ children }: { children: ReactNode }) {
       return;
     }
 
+    if (isVisualCodeComponentMode && styleTarget.kind === 'inline') {
+      const dynKeys = node?.dynamicStyleKeys;
+      if (dynKeys) {
+        for (const k of Object.keys(cssStyles)) {
+          if (k in dynKeys) {
+            trace.action('control:skip-dynamic-style-key', { nodeId: selectedId, key: k, expr: dynKeys[k] });
+            delete cssStyles[k];
+          }
+        }
+        if (Object.keys(cssStyles).length === 0) return;
+      }
+      getCanvasBridge().clearCodeComponentLiveStyles?.();
+    }
+
     const contentEl = getContentRoot();
-    if (!contentEl) return;
+    if (!contentEl) {
+      if (isVisualCodeComponentMode) {
+        trace.action('control:update-style-code-component', { nodeIds: selectedIds, styles: cssStyles });
+        for (const id of selectedIds) {
+          queueMutation({ type: 'updateStyles', nodeId: id, styles: cssStyles });
+        }
+      }
+      return;
+    }
     trace.action('control:update-style', { nodeIds: selectedIds, styles: incomingStyles });
 
     // FIT SVG wrapper: route text-style properties to inner text node
@@ -781,7 +811,7 @@ export function ControlProvider({ children }: { children: ReactNode }) {
     for (const id of selectedIds) {
       updateNodeStyles({ id, styles: cssStyles, contentEl, viewportPrefix: vpPrefix });
     }
-  }, [selectedIds, isComponentVariantViewport, activeComponentVariant, styleTarget, activeSelector, isReplica, vpWidth, pseudoStylesMap]);
+  }, [selectedIds, selectedId, isComponentVariantViewport, activeComponentVariant, styleTarget, activeSelector, isReplica, vpWidth, pseudoStylesMap, isVisualCodeComponentMode, node]);
 
   /** Clear an inline override for `property` (plus any matching shorthand/longhand alias keys) on selected nodes. */
   const clearInlineOverride = useCallback((property: string) => {
@@ -849,6 +879,14 @@ export function ControlProvider({ children }: { children: ReactNode }) {
 
     const bridge = getCanvasBridge();
     const liveStyles = { [key]: value };
+
+    if (isVisualCodeComponentMode && styleTarget.kind === 'inline') {
+      if (node?.dynamicStyleKeys && key in node.dynamicStyleKeys) return;
+      for (const id of selectedIds) {
+        bridge.patchCodeComponentLiveStyles?.(id, liveStyles);
+      }
+      return;
+    }
 
     // NON-PRIMARY tile (page @media replica OR component variant): patch ONLY
     // the active tile. Every tile renders the SAME data-id, and a replica/
@@ -921,7 +959,7 @@ export function ControlProvider({ children }: { children: ReactNode }) {
       // wrapper just patched — re-render it with them (no-op for other nodes).
       renderCodeComponentStyleLive(id, liveStyles);
     }
-  }, [selectedIds, isComponentVariantViewport, isReplica, vpId, isComponentFile, activeComponentVariant, styleTarget, activeSelector, vpWidth]);
+  }, [selectedIds, isComponentVariantViewport, isReplica, vpId, isComponentFile, activeComponentVariant, styleTarget, activeSelector, vpWidth, isVisualCodeComponentMode, node]);
 
   // Backward compat alias — tools that call updateMultipleStyles still work
   const updateMultipleStyles = updateStyle as (styles: Record<string, string>) => void;
@@ -1676,6 +1714,36 @@ export function ControlProvider({ children }: { children: ReactNode }) {
         // the mirror's canvas-paint budget to see their own click land.
         expediteStableAtomSync();
         if (!selectedId) return;
+        if (isVisualCodeComponentMode) {
+          let target: CmsRebindTarget | null = null;
+          if ((property === 'text' || property === 'textContent') && node.binding?.property === 'text') {
+            target = { kind: 'text' };
+          } else if (property === 'src' || property === 'href' || property === 'alt') {
+            if (node.attrBindings?.some((b) => b.property === property)) {
+              target = { kind: 'attr', attrName: property };
+            }
+          } else {
+            const sb = node.styleBindings?.find((b) => b.styleProp === property)
+              ?? (property === 'backgroundColor' ? node.styleBindings?.find((b) => b.styleProp === 'backgroundImage') : undefined);
+            if (sb) {
+              target = { kind: 'style', styleProp: sb.styleProp };
+            }
+          }
+          if (!target) {
+            trace.action('control:code-component-cms-rebind-skipped', { nodeId: selectedId, property, fieldId });
+            return;
+          }
+          trace.action('control:code-component-cms-rebind', { nodeId: selectedId, property, fieldId, itemVar, target });
+          queueMutation({
+            type: 'rebindCodeComponentCmsField',
+            nodeId: selectedId,
+            itemVar,
+            target,
+            newFieldId: fieldId,
+          });
+          flushNow();
+          return;
+        }
         if (isInstanceNode) {
           // Component-instance prop → bind via the .map() prop path: propName={item.field}.
           // Re-pointing a WHOLE-VALUE image binding (`prop={`url(${item.f})`}`) must keep
@@ -1733,6 +1801,10 @@ export function ControlProvider({ children }: { children: ReactNode }) {
         // the mirror's canvas-paint budget to see their own click land.
         expediteStableAtomSync();
         if (!selectedId) return;
+        if (isVisualCodeComponentMode) {
+          trace.action('control:code-component-cms-unbind-unsupported', { nodeId: selectedId, property });
+          return;
+        }
         if (isInstanceNode) {
           // Component-instance prop → strip `propName={item.field}` off the instance
           // (reverts to the component default).
@@ -1821,7 +1893,7 @@ export function ControlProvider({ children }: { children: ReactNode }) {
         flushNow();
       },
     };
-  }, [selectedId, node, cmsListAncestor, collectionSchemas, collectionData, cmsPageMeta, isComponentFile, isComponentVariantViewport, activeComponentVariant]);
+  }, [selectedId, node, cmsListAncestor, collectionSchemas, collectionData, cmsPageMeta, isComponentFile, isComponentVariantViewport, activeComponentVariant, isVisualCodeComponentMode]);
 
   const value: ControlContextValue = {
     nodeId: selectedId,
@@ -1836,6 +1908,8 @@ export function ControlProvider({ children }: { children: ReactNode }) {
     setStyleTarget,
     activeSelector,
     styleProvenance,
+    dynamicStyleKeys: node?.dynamicStyleKeys,
+    isVisualCodeComponentMode,
     clearInlineOverride,
     updateStyle,
     updateMultipleStyles,
@@ -1877,6 +1951,8 @@ const FALLBACK_CONTEXT: ControlContextValue = {
   setStyleTarget: () => {},
   activeSelector: null,
   styleProvenance: EMPTY_PROVENANCE,
+  dynamicStyleKeys: undefined,
+  isVisualCodeComponentMode: false,
   clearInlineOverride: () => {},
   updateStyle: () => {},
   updateMultipleStyles: () => {},

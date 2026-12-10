@@ -4,6 +4,7 @@
 import { useCallback, useMemo } from 'react';
 import { useAtomValue } from 'jotai';
 import { ToolSection, ToolDivider, StyleField } from '../../controls';
+import { useControl } from '../../controls/ControlProvider';
 import AlignmentControl, { AlignmentButtons } from './AlignmentControl';
 import PositionTypeControl from './PositionTypeControl';
 import PinControl from './PinControl';
@@ -101,23 +102,34 @@ export default function PositionTool({ nodeId: nodeIdProp, styles: stylesProp, v
   // values land there). A local short-circuit to
   // `updateContainerStyle` skipped both, breaking the solo redirect
   // for pin / position writes.
+  const control = useControl();
+  const isVisualCodeComponentMode = !!control.isVisualCodeComponentMode;
+
   const updateStyle = useCallback((key: string, value: string) => {
+    if (isVisualCodeComponentMode) {
+      control.updateStyle(key, value);
+      return;
+    }
     const contentEl = getContentRoot();
     if (contentEl) {
       updateNodeStyles({ id: nodeId, styles: { [key]: value }, contentEl });
     }
     void isReplica; void vpWidth; // kept for clarity (consumed by updateNodeStyles via global context)
-  }, [nodeId, isReplica, vpWidth]);
+  }, [nodeId, isReplica, vpWidth, isVisualCodeComponentMode, control]);
 
   // Multiple styles at once — imperative-first: DOM + cache + queue.
   // Same routing rationale as `updateStyle` above.
   const updateMultipleStyles = useCallback((newStyles: Record<string, string>) => {
+    if (isVisualCodeComponentMode) {
+      control.updateMultipleStyles(newStyles);
+      return;
+    }
     const contentEl = getContentRoot();
     if (contentEl) {
       updateNodeStyles({ id: nodeId, styles: newStyles, contentEl });
     }
     trace.action('position:update-multiple', { nodeId, styles: newStyles });
-  }, [nodeId, isReplica, vpWidth]);
+  }, [nodeId, isReplica, vpWidth, isVisualCodeComponentMode, control]);
 
   // ─── Rect getters for alignment ───────────────────────────────────
 

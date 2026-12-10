@@ -7,6 +7,7 @@ import { selectedNodeAtom, selectedIdsAtom } from '../code/stores/store';
 import { useNodesComputed } from '../code/stores/node-family';
 import { activeFilePathAtom, isComponentFilePath, isIconSetFilePath, isPageClientFile, isPageServerFile, isDesignComponentFile, isVariantFile, isTemplateFilePath, isVectorSetComponentFile } from '../code/project/active-file-store';
 import { activeEditorAtom } from '../code/stores/editor-store';
+import { isVisualCodeComponentModeAtom } from '../code/stores/code-component-inspect-store';
 import { isDefaultLocaleAtom } from '../code/stores/locale-store';
 import TranslationPanel from './tools/TranslationPanel';
 import { ToolDivider } from './controls';
@@ -209,6 +210,7 @@ function PropertiesPanelInner({ isMultiSelect = false }: { isMultiSelect?: boole
   // which is the case where bulk-adding is most useful (user request 2026-07-25).
   // Base `display` mirrors what LayoutTool itself reads.
   const multiSelectSelIds = useAtomValue(selectedIdsAtom);
+  const isVisualCodeComponentMode = useAtomValue(isVisualCodeComponentModeAtom);
   const multiSelectLayoutType = useNodesComputed((nodes) =>
     isMultiSelect
       ? resolveMultiSelectLayoutType(
@@ -558,7 +560,7 @@ function PropertiesPanelInner({ isMultiSelect = false }: { isMultiSelect?: boole
             the InteractionsTool returns ComponentInteractions for EVERY node, which
             reads connections by `sourceNode === selectedId`, so the nested instance's
             connection shows + is editable. */}
-        {!isViewportFrame && !isContainerSetInstance && !isMultiSelect && !isOverlayNode
+        {!isVisualCodeComponentMode && !isViewportFrame && !isContainerSetInstance && !isMultiSelect && !isOverlayNode
           && (!isComponentInstance || isInsideCollectionList || isInsideOverlay || isDesignComponentFile(filePath)) && !isCodeComponentInstance && (
           <>
             <InteractionsTool />
@@ -573,7 +575,7 @@ function PropertiesPanelInner({ isMultiSelect = false }: { isMultiSelect?: boole
             would otherwise be misread as a nav link's New Tab / Link To.
             Form controls (input/textarea/select) are gated too: wrapping a form
             field in a nav link is never what the user means. */}
-        {!isViewportFrame && !isComponentInstance && !isCodeComponentInstance && !isContainerSetInstance && !isMultiSelect && !isOverlayNode && !isInputElement && (
+        {!isVisualCodeComponentMode && !isViewportFrame && !isComponentInstance && !isCodeComponentInstance && !isContainerSetInstance && !isMultiSelect && !isOverlayNode && !isInputElement && (
           <>
             <LinkTool />
             <ToolDivider />
@@ -590,7 +592,7 @@ function PropertiesPanelInner({ isMultiSelect = false }: { isMultiSelect?: boole
             manual coords would fight it), but DO show DIMENSIONS: the overlay's
             width/height are real fixed values the user edits (same as its resize
             handles; routes inline on primary / @container on a replica). */}
-        {isOverlayNode && (
+        {isOverlayNode && !isVisualCodeComponentMode && (
           <>
             <OverlayTool />
             <ToolDivider />
@@ -605,21 +607,21 @@ function PropertiesPanelInner({ isMultiSelect = false }: { isMultiSelect?: boole
             <ToolDivider />
           </>
         )}
-        {!isOverlayNode && (!isMultiSelect ? (
+        {(!isOverlayNode || isVisualCodeComponentMode) && (!isMultiSelect ? (
           <PositionTool
             nodeId={node.id}
             styles={s}
             vpId={vpId}
             isReplica={isReplica}
             vpWidth={vpWidth}
-            isTopLevel={!!node.isCanvasNode || !node.parentId}
+            isTopLevel={!!node.isCanvasNode || (!isVisualCodeComponentMode && !node.parentId)}
           />
         ) : (
           <MultiAlignmentControl vpId={vpId} />
         ))}
 
         {/* 2. Dimensions */}
-        {!isOverlayNode && (
+        {(!isOverlayNode || isVisualCodeComponentMode) && (
           <>
             <SizeTool
               styles={s}
@@ -643,7 +645,7 @@ function PropertiesPanelInner({ isMultiSelect = false }: { isMultiSelect?: boole
         {/* Collection List (nodes with collectionList) — placed ABOVE Animation
             so the CMS source/filter/sort/pagination controls sit near the top of
             the panel (design-tool parity), not buried below Layout/Overlays. */}
-        {hasCollectionList && (
+        {hasCollectionList && !isVisualCodeComponentMode && (
           <>
             <CollectionListTool />
             <ToolDivider />
@@ -651,7 +653,7 @@ function PropertiesPanelInner({ isMultiSelect = false }: { isMultiSelect?: boole
         )}
 
         {/* Form (the <form> element) — Send To / Redirect / Antispam / Tracking. */}
-        {isFormElement && (
+        {isFormElement && !isVisualCodeComponentMode && (
           <>
             <FormTool />
             <ToolDivider />
@@ -659,7 +661,7 @@ function PropertiesPanelInner({ isMultiSelect = false }: { isMultiSelect?: boole
         )}
 
         {/* Input (input / textarea / select) — Type / Name / Placeholder / Required / + props. */}
-        {isInputElement && (
+        {isInputElement && !isVisualCodeComponentMode && (
           <>
             <InputTool />
             <ToolDivider />
@@ -674,11 +676,13 @@ function PropertiesPanelInner({ isMultiSelect = false }: { isMultiSelect?: boole
         {/* The viewport/root frame gets the AnimationTool too, but restricted to
             ONLY the Glide ("Flow") effect — the one meaningful page-level animation
             (the reference puts Flow on the page). All other effects stay hidden there. */}
-        <AnimationTool
-          styles={s}
-          onUpdate={updateStyle}
-          glideOnly={isViewportFrame}
-        />
+        {!isVisualCodeComponentMode && (
+          <AnimationTool
+            styles={s}
+            onUpdate={updateStyle}
+            glideOnly={isViewportFrame}
+          />
+        )}
 
         {/* Page Effects (View Transitions) live INSIDE the AnimationTool's "+"
             on a viewport (a "Page Transition" effect), not a separate section. */}
@@ -727,7 +731,7 @@ function PropertiesPanelInner({ isMultiSelect = false }: { isMultiSelect?: boole
             (`root` and `layout::root`). */}
         {/* Also hidden on form controls — an input/select isn't an overlay
             trigger surface (the Input tool owns that panel real estate). */}
-        {!isOverlayNode && !isCodeComponentInstance && !isViewportFrame && !isInputElement && <OverlayTool />}
+        {!isVisualCodeComponentMode && !isOverlayNode && !isCodeComponentInstance && !isViewportFrame && !isInputElement && <OverlayTool />}
 
         {/* 6. Text Style (only for text elements, just before Styles) */}
         {isText && <TextStyleTool />}
@@ -754,7 +758,7 @@ function PropertiesPanelInner({ isMultiSelect = false }: { isMultiSelect?: boole
         <ToolDivider />
 
         {/* 7b. Image source/alt (only for image elements) */}
-        {isImageElement && (
+        {isImageElement && !isVisualCodeComponentMode && (
           <>
             <ImageTool />
             <ToolDivider />
@@ -762,7 +766,7 @@ function PropertiesPanelInner({ isMultiSelect = false }: { isMultiSelect?: boole
         )}
 
         {/* 7c. Video controls (only for video elements) */}
-        {isVideoElement && (
+        {isVideoElement && !isVisualCodeComponentMode && (
           <>
             <VideoTool />
             <ToolDivider />
@@ -770,7 +774,7 @@ function PropertiesPanelInner({ isMultiSelect = false }: { isMultiSelect?: boole
         )}
 
         {/* 7d. Audio controls (only for audio elements) */}
-        {isAudioElement && (
+        {isAudioElement && !isVisualCodeComponentMode && (
           <>
             <AudioTool />
             <ToolDivider />
@@ -808,7 +812,7 @@ function PropertiesPanelInner({ isMultiSelect = false }: { isMultiSelect?: boole
             `display: contents` for components), so any aria-* / role
             attached here is dropped from or detached from the live tree.
             The master file is where a11y belongs for both. */}
-        {!isViewportFrame && (
+        {!isVisualCodeComponentMode && !isViewportFrame && (
           <>
             {/* Cursor is hidden on form controls too — inputs/selects have
                 native cursor semantics (text caret, pointer on the control). */}
@@ -852,7 +856,7 @@ function PropertiesPanelInner({ isMultiSelect = false }: { isMultiSelect?: boole
         )}
 
         {/* 11. Export */}
-        <ExportTool />
+        {!isVisualCodeComponentMode && <ExportTool />}
         </>}
         </>}
       </div>

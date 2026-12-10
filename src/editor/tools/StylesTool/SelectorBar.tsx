@@ -15,6 +15,7 @@ import { containerOverridesAtom } from '@/code/stores/container-query-store';
 import { pseudoStylesAtom } from '@/code/stores/pseudo-store';
 import { activeLocaleAtom, isDefaultLocaleAtom } from '@/code/stores/locale-store';
 import { activeFilePathAtom } from '@/code/project/active-file-store';
+import { isVisualCodeComponentModeAtom } from '@/code/stores/code-component-inspect-store';
 import { interactingViewportIdAtom } from '@/code/stores/viewport-store';
 import { useNodesComputed } from '@/code/stores/node-family';
 import { queueMutation, setForceRender } from '@/code/mutation/mutation-queue';
@@ -80,6 +81,7 @@ export function SelectorBar() {
   const activeLocale = useAtomValue(activeLocaleAtom);
   const isDefaultLocale = useAtomValue(isDefaultLocaleAtom);
   const activeFilePath = useAtomValue(activeFilePathAtom) || 'app/page.client.tsx';
+  const isVisualCodeComponentMode = useAtomValue(isVisualCodeComponentModeAtom);
   const vpId = useAtomValue(interactingViewportIdAtom);
 
   const [classInput, setClassInput] = useState('');
@@ -221,6 +223,16 @@ export function SelectorBar() {
   }, [nodeId, statePreview, styleTarget.pseudo, vpId]);
 
   const classList = node?.classList ?? [];
+  const detectedDynamicClasses = useMemo(() => {
+    const raw = node?.detectedDynamicClasses ?? [];
+    if (raw.length === 0) return [];
+    const staticSet = new Set(classList);
+    return raw.filter((c) => !staticSet.has(c));
+  }, [node?.detectedDynamicClasses, classList]);
+  const allSelectableClasses = useMemo(
+    () => [...classList, ...detectedDynamicClasses],
+    [classList, detectedDynamicClasses],
+  );
 
   const fuzzySuggestions = useMemo(() => {
     const trimmed = classInput.trim().replace(/^\.+/, '');
@@ -367,7 +379,7 @@ export function SelectorBar() {
     const existing = cssRulesIndex.find((r) => r.baseClasses.includes(cls));
     if (existing) return existing.filePath;
     if (styleTarget.kind === 'class') return styleTarget.filePath;
-    return 'app/globals.css';
+    return isVisualCodeComponentMode ? activeFilePath : 'app/globals.css';
   };
 
   const handleClassChipClick = (cls: string, e: MouseEvent<HTMLButtonElement>) => {
@@ -379,7 +391,7 @@ export function SelectorBar() {
         } else {
           nextSet.add(cls);
         }
-        const ordered = classList.filter((c) => nextSet.has(c));
+        const ordered = allSelectableClasses.filter((c) => nextSet.has(c));
         const finalClasses = ordered.length > 0 ? ordered : Array.from(nextSet);
         applyTarget({
           ...styleTarget,
@@ -700,61 +712,91 @@ export function SelectorBar() {
           );
         })}
 
-        {/* Dynamic className expression badge */}
-        {node.classNameExpression && (
+        {/* Dynamic className pills (from clsx/ternary/template) or fallback badge */}
+        {detectedDynamicClasses.length > 0 ? (
+          detectedDynamicClasses.map((cls) => {
+            const isSelected = styleTarget.kind === 'class' && styleTarget.classes.includes(cls);
+            const tooltip = node.classNameExpression
+              ? `Dynamic class from ${node.classNameExpression}`
+              : `Dynamic class .${cls}`;
+            return (
+              <div
+                key={`dyn-${cls}`}
+                className={`inline-flex items-center border border-dashed cut-corners text-[11px] transition-colors ${
+                  isSelected
+                    ? 'bg-[var(--accent)]/15 text-[var(--accent-text)] border-[var(--accent)]/50'
+                    : 'bg-[var(--grid-line)] text-[var(--text-primary)] border-[var(--control-border)] hover:border-[var(--control-border-hover)]'
+                }`}
+              >
+                <button
+                  type="button"
+                  data-dynamic-class="true"
+                  onClick={(e) => handleClassChipClick(cls, e)}
+                  title={tooltip}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 font-mono truncate max-w-[150px] cursor-pointer bg-transparent border-none text-inherit"
+                >
+                  <span aria-hidden="true" className="text-[10px] text-[var(--text-secondary)]">⟨⟩</span>
+                  <span>.{cls}</span>
+                </button>
+              </div>
+            );
+          })
+        ) : node.classNameExpression ? (
           <span
             title={node.classNameExpression}
             className="inline-flex items-center px-1.5 py-0.5 text-[10px] font-medium bg-[var(--grid-line)] text-[var(--text-secondary)] border border-dashed border-[var(--control-border)] cut-corners select-none"
           >
             Dynamic classes
           </span>
-        )}
+        ) : null}
 
-        {/* + Add class input + fuzzy dropdown */}
-        <div ref={addClassWrapperRef} className="relative flex-1 min-w-[92px]">
-          <input
-            type="text"
-            value={classInput}
-            aria-label="Add class"
-            placeholder="+ Add class"
-            onFocus={() => setClassDropdownOpen(true)}
-            onChange={(e) => {
-              setClassInput(e.target.value);
-              setClassInputError(false);
-              setClassDropdownOpen(true);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                addAndActivateClass(classInput);
-              } else if (e.key === 'Escape') {
-                setClassDropdownOpen(false);
-              }
-            }}
-            className={`w-full h-6 px-1.5 text-[11px] font-mono bg-[var(--grid-line)] border text-[var(--text-primary)] placeholder:text-[var(--text-disabled)] cut-corners focus:outline-none ${
-              classInputError
-                ? 'border-red-500'
-                : 'border-[var(--control-border)] focus:border-[var(--border-focus)]'
-            }`}
-          />
-          {classDropdownOpen && fuzzySuggestions.length > 0 && (
-            <div className="absolute left-0 top-full mt-1 z-[10002] min-w-[150px] max-h-[160px] overflow-y-auto bg-[var(--dropdown-bg)] border border-[var(--border-light)] shadow-[var(--shadow-lg)] cut-corners py-1">
-              {fuzzySuggestions.map((cls) => (
-                <button
-                  key={cls}
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    addAndActivateClass(cls);
-                  }}
-                  className="w-full px-2 py-1 text-left text-[11px] font-mono text-[var(--text-primary)] hover:bg-[var(--accent)] hover:text-[var(--accent-fg)] cursor-pointer bg-transparent border-none block truncate"
-                >
-                  .{cls}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
+        {/* + Add class input + fuzzy dropdown (hidden for dynamic className expressions) */}
+        {!(isVisualCodeComponentMode && node.classNameExpression) && (
+          <div ref={addClassWrapperRef} className="relative flex-1 min-w-[92px]">
+            <input
+              type="text"
+              value={classInput}
+              aria-label="Add class"
+              placeholder="+ Add class"
+              onFocus={() => setClassDropdownOpen(true)}
+              onChange={(e) => {
+                setClassInput(e.target.value);
+                setClassInputError(false);
+                setClassDropdownOpen(true);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  addAndActivateClass(classInput);
+                } else if (e.key === 'Escape') {
+                  setClassDropdownOpen(false);
+                }
+              }}
+              className={`w-full h-6 px-1.5 text-[11px] font-mono bg-[var(--grid-line)] border text-[var(--text-primary)] placeholder:text-[var(--text-disabled)] cut-corners focus:outline-none ${
+                classInputError
+                  ? 'border-red-500'
+                  : 'border-[var(--control-border)] focus:border-[var(--border-focus)]'
+              }`}
+            />
+            {classDropdownOpen && fuzzySuggestions.length > 0 && (
+              <div className="absolute left-0 top-full mt-1 z-[10002] min-w-[150px] max-h-[160px] overflow-y-auto bg-[var(--dropdown-bg)] border border-[var(--border-light)] shadow-[var(--shadow-lg)] cut-corners py-1">
+                {fuzzySuggestions.map((cls) => (
+                  <button
+                    key={cls}
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      addAndActivateClass(cls);
+                    }}
+                    className="w-full px-2 py-1 text-left text-[11px] font-mono text-[var(--text-primary)] hover:bg-[var(--accent)] hover:text-[var(--accent-fg)] cursor-pointer bg-transparent border-none block truncate"
+                  >
+                    .{cls}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Class target metadata: Source stylesheet + Sub-selector + Element count */}

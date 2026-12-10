@@ -1,12 +1,18 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, fireEvent, renderHook, act } from '@testing-library/react';
 import React from 'react';
-import { atom, getDefaultStore, type WritableAtom } from 'jotai';
+import { atom, getDefaultStore, Provider, type WritableAtom } from 'jotai';
 import type { PresetToken } from '@/shared/types';
-import { selectedIdsAtom, isComponentFileAtom } from '@/code/stores/store';
+import { selectedIdsAtom, isComponentFileAtom, stableCodeAtom, nodesAtom } from '@/code/stores/store';
 import { presetTokensAtom } from '@/code/stores/preset-store';
 import { syncViewportWidths } from '@/code/stores/viewport-store';
 import { queueMutation } from '@/code/mutation/mutation-queue';
+import { componentEditorFileAtom } from '@/code/stores/component-editor-store';
+import { activeFilePathAtom } from '@/code/project/active-file-store';
+import { codeComponentInspectContextAtom, isVisualCodeComponentModeAtom } from '@/code/stores/code-component-inspect-store';
+import { projectFS, projectVersionAtom } from '@/code/project/project-fs';
+import { styleTargetAtom } from '@/code/stores/style-target-store';
+import { setActiveBridge, type CanvasBridge } from '@/canvas/canvas-bridge';
 import ControlLabel from './ControlLabel';
 
 const controlLabelTestMocks = vi.hoisted(() => ({ menuContext: null as any }));
@@ -40,6 +46,7 @@ const mockControl = {
   updateStyleLive: vi.fn(),
   updateMultipleStyles: vi.fn(),
   cmsBinding: null,
+  dynamicStyleKeys: undefined as Record<string, string> | undefined,
 };
 
 vi.mock('./ControlProvider', () => ({
@@ -69,10 +76,13 @@ vi.mock('@/code/stores/locale-store', () => ({
   i18nConfigAtom: atom({ locales: ['en'] }),
 }));
 
-vi.mock('@/code/project/active-file-store', () => ({
-  activeFilePathAtom: atom('app/page.tsx'),
-  isTemplateFilePath: () => false,
-}));
+vi.mock('@/code/project/active-file-store', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/code/project/active-file-store')>();
+  return {
+    ...actual,
+    isTemplateFilePath: () => false,
+  };
+});
 
 vi.mock('@/code/stores/preset-store', () => ({
   presetTokensAtom: atom([]),
@@ -107,6 +117,11 @@ describe('ControlLabel — style modified visual indicator', () => {
     syncViewportWidths({ desktop: 1440, tablet: 920, mobile: 420 });
     mockControl.styles = {};
     mockControl.node.styles = {};
+    mockControl.dynamicStyleKeys = undefined;
+    mockControl.node.dynamicStyleKeys = undefined;
+    getDefaultStore().set(componentEditorFileAtom, null);
+    getDefaultStore().set(codeComponentInspectContextAtom, null);
+    getDefaultStore().set(activeFilePathAtom as unknown as WritableAtom<string, [string], unknown>, 'app/page.tsx');
   });
 
   it('renders with secondary gray text when style is default or unset', () => {
@@ -238,5 +253,166 @@ describe('ControlLabel — style modified visual indicator', () => {
 
     expect(mockControl.updateStyle).toHaveBeenCalledWith('padding', 'var(--space-card)');
     expect(queueMutation).not.toHaveBeenCalled();
+  });
+
+  it('renders a Dynamic ⚡ badge with raw expression tooltip and opens componentEditorFileAtom on click', () => {
+    const store = getDefaultStore();
+    store.set(activeFilePathAtom as unknown as WritableAtom<string, [string], unknown>, 'components/Gallery.tsx');
+    mockControl.dynamicStyleKeys = { opacity: 'active ? 1 : 0.5' };
+
+    render(<ControlLabel label="Opacity" property="opacity" />);
+
+    const badge = document.querySelector('[data-dynamic-style="true"]') as HTMLElement | null;
+    expect(badge).toBeTruthy();
+    expect(badge?.getAttribute('title')).toContain('active ? 1 : 0.5');
+
+    fireEvent.click(badge!);
+    expect(store.get(componentEditorFileAtom)).toBe('components/Gallery.tsx');
+  });
+});
+
+describe('ControlProvider — Visual Code Component dynamic style guard, live styles, and CMS rebind', () => {
+  it('filters dynamicStyleKeys on updateStyle, routes live patches via bridge, and dispatches rebindCodeComponentCmsField', async () => {
+    const actual = await vi.importActual<typeof import('./ControlProvider')>('./ControlProvider');
+    const store = getDefaultStore();
+    const codeCompSource = `/** @controls { "title": { "type": "text", "default": "Works" } } */
+import React, { useState } from 'react';
+import works from '@/cms/works.json';
+
+export default function Gallery({ title = 'Works' }) {
+  const [active, setActive] = useState(0);
+  return (
+    <section style={{ padding: '24px', opacity: active === 0 ? 1 : 0.5 }}>
+      <div className="list">
+        {works.map((item) => (
+          <article key={item.id}>
+            <h3 style={{ color: item.accent }}>{item.title}</h3>
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+}
+`;
+    const bridgeStub: Partial<CanvasBridge> = {
+      patchCodeComponentLiveStyles: vi.fn(),
+      clearCodeComponentLiveStyles: vi.fn(),
+      patchStyles: vi.fn(),
+      setAttribute: vi.fn(),
+      setLiveSelectorCSS: vi.fn(),
+    };
+    setActiveBridge(bridgeStub as CanvasBridge);
+
+    store.set(activeFilePathAtom as unknown as WritableAtom<string, [string], unknown>, 'components/Gallery.tsx');
+    store.set(codeComponentInspectContextAtom, {
+      filePath: 'components/Gallery.tsx',
+      editability: {
+        level: 2,
+        reason: 'ok',
+        editableElementCount: 4,
+        hasCssClasses: false,
+        hasCmsBindings: true,
+        supportsStructuralReorder: true,
+      },
+      previewProps: {},
+      artboardWidth: 1200,
+      artboardHeight: 'auto',
+      interactionMode: 'select',
+      activeCloneIndex: 0,
+      remountNonce: 0,
+    });
+    store.set(styleTargetAtom, { kind: 'inline' });
+    vi.spyOn(projectFS, 'listFiles').mockImplementation((prefix?: string) => {
+      if (prefix === 'cms/') return ['cms/works.schema.json'];
+      return ['cms/works.schema.json', 'components/Gallery.tsx'];
+    });
+    vi.spyOn(projectFS, 'readFile').mockImplementation((path: string) => {
+      if (path === 'components/Gallery.tsx') return codeCompSource;
+      if (path === 'cms/works.schema.json') {
+        return JSON.stringify({
+          slug: 'works',
+          name: 'Works',
+          fields: [
+            { id: 'title', name: 'Title', type: 'text' },
+            { id: 'subtitle', name: 'Subtitle', type: 'text' },
+            { id: 'accent', name: 'Accent', type: 'color' },
+            { id: 'bg', name: 'Background', type: 'color' },
+          ],
+        });
+      }
+      return '';
+    });
+    store.set(projectVersionAtom as unknown as WritableAtom<number, [number], unknown>, 2);
+    store.set(stableCodeAtom, codeCompSource);
+    store.get(nodesAtom);
+    store.set(selectedIdsAtom, ['__cc_0']);
+
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <Provider store={store}>
+        <actual.ControlProvider>{children}</actual.ControlProvider>
+      </Provider>
+    );
+
+    const { result } = renderHook(() => actual.useControl(), { wrapper });
+
+    expect(result.current.isVisualCodeComponentMode).toBe(true);
+    expect(result.current.dynamicStyleKeys).toMatchObject({ opacity: 'active === 0 ? 1 : 0.5' });
+
+    // Live style patch routes to patchCodeComponentLiveStyles and ignores dynamic keys
+    act(() => {
+      result.current.updateStyleLive('opacity', '0.1');
+      result.current.updateStyleLive('padding', '32px');
+    });
+    expect(bridgeStub.patchCodeComponentLiveStyles).toHaveBeenCalledTimes(1);
+    expect(bridgeStub.patchCodeComponentLiveStyles).toHaveBeenCalledWith('__cc_0', { padding: '32px' });
+
+    // Commit filters dynamicStyleKeys and clears live styles
+    vi.mocked(queueMutation).mockClear();
+    act(() => {
+      result.current.updateMultipleStyles({ padding: '40px', opacity: '0.2' });
+    });
+    expect(bridgeStub.clearCodeComponentLiveStyles).toHaveBeenCalled();
+    expect(queueMutation).toHaveBeenCalledWith({
+      type: 'updateStyles',
+      nodeId: '__cc_0',
+      styles: { padding: '40px' },
+    });
+
+    // Dynamic-only write is a no-op
+    vi.mocked(queueMutation).mockClear();
+    act(() => {
+      result.current.updateStyle('opacity', '0.2');
+    });
+    expect(queueMutation).not.toHaveBeenCalled();
+
+    // Select <h3> (__cc_3) inside .map() and rebind CMS text + style fields
+    act(() => {
+      store.set(selectedIdsAtom, ['__cc_3']);
+    });
+    expect(result.current.cmsBinding).not.toBeNull();
+
+    vi.mocked(queueMutation).mockClear();
+    act(() => {
+      result.current.cmsBinding!.bindToField('textContent', 'subtitle');
+    });
+    expect(queueMutation).toHaveBeenCalledWith({
+      type: 'rebindCodeComponentCmsField',
+      nodeId: '__cc_3',
+      itemVar: 'item',
+      target: { kind: 'text' },
+      newFieldId: 'subtitle',
+    });
+
+    vi.mocked(queueMutation).mockClear();
+    act(() => {
+      result.current.cmsBinding!.bindToField('color', 'bg');
+    });
+    expect(queueMutation).toHaveBeenCalledWith({
+      type: 'rebindCodeComponentCmsField',
+      nodeId: '__cc_3',
+      itemVar: 'item',
+      target: { kind: 'style', styleProp: 'color' },
+      newFieldId: 'bg',
+    });
   });
 });
