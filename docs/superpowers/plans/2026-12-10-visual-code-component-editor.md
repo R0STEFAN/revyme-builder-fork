@@ -25,8 +25,10 @@
 3. **Byte-Range Surgical Writes Only (0-Byte Logic Diff Invariant):** Generators for Code Components (`code-component-surgical-gen.ts`, `code-component-reorder-surgical.ts`, `code-component-cms-rebind.ts`) MUST mutate source via exact AST `[start, end]` byte-range string splicing — NEVER call Babel `generate(ast)` on the whole file. Every byte outside the edited tag/expression MUST remain identical.
 4. **Dynamic Style Protection:** Any `style={{ ... }}` property whose value is not a static literal (`StringLiteral`, `NumericLiteral`, negative `UnaryExpression`, expressionless `TemplateLiteral`) MUST be classified into `dynamicStyleKeys` and skipped by surgical writers unless `forceDetachDynamic: true` is explicitly passed.
 5. **Lazy `data-id` Injection:** Read-only inspection MUST NOT modify source files on disk. Ephemeral IDs (`__cc_<index>`) come from a single shared deterministic AST walker (`assignCodeComponentElementIds`). Real `data-id` attributes are inserted lazily on the single edited element only at commit time.
-6. **`Alt+Click` Preservation:** `Alt+Click` is reserved for attaching elements to the internal AI agent chat. Interactive canvas clicking in Visual Code Component Mode MUST be controlled exclusively via the **`Interact` toggle button in `src/editor/BottomToolbar.tsx`** (next to `ThemeSwitcher` / `SaveButton`), NOT `Alt+Click`.
-7. **Windows PowerShell 5.1 & Verification Hygiene:** Separate shell commands with `;` (never `&&`). Add/keep `trace.action` / `trace.fn` calls on significant operations. Every task MUST pass its targeted `npx vitest run <test>` and `npx tsc --noEmit` before committing.
+6. **`Alt+Click` Preservation & Iframe Pointer-Events Model:** In Revyme, `<iframe data-canvas-iframe>` has `pointerEvents: 'none'` (`src/canvas/Canvas.tsx:1416`). In **`Select` mode** (default), the iframe stays `pointerEvents: 'none'` so the parent `CanvasMouseController` owns selection, hover, and `Alt+Click` (agent-chat attach at `CanvasMouseController.ts:1639`) natively via `rectCache`. In **`Interact` mode** (toggled via the `Interact` button in `src/editor/BottomToolbar.tsx`), `Canvas.tsx` flips `iframe.style.pointerEvents = 'auto'` (same pattern as `SvgEditorOverlay.tsx:71` and `CanvasTextEditController.ts:780`) and suppresses `SelectionOverlay` so mouse/hover/click events reach the live React component directly. Leaving Visual Code Component Mode MUST reset `codeComponentInspectContextAtom` to `null` (which automatically restores `iframe.style.pointerEvents = 'none'`).
+7. **Single-Owner DOM Rendering & Native `measure.ts` Parity:** When `isVisualCodeComponentModeAtom` is true, `Renderer.ts` (`renderNodes`) MUST NOT render static `CanvasNode` DOM children inside `[data-viewport="desktop"]` (avoiding double-rendering and DOM wipe collisions). Instead, `Renderer.ts` renders ONLY the `[data-viewport="desktop"]` artboard shell + scoped CSS, while `mountCodeComponentInspector` owns the live React DOM and syncs `[data-cc-id]` → `data-id` + `data-node-id` (primary clone = `${ccId}`, `.map()` clones = `${ccId}__${cloneIdx}` + `data-cms-ghost="true"`) and triggers `emitAllMeasures()` (`sandbox/measure.ts`) so `rectCache`, `computedCache`, `findNodeComputedStyle`, `SelectionOverlay`, and parent hit-testing work natively.
+8. **No Auto-Healing Writes on File Switch (`active-file-store.ts:597`):** `switchActiveFile` MUST skip `healMissingInstanceDataIds` when `isCodeComponentSource(code)` is true — otherwise opening a Code Component mutates the file immediately and stamps `data-id` onto PascalCase icons/subcomponents.
+9. **Windows PowerShell 5.1 & Verification Hygiene:** Separate shell commands with `;` (never `&&`). Add/keep `trace.action` / `trace.fn` calls on significant operations. Every task MUST pass its targeted `npx vitest run <test>` and `npx tsc --noEmit` before committing.
 
 ---
 
@@ -46,9 +48,9 @@ When dispatching a cheaper model worker for `Task N`, include ONLY:
 | Wave | Parallel Tracks | Owned Files (Strictly Disjoint) | Wave Merge Gate |
 |---|---|---|---|
 | **Wave 1** | **T1** Deterministic Element IDs<br>**T2** Visual Editability Classifier | T1: `src/code/components/code-component-element-ids.{ts,test.ts}`<br>T2: `src/code/components/visual-editability.{ts,test.ts}` | `npx vitest run src/code/components/code-component-element-ids.test.ts src/code/components/visual-editability.test.ts; npx tsc --noEmit` |
-| **Wave 2** | **T3** Inspect Context Store<br>**T4** Surgical Style & Lazy `data-id` Gen<br>**T5** Parser Inspect Mode + Derived CMS Trace<br>**T6** Scope Safety & Surgical Reorder/Move<br>**T7** Surgical CMS Field Rebind<br>**T8** Runtime Babel Inspect Plugin | T3: `src/code/stores/code-component-inspect-store.{ts,test.ts}`<br>T4: `src/code/generation/code-component-surgical-gen.{ts,test.ts}`<br>T5: `src/code/parsing/{parser.ts,project-parser.ts,parser-code-component-inspect.test.ts}`<br>T6: `src/code/generation/{code-component-structural-safety,code-component-reorder-surgical}.{ts,test.ts}`<br>T7: `src/code/generation/code-component-cms-rebind.{ts,test.ts}`<br>T8: `src/canvas/{code-component-runtime.ts,code-component-runtime-inspect.test.ts}` | Run all 6 new test files + `parser.test.ts` + `parser-classname.test.ts` + `npx tsc --noEmit` |
-| **Wave 3** | **T9** Sandbox Inspector Host & Bridge RPC<br>**T10** Store, Viewport, Navigation & Mutation Queue Wiring | T9: `src/canvas-sandbox/{protocol.ts,sandbox-api.ts,sandbox-code-host.ts,sandbox-code-host.inspect.test.ts,bridge-sandbox.ts,bridge-host.ts,stubs/canvas-bridge.ts,stubs/node-ops.ts}`, `src/canvas/{canvas-bridge.ts,node-ops.ts}`<br>T10: `src/code/stores/{store.ts,viewport-store.ts}`, `src/canvas/component-navigation.ts`, `src/code/mutation/mutation-queue.ts` (+ targeted tests) | Run T9 & T10 tests + `viewport-store-icon-set.test.ts` + `npx tsc --noEmit` |
-| **Wave 4** | **T11** Canvas Inspector Host & Clone Outlines<br>**T12** ControlProvider, ControlLabel Dynamic Guard & SelectorBar Dynamic Pills<br>**T13** BottomToolbar `Interact` Toggle & ComponentBreadcrumb Bar<br>**T14** LayersPanel Badges & Drop Guard | T11: `src/canvas/{CodeComponentHost.tsx,Canvas.tsx,selection/SelectionOverlay.tsx}` (+ test)<br>T12: `src/editor/controls/{ControlProvider.tsx,ControlLabel.tsx,ControlLabel.test.tsx}`, `src/editor/tools/StylesTool/{SelectorBar.tsx,SelectorBar.test.tsx}`<br>T13: `src/editor/BottomToolbar.tsx`, `src/canvas/ui/ComponentBreadcrumb.tsx` (+ tests)<br>T14: `src/editor/{LayersPanel.tsx,LayersPanel.test.ts}` | Run all UI & canvas tests for T11–T14 + `npx tsc --noEmit` |
+| **Wave 2** | **T3** Inspect Context Store<br>**T4** Surgical Style, Lazy `data-id` & `<style>` Fallback Gen<br>**T5** Parser Inspect Mode + Derived CMS Trace<br>**T6** Scope Safety & Surgical Reorder/Move<br>**T7** Surgical CMS Field Rebind<br>**T8** Runtime Babel Inspect Plugin | T3: `src/code/stores/code-component-inspect-store.{ts,test.ts}`<br>T4: `src/code/generation/code-component-surgical-gen.{ts,test.ts}`, `src/code/generation/class-style-gen.ts`<br>T5: `src/code/parsing/{parser.ts,project-parser.ts,parser-code-component-inspect.test.ts}`<br>T6: `src/code/generation/{code-component-structural-safety,code-component-reorder-surgical}.{ts,test.ts}`<br>T7: `src/code/generation/code-component-cms-rebind.{ts,test.ts}`<br>T8: `src/canvas/{code-component-runtime.ts,code-component-runtime-inspect.test.ts}` | Run all 6 new test files + `class-style-gen.test.ts` + `parser.test.ts` + `parser-classname.test.ts` + `npx tsc --noEmit` |
+| **Wave 3** | **T9** Sandbox Inspector Host, `Renderer`/`CanvasRenderer` Shell Mode & Bridge RPC<br>**T10** `active-file-store`, Store, Viewport, Navigation & Mutation Queue Wiring | T9: `src/canvas-sandbox/{protocol.ts,sandbox-api.ts,sandbox-code-host.ts,sandbox-code-host.inspect.test.ts,bridge-sandbox.ts,bridge-host.ts,stubs/canvas-bridge.ts,stubs/node-ops.ts}`, `src/canvas/{canvas-bridge.ts,node-ops.ts,CanvasRenderer.ts,Renderer.ts}`<br>T10: `src/code/project/active-file-store.ts`, `src/code/stores/{store.ts,viewport-store.ts}`, `src/canvas/component-navigation.ts`, `src/code/mutation/mutation-queue.ts` (+ targeted tests) | Run T9 & T10 tests + `viewport-store-icon-set.test.ts` + `npx tsc --noEmit` |
+| **Wave 4** | **T11** Canvas Inspector Host, `CanvasMouseController` Entry/Guards, Iframe `Interact` Pointer-Events & Clone Outlines<br>**T12** ControlProvider, ControlLabel Dynamic Guard & SelectorBar Dynamic Pills<br>**T13** BottomToolbar `Interact` Toggle & ComponentBreadcrumb Bar<br>**T14** LayersPanel Badges & Drop Guard | T11: `src/canvas/{CodeComponentHost.tsx,Canvas.tsx,mouse/CanvasMouseController.ts,selection/SelectionOverlay.tsx}` (+ test)<br>T12: `src/editor/controls/{ControlProvider.tsx,ControlLabel.tsx,ControlLabel.test.tsx}`, `src/editor/tools/StylesTool/{SelectorBar.tsx,SelectorBar.test.tsx}`<br>T13: `src/editor/BottomToolbar.tsx`, `src/canvas/ui/ComponentBreadcrumb.tsx` (+ tests)<br>T14: `src/editor/{LayersPanel.tsx,LayersPanel.test.ts}` | Run all UI & canvas tests for T11–T14 + `npx tsc --noEmit` |
 | **Wave 5** | **T15** End-to-End Integration, Regression Suite & Build Gate | T15: `src/code/components/visual-code-component-e2e.test.ts` (create), full verification | `npx tsc --noEmit; npx vitest run; npm --workspace=@revyme/cli run build; npm run build:all` |
 
 ---
@@ -461,10 +463,11 @@ git add src/code/stores/code-component-inspect-store.ts src/code/stores/code-com
 
 ---
 
-### Task 4: Surgical Style & Lazy `data-id` Generator (Byte-Range Splice)
+### Task 4: Surgical Style, Lazy `data-id` Generator & Root `<style>` Fallback (Byte-Range Splice)
 
 **Files:**
 - Create: `src/code/generation/code-component-surgical-gen.ts`
+- Modify: `src/code/generation/class-style-gen.ts:276-291` (`createPageStyleBlockInCode` AST fallback when root has no `data-id` and no inline `style={{}}`)
 - Test: `src/code/generation/code-component-surgical-gen.test.ts`
 
 **Interfaces:**
@@ -582,6 +585,15 @@ describe('code-component-surgical-gen', () => {
     expect(r.code).toBe(SAMPLE);
     expect(r.mintedDataId).toBe(false);
   });
+
+  it('updatePageStyleClassRuleInCode inserts <style> inside root tag even when root has no data-id or inline style', async () => {
+    const { updatePageStyleClassRuleInCode } = await import('./class-style-gen');
+    const bare = `export default function Bare() {\n  return (\n    <section className="gal-root">\n      <div className="card">Hi</div>\n    </section>\n  );\n}\n`;
+    const next = updatePageStyleClassRuleInCode(bare, '.card', { padding: '20px' });
+    expect(next).toContain('<style>{`');
+    expect(next).toContain('.card {');
+    expect(next).toContain('padding: 20px;');
+  });
 });
 ```
 
@@ -607,16 +619,17 @@ Implementation guidelines (strictly byte-range splice — NO Babel `generate(ast
      - Existing property with non-empty value: replace `[prop.value.start, prop.value.end]` with `formatStyleValue(value)`.
      - New keys (not present in `expr.properties` and `value !== ''`): insert right before first `SpreadElement` (`spread.start`) with trailing `, `, or right before closing `}` (`expr.end - 1`) with leading `, ` if `expr.properties.length > 0` and no trailing comma exists before `}`.
   6. Sort edits descending by `start` and apply sequentially to `code`.
+- **Also update `createPageStyleBlockInCode` in `src/code/generation/class-style-gen.ts:276-291`:** if neither `data-id="` nor `}}>\n` is found after `return`, parse AST via `parseJSX(code)` and use `findIndexedCodeElement(ast, '__cc_0')?.sourceRange.openEnd` (when the root element is not self-closing) to splice `\n  <style>{\`\n${css}\`}</style>` right after the root opening tag.
 
 - [ ] **Step 4: Run test & typecheck**
 
-Run: `npx vitest run src/code/generation/code-component-surgical-gen.test.ts; npx tsc --noEmit`
+Run: `npx vitest run src/code/generation/code-component-surgical-gen.test.ts src/code/generation/class-style-gen.test.ts; npx tsc --noEmit`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add src/code/generation/code-component-surgical-gen.ts src/code/generation/code-component-surgical-gen.test.ts; git commit -m "feat(generation): add surgical byte-range style and lazy data-id generator for code components"
+git add src/code/generation/code-component-surgical-gen.ts src/code/generation/code-component-surgical-gen.test.ts src/code/generation/class-style-gen.ts; git commit -m "feat(generation): add surgical byte-range style, lazy data-id, and root <style> fallback for code components"
 ```
 
 ---
@@ -1164,28 +1177,31 @@ git add src/canvas/code-component-runtime.ts src/canvas/code-component-runtime-i
 
 > **Prerequisite:** Wave 2 Merge Gate passed (`T3`–`T8` committed, `npx tsc --noEmit` green). `T9` and `T10` own completely disjoint files and run in parallel.
 
-### Task 9: Sandbox Inspector Host, `.map()` Clone Measurement, `Select`/`Interact` Gate & Live Style Patch RPC
+### Task 9: Sandbox Inspector Host, `Renderer`/`CanvasRenderer` Shell Mode, Native `measure.ts` Sync & Live Style Patch RPC
 
 **Files:**
 - Modify: `src/canvas-sandbox/protocol.ts:105-155`
 - Modify: `src/canvas-sandbox/sandbox-api.ts:385-415`
 - Modify: `src/canvas-sandbox/sandbox-code-host.ts:515-620`
-- Modify: `src/canvas-sandbox/bridge-sandbox.ts:240-360`
+- Modify: `src/canvas-sandbox/bridge-sandbox.ts:204-360`
 - Modify: `src/canvas-sandbox/bridge-host.ts:480-560`
 - Modify: `src/canvas-sandbox/stubs/canvas-bridge.ts`
 - Modify: `src/canvas-sandbox/stubs/node-ops.ts`
 - Modify: `src/canvas/canvas-bridge.ts:155-225`
 - Modify: `src/canvas/node-ops.ts`
+- Modify: `src/canvas/CanvasRenderer.ts:280-375`
+- Modify: `src/canvas/Renderer.ts:1090-1105,1425-1525`
 - Test: `src/canvas-sandbox/sandbox-code-host.inspect.test.ts` (create)
 
 **Interfaces:**
-- Consumes: `compileCodeComponent(..., { inspectMode: true })` from `@/canvas/code-component-runtime` (Task 8).
+- Consumes: `compileCodeComponent(..., { inspectMode: true })` from `@/canvas/code-component-runtime` (Task 8); `emitAllMeasures` from `@/canvas-sandbox/sandbox/measure`.
 - Produces:
-  - New `SandboxEvent` union variants in `protocol.ts`:
+  - Optional `codeComponentInspect?: boolean` field on `RenderInput` (`CanvasRenderer.ts` / `sandbox-api.ts` / `bridge.render`). When true, `Renderer.ts` renders ONLY the `[data-viewport="desktop"]` artboard container + scoped globals/page CSS and skips static `CanvasNode` DOM children inside it, preserving `<div data-cc-inspector-mount>`. Also exempts `[data-cc-interact="true"] *` from the canvas animation/transition kill rule (`Renderer.ts:1092`).
+  - New `SandboxEvent` union variant in `protocol.ts`:
     ```ts
-    | { type: 'codeComponentInspectRects'; rects: Array<[string, DOMRectInit]>; linkedClones: Array<[string, DOMRectInit[]]> }
-    | { type: 'codeComponentInspectSelect'; nodeId: string; cloneIndex: number; altKey: boolean; shiftKey: boolean }
+    | { type: 'codeComponentLinkedClones'; clones: Array<[string, DOMRectInit[]]> }
     ```
+    *(Note: primary rects, computed styles, corners, and parent hit-testing flow natively through `emitAllMeasures()` because `mountCodeComponentInspector` stamps `data-id` + `data-node-id` onto `[data-cc-id]` DOM nodes — NO duplicate rect system needed!)*
   - New `SandboxApi` + `CanvasBridge` RPC methods (with matching no-op stubs in `src/canvas-sandbox/stubs/{canvas-bridge,node-ops}.ts`):
     ```ts
     mountCodeComponentInspector(
@@ -1194,6 +1210,7 @@ git add src/canvas/code-component-runtime.ts src/canvas/code-component-runtime-i
       vpWidth: number,
       interactionMode: 'select' | 'interact',
       remountNonce?: number,
+      activeCloneIndex?: number,
     ): void | Promise<void>;
     unmountCodeComponentInspector(): void | Promise<void>;
     setCodeComponentInteractMode(mode: 'select' | 'interact'): void | Promise<void>;
@@ -1207,7 +1224,7 @@ Create `src/canvas-sandbox/sandbox-code-host.inspect.test.ts`:
 
 ```ts
 // @vitest-environment jsdom
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
 import {
   mountCodeComponentInspector,
   unmountCodeComponentInspector,
@@ -1238,7 +1255,7 @@ describe('sandbox-code-host visual inspector mode', () => {
     document.body.innerHTML = '';
   });
 
-  it('mounts live component, intercepts clicks in select mode, and lets clicks toggle React state in interact mode', async () => {
+  it('mounts live component, syncs [data-cc-id] to native data-node-id / ghost attrs, and updates state on click', async () => {
     const root = document.createElement('div');
     root.setAttribute('data-content-root', '');
     const vp = document.createElement('div');
@@ -1246,24 +1263,29 @@ describe('sandbox-code-host visual inspector mode', () => {
     root.appendChild(vp);
     document.body.appendChild(root);
 
-    const onSelect = vi.fn();
-    mountCodeComponentInspector(root, GALLERY, {}, 1200, 'select', 0, { onSelect });
+    mountCodeComponentInspector(root, GALLERY, {}, 1200, 'select', 0);
     await new Promise((r) => setTimeout(r, 20));
 
-    const btn = root.querySelector('[data-cc-id="btn-filter"]') as HTMLButtonElement;
-    expect(btn).toBeTruthy();
-    expect(btn.textContent).toBe('Filter (all)');
+    const cards = root.querySelectorAll('[data-cc-id="card"]');
+    expect(cards.length).toBe(2);
+    // Primary clone gets native data-node-id for sandbox/measure.ts + rectCache + computedCache
+    expect(cards[0].getAttribute('data-id')).toBe('card');
+    expect(cards[0].getAttribute('data-node-id')).toBe('card');
+    expect(cards[0].getAttribute('data-cms-ghost')).toBeNull();
+    // Second .map() clone gets suffixed data-node-id + ghost marker
+    expect(cards[1].getAttribute('data-id')).toBe('card');
+    expect(cards[1].getAttribute('data-node-id')).toBe('card__1');
+    expect(cards[1].getAttribute('data-cms-ghost')).toBe('true');
 
-    // In 'select' mode, clicking selects the node and does NOT fire React onClick
-    btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-    expect(onSelect).toHaveBeenCalledWith({ nodeId: 'btn-filter', cloneIndex: 0, altKey: false, shiftKey: false });
-    expect(btn.textContent).toBe('Filter (all)');
-
-    // Switch to 'interact' mode: clicking triggers real React setCat('one')
+    // Toggling interact sets data-cc-interact="true" on viewport shell (enabling CSS transitions)
     setCodeComponentInteractMode('interact');
+    expect(vp.getAttribute('data-cc-interact')).toBe('true');
+
+    const btn = root.querySelector('[data-cc-id="btn-filter"]') as HTMLButtonElement;
     btn.click();
     await new Promise((r) => setTimeout(r, 20));
     expect(btn.textContent).toBe('Filter (one)');
+    expect(root.querySelectorAll('[data-cc-id="card"]').length).toBe(1);
   });
 
   it('applies 60fps live styles across all .map() clones via [data-cc-id] style tag and clears cleanly', async () => {
@@ -1293,42 +1315,48 @@ describe('sandbox-code-host visual inspector mode', () => {
 Run: `npx vitest run src/canvas-sandbox/sandbox-code-host.inspect.test.ts`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement inspector host and bridge RPC wiring**
+- [ ] **Step 3: Implement shell mode, inspector host, native `measure.ts` sync & bridge RPC wiring**
 
-1. **`src/canvas-sandbox/sandbox-code-host.ts`:**
-   - Implement `mountCodeComponentInspector(contentRoot, code, props, vpWidth, interactionMode, remountNonce, hooks?)`:
-     - Creates/reuses a dedicated `<div data-cc-inspector-mount>` inside `[data-viewport="desktop"]` sized to `vpWidth`px.
-     - Compiles via `compileCodeComponent(code, 'InspectorComponent', { inspectMode: true, previewMode: true })` (passing `previewMode: true` so `useStaticCanvas()` is false and interactive state works live!).
-     - Attaches capture-phase `click` + `mousedown` listeners on the mount container:
-       - When `interactionMode === 'select'`: calls `e.preventDefault(); e.stopPropagation();`, locates `target.closest('[data-cc-id]')`, computes `cloneIndex` among `mount.querySelectorAll(\`[data-cc-id="\${id}"]\`)`, and emits `codeComponentInspectSelect` (passing `altKey: e.altKey` so parent still routes `Alt+Click` to agent chat!).
-       - When `interactionMode === 'interact'`: returns immediately without stopping propagation so React handlers, hover, focus, and animations run freely.
-     - Attaches `MutationObserver` + `ResizeObserver` (debounced via `requestAnimationFrame`) to collect `[data-cc-id]` bounding rects and emit `codeComponentInspectRects` (grouping `.map()` siblings into `linkedClones` keyed by `ccId`, and keeping `rects[ccId]` at `activeCloneIndex ?? 0`).
-   - Implement `patchCodeComponentLiveStyles(ccId, styles)` using a dedicated `<style data-cc-live-style>` element (`[data-cc-id="${CSS.escape(ccId)}"] { prop: val !important; }`, respecting empty-string deletion by omitting keys set to `''`) and `clearCodeComponentLiveStyles()`.
-2. **Wire across `protocol.ts`, `sandbox-api.ts`, `bridge-sandbox.ts`, `bridge-host.ts`, `canvas-bridge.ts`, `node-ops.ts`, and `stubs/{canvas-bridge,node-ops}.ts`:**
-   - Expose all 5 RPC methods on `SandboxApi` and `CanvasBridge`.
-   - In `bridge-host.ts`: when `codeComponentInspectRects` arrives, populate `rectCache` (`:${ccId}`) and forward `linkedClones` to a registered callback (`onCodeComponentLinkedClones`). When `codeComponentInspectSelect` arrives, invoke `onCodeComponentInspectSelect`.
-   - Add no-op stubs in `src/canvas-sandbox/stubs/canvas-bridge.ts` and `src/canvas-sandbox/stubs/node-ops.ts`.
+1. **`src/canvas/Renderer.ts` + `src/canvas/CanvasRenderer.ts`:**
+   - Add `codeComponentInspect?: boolean` to `RenderInput` and forward through `bridge.render(...)`.
+   - In `Renderer.ts` (`renderNodes`, around lines 1425–1525): when `codeComponentInspect` is true, render/update `[data-viewport="desktop"]` (`width: ${vp.width}px`, `height: auto`, `container-type: inline-size`) and inject scoped `globalsCss` + component `<style>` CSS as usual, then **return early before rendering static `CanvasNode` children** so `<div data-cc-inspector-mount>` is never double-rendered or wiped.
+   - At `Renderer.ts:1092`: extend the animation-disable rule to `[data-content-root]:not(:has([data-cc-interact="true"])) *` (or `[data-content-root] :not([data-cc-interact="true"] *)`) so CSS transitions play naturally during `Interact` mode.
+2. **`src/canvas-sandbox/sandbox-code-host.ts`:**
+   - Implement `mountCodeComponentInspector(contentRoot, code, props, vpWidth, interactionMode, remountNonce, activeCloneIndex)`:
+     - Creates/reuses `<div data-cc-inspector-mount>` inside `[data-viewport="desktop"]` (`width: 100%`).
+     - Compiles via `compileCodeComponent(code, 'InspectorComponent', { inspectMode: true, previewMode: true })` (passing `previewMode: true` so interactive hooks & `useStaticCanvas()` behave live).
+     - Runs `syncInspectorDomIds(mountEl, activeCloneIndex)` after React commit and inside a rAF-debounced `MutationObserver` / `ResizeObserver`:
+       - Groups all `[data-cc-id]` elements in DOM order by `ccId`.
+       - For each group: stamps `data-id="${ccId}"` on every element; stamps `data-node-id="${ccId}"` (and removes `data-cms-ghost`) on the primary clone (`Math.min(activeCloneIndex, group.length - 1)`), and stamps `data-node-id="${ccId}__${idx}"` + `data-cms-ghost="true"` + `data-cc-clone="${idx}"` on sibling `.map()` clones.
+       - Calls existing `emitAllMeasures()` (`sandbox/measure.ts:189`) so `rectCache`, `computedCache`, `cornersCache`, and parent hit-testing update natively!
+       - Emits `codeComponentLinkedClones` with the bounding rects of sibling `.map()` clones (`group.length > 1`) for dashed outline rendering.
+   - `setCodeComponentInteractMode(mode)` sets/removes `data-cc-interact="true"` on `[data-viewport="desktop"]`. *(Note: iframe `pointerEvents` is toggled parent-side in `Canvas.tsx` Task 11, matching Revyme's parent-owned pointer model!)*
+   - `patchCodeComponentLiveStyles(ccId, styles)` writes `[data-cc-id="${CSS.escape(ccId)}"] { ... !important }` into `<style data-cc-live-style>` (omitting keys with `''`), and `clearCodeComponentLiveStyles()` empties it.
+3. **Wire across `protocol.ts`, `sandbox-api.ts`, `bridge-sandbox.ts`, `bridge-host.ts`, `canvas-bridge.ts`, `node-ops.ts`, and `stubs/{canvas-bridge,node-ops}.ts`:**
+   - Expose all 5 RPC methods on `SandboxApi` and `CanvasBridge` with matching no-op stubs in `src/canvas-sandbox/stubs/{canvas-bridge,node-ops}.ts`.
+   - In `bridge-host.ts`: forward `codeComponentLinkedClones` to a registered callback (`onCodeComponentLinkedClones`).
 
 - [ ] **Step 4: Run tests & typecheck**
 
-Run: `npx vitest run src/canvas-sandbox/sandbox-code-host.inspect.test.ts src/canvas-sandbox/sandbox-code-host.test.ts; npx tsc --noEmit`
+Run: `npx vitest run src/canvas-sandbox/sandbox-code-host.inspect.test.ts src/canvas-sandbox/sandbox-code-host.test.ts src/canvas/Renderer.test.ts; npx tsc --noEmit`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add src/canvas-sandbox/protocol.ts src/canvas-sandbox/sandbox-api.ts src/canvas-sandbox/sandbox-code-host.ts src/canvas-sandbox/sandbox-code-host.inspect.test.ts src/canvas-sandbox/bridge-sandbox.ts src/canvas-sandbox/bridge-host.ts src/canvas-sandbox/stubs/canvas-bridge.ts src/canvas-sandbox/stubs/node-ops.ts src/canvas/canvas-bridge.ts src/canvas/node-ops.ts; git commit -m "feat(sandbox): add live code component inspector mount, Select/Interact mode, and live style patch RPC"
+git add src/canvas-sandbox/protocol.ts src/canvas-sandbox/sandbox-api.ts src/canvas-sandbox/sandbox-code-host.ts src/canvas-sandbox/sandbox-code-host.inspect.test.ts src/canvas-sandbox/bridge-sandbox.ts src/canvas-sandbox/bridge-host.ts src/canvas-sandbox/stubs/canvas-bridge.ts src/canvas-sandbox/stubs/node-ops.ts src/canvas/canvas-bridge.ts src/canvas/node-ops.ts src/canvas/CanvasRenderer.ts src/canvas/Renderer.ts; git commit -m "feat(sandbox): add live code component inspector mount, Renderer shell mode, native measure sync, and live style patch RPC"
 ```
 
 ---
 
-### Task 10: Core App Wiring — Store Parsing, Viewports, Double-Click Navigation & Surgical Mutation Queue
+### Task 10: Core App Wiring — `active-file-store` Heal Guard, Store Parsing, Viewports, Double-Click Navigation & Surgical Mutation Queue
 
 **Files:**
+- Modify: `src/code/project/active-file-store.ts:590-605` (skip `healMissingInstanceDataIds` for Code Components!)
 - Modify: `src/code/stores/store.ts:250-285`
 - Modify: `src/code/stores/viewport-store.ts:255-285`
-- Modify: `src/canvas/component-navigation.ts:440-485`
-- Modify: `src/code/mutation/mutation-queue.ts:265-295,2670-2730,3100-3160` (verify exact `reorderNode`/`moveNode` case lines first)
+- Modify: `src/canvas/component-navigation.ts:140-168,440-485`
+- Modify: `src/code/mutation/mutation-queue.ts:265-325,2670-2730` (plus `case 'reorder'`, `case 'move'`, `case 'setNodeClasses'`, and unsupported-mutation guard for Code Components)
 - Test: `src/code/mutation/mutation-queue-code-component.test.ts` (create)
 - Test: `src/canvas/component-navigation.visual-code.test.ts` (create)
 
@@ -1410,31 +1438,36 @@ describe('enterComponentFile visual code component routing', () => {
 });
 ```
 
-Create `src/code/mutation/mutation-queue-code-component.test.ts` testing that when active file is a Code Component (`/** @controls { ... } */`), `updateStyles` routes to `updateCodeComponentStyleSurgical` (preserving JS logic + skipping dynamic keys + lazily minting `data-id`), `reorderNode` routes to `reorderCodeComponentNodeSurgical`, and `rebindCodeComponentCmsField` routes to `rebindCodeComponentCmsFieldSurgical`.
+Create `src/code/mutation/mutation-queue-code-component.test.ts` testing that when active file is a Code Component (`/** @controls { ... } */`), `updateStyles` routes to `updateCodeComponentStyleSurgical` (preserving JS logic + skipping dynamic keys + lazily minting `data-id`), `type: 'reorder'` and `type: 'move'` route to `reorderCodeComponentNodeSurgical`, `rebindCodeComponentCmsField` routes to `rebindCodeComponentCmsFieldSurgical`, unsupported destructive mutations (`addNode`, `addCanvasNode`, `removeNode`, `updateChildrenHTML`) are safely no-opped, and `switchActiveFile` does NOT run `healMissingInstanceDataIds` on Code Components.
 
 - [ ] **Step 2: Run tests to verify they fail**
 
 Run: `npx vitest run src/canvas/component-navigation.visual-code.test.ts src/code/mutation/mutation-queue-code-component.test.ts`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement the 4 wiring points**
+- [ ] **Step 3: Implement the 5 wiring points**
 
-1. **`src/canvas/component-navigation.ts:442-466`:**
+1. **`src/code/project/active-file-store.ts:595-600`:**
+   - Guard `modifyProjectFile(to, (code) => isCodeComponentSource(code) ? code : healMissingInstanceDataIds(code).code)` so opening a Code Component never stamps `data-id` onto PascalCase icons/subcomponents or dirties the file on disk!
+2. **`src/canvas/component-navigation.ts:142-165,442-466`:**
+   - In `computeFileEntryBounds` (line 144): when `variants.length === 0 && hasComponentControls(code)`, read `codeComponentInspectContextAtom.artboardWidth` (fallback `@defaultWidth` or `1200`) and return `{ left: 0, top: 0, width: w, height: Math.round(w * 0.625), estimated: true }` so entry pre-zoom frames cleanly without a 1s blank timeout.
    - Inside `if (compCode && hasComponentControls(compCode))`:
      - If `!options.forceCodeEditor`: run `const report = analyzeCodeComponentVisualMode(compCode)`.
      - If `report.level >= 1`: build `previewProps` (merging `@controls` defaults with `options.instancePreviewProps`), resolve `artboardWidth` (`options.instanceWidth ?? numericDefaultWidth ?? 1200`), set `codeComponentInspectContextAtom`, and **fall through** into the standard component master navigation (`switchActiveFile`, breadcrumb push, `leftPanelAtom = 'layers'`)!
      - If `report.level === 0` or `options.forceCodeEditor`: keep the exact existing `revealComponentTool` / `openCodeEditor` short-circuit.
-2. **`src/code/stores/viewport-store.ts:258-271`:**
+3. **`src/code/stores/viewport-store.ts:258-271`:**
    - Inside `if (isComponentFilePath(filePath))`: when `variants.length === 0` and `hasComponentControls(code)`, read `codeComponentInspectContextAtom` and return single primary viewport `[{ id: 'desktop', label: 'Component', width: ctx?.artboardWidth ?? 1200, isPrimary: true, order: 0, x: 0, y: 0 }]`.
-3. **`src/code/stores/store.ts:255-272`:**
+4. **`src/code/stores/store.ts:255-272`:**
    - When `isComponentFilePath(filePath)` and `hasComponentControls(code)`, pass `{ codeComponentInspect: true, propCmsMap: inspectCtx?.propCmsMap }` to `parseProjectFile` / `parseJSXToNodes`.
-4. **`src/code/mutation/mutation-queue.ts`:**
+5. **`src/code/mutation/mutation-queue.ts`:**
    - Add `rebindCodeComponentCmsField` to `Mutation` union.
    - When `isCodeComponentSource(code)` is true:
      - `case 'updateStyles'`: run `updateCodeComponentStyleSurgical(code, m.nodeId, m.styles)`. If `res.mintedDataId` is true, update `selectedIdsAtom` replacing `m.nodeId` with `res.resolvedNodeId` so selection never drops after lazy `data-id` promotion!
-     - `case 'setNodeClasses'`: call `ensureNodeDataIdSurgical` first if ephemeral, then `setNodeClassNameInCode`.
-     - `case 'reorderNode'` / `case 'moveNode'`: call `reorderCodeComponentNodeSurgical` (if `moved === false`, trace warning and leave `code` unchanged).
+     - `case 'setNodeClasses'`: call `ensureNodeDataIdSurgical` first if ephemeral (updating `selectedIdsAtom` if minted), then `setNodeClassNameInCode`.
+     - `case 'reorder'`: call `reorderCodeComponentNodeSurgical(code, m.nodeId, m.parentId, m.index)` (if `moved === false`, trace warning and leave `code` unchanged).
+     - `case 'move'`: if `m.newParentId` is non-null, call `reorderCodeComponentNodeSurgical(code, m.nodeId, m.newParentId, m.index ?? 0)`; otherwise no-op (never hoist a Code Component child to module-level `canvasNodes`).
      - `case 'rebindCodeComponentCmsField'`: call `rebindCodeComponentCmsFieldSurgical`.
+     - **Defensive no-op guard for Code Components:** for `'addNode'`, `'addCanvasNode'`, `'removeNode'`, `'updateChildrenHTML'`, `'updateContainerStyle'`, trace `mutation-queue:code-component-unsupported` and return `code` unchanged so stray canvas shortcuts (`Delete`, drag-out, etc.) never corrupt React logic.
 
 - [ ] **Step 4: Run tests & typecheck**
 
@@ -1444,7 +1477,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add src/code/stores/store.ts src/code/stores/viewport-store.ts src/canvas/component-navigation.ts src/code/mutation/mutation-queue.ts src/canvas/component-navigation.visual-code.test.ts src/code/mutation/mutation-queue-code-component.test.ts; git commit -m "feat(core): wire visual code component navigation, viewport, parser mode, and surgical mutation queue"
+git add src/code/project/active-file-store.ts src/code/stores/store.ts src/code/stores/viewport-store.ts src/canvas/component-navigation.ts src/code/mutation/mutation-queue.ts src/canvas/component-navigation.visual-code.test.ts src/code/mutation/mutation-queue-code-component.test.ts; git commit -m "feat(core): wire visual code component heal guard, navigation, viewport, parser mode, and surgical mutation queue"
 ```
 
 ---
@@ -1453,50 +1486,63 @@ git add src/code/stores/store.ts src/code/stores/viewport-store.ts src/canvas/co
 
 > **Prerequisite:** Wave 3 Merge Gate passed (`T9` and `T10` committed, `npx tsc --noEmit` green). All 4 tasks below touch strictly disjoint UI/Canvas files and run in parallel.
 
-### Task 11: Canvas Inspector Host, Double-Click Prop Handoff & Linked `.map()` Clone Outlines
+### Task 11: Canvas Inspector Host, `CanvasMouseController` Entry & Drag/Text Guards, Iframe `Interact` Pointer-Events & Linked `.map()` Clone Outlines
 
 **Files:**
 - Modify: `src/canvas/CodeComponentHost.tsx:395-670`
-- Modify: `src/canvas/Canvas.tsx:1115-1160` (double-click handler passing `instancePreviewProps`, `instanceWidth`, `propCmsMap` to `enterComponentFile`)
-- Modify: `src/canvas/selection/SelectionOverlay.tsx` (render dashed outlines from `codeComponentLinkedCloneRectsAtom` for selected node's `.map()` clones)
+- Modify: `src/canvas/Canvas.tsx:1395-1435` (toggle `iframeRef.current.style.pointerEvents = 'auto'` when `isVisualCodeComponentMode && interactionMode === 'interact'`, always restoring `'none'` on exit; pass `codeComponentInspect: isVisualCodeComponentMode` to `CanvasRenderer`)
+- Modify: `src/canvas/mouse/CanvasMouseController.ts:1150-1240` (pass `instancePreviewProps`, `instanceWidth`, `propCmsMap` to `enterComponentFile` on double-click; block free-position canvas drags and non-literal text-edit double-clicks while `isVisualCodeComponentModeAtom` is true)
+- Modify: `src/canvas/selection/SelectionOverlay.tsx` (suppress handles in `Interact` mode; render dashed outlines from `codeComponentLinkedCloneRectsAtom` for `.map()` clones)
 - Test: `src/canvas/CodeComponentHost.inspect.test.tsx` (create)
 
 **Interfaces:**
-- Consumes: `codeComponentInspectContextAtom`, `isVisualCodeComponentModeAtom`, `codeComponentLinkedCloneRectsAtom` (T3); `mountCodeComponentInspector`, `unmountCodeComponentInspector`, `setCodeComponentInteractMode` on `CanvasBridge` (T9); `extractCodeComponentProps` (`CodeComponentHost.tsx`).
-- Produces: Live inspector mount lifecycle inside `CodeComponentHost` + dashed clone outlines in `SelectionOverlay`.
+- Consumes: `codeComponentInspectContextAtom`, `isVisualCodeComponentModeAtom`, `codeComponentInteractionModeAtom`, `codeComponentLinkedCloneRectsAtom` (T3); `mountCodeComponentInspector`, `unmountCodeComponentInspector`, `setCodeComponentInteractMode` on `CanvasBridge` (T9); `extractCodeComponentProps` (`CodeComponentHost.tsx`).
+- Produces: Live inspector mount lifecycle + undo/redo ephemeral ID selection reconciliation (`__cc_N` ↔ minted `data-id`) inside `CodeComponentHost`, parent iframe `pointerEvents` toggle in `Canvas.tsx`, safe double-click/drag guards in `CanvasMouseController.ts`, and dashed clone outlines in `SelectionOverlay.tsx`.
 
 - [ ] **Step 1: Write the failing test**
 
 Create `src/canvas/CodeComponentHost.inspect.test.tsx` mocking `getCanvasBridge()` and verifying:
-1. When `isVisualCodeComponentModeAtom` becomes `true`, `CodeComponentHost` calls `bridge.mountCodeComponentInspector(activeCode, ctx.previewProps, ctx.artboardWidth, ctx.interactionMode, ctx.remountNonce)`.
+1. When `isVisualCodeComponentModeAtom` becomes `true`, `CodeComponentHost` calls `bridge.mountCodeComponentInspector(activeCode, ctx.previewProps, ctx.artboardWidth, ctx.interactionMode, ctx.remountNonce, ctx.activeCloneIndex)`.
 2. Changing `codeComponentInteractionModeAtom` calls `bridge.setCodeComponentInteractMode('interact')` without remounting React state.
-3. Leaving Visual Code Component Mode calls `bridge.unmountCodeComponentInspector()`.
+3. Undo after lazy `data-id` promotion remaps vanished `selectedId` back to matching `node.ephemeralAstId` so the Styles panel never goes blank.
+4. Leaving Visual Code Component Mode calls `bridge.unmountCodeComponentInspector()`.
 
 - [ ] **Step 2: Run test to verify it fails**
 
 Run: `npx vitest run src/canvas/CodeComponentHost.inspect.test.tsx`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement Canvas Host, Double-Click handoff & SelectionOverlay linked clone outlines**
+- [ ] **Step 3: Implement Canvas Host, Iframe `Interact` Pointer-Events, `CanvasMouseController` Guards & SelectionOverlay Clone Outlines**
 
-1. In `src/canvas/Canvas.tsx` double-click handler: when the double-clicked node has `node.isCodeComponent`, extract `instancePreviewProps = extractCodeComponentProps(node)`, measure current rect width (`findNodeRect(node.id, vpId)?.width`), derive `propCmsMap` from `node.propBindings` if any, and pass them to `enterComponentFile(...)`.
-2. In `src/canvas/CodeComponentHost.tsx`: subscribe to `isVisualCodeComponentModeAtom`, `codeComponentInspectContextAtom`, and `stableCodeAtom`:
-   - Mount/update inspector via `bridge.mountCodeComponentInspector(...)` when active.
-   - Sync `interactionMode` changes via `bridge.setCodeComponentInteractMode(mode)` without tearing down state.
-   - Register `bridge.onCodeComponentInspectSelect`: if `altKey` is true, dispatch the existing agent-chat attach flow (`Alt+Click` preserved!); otherwise set `selectedIdsAtom([nodeId])` and update `activeCloneIndex`.
-   - Register `bridge.onCodeComponentLinkedClones`: update `codeComponentLinkedCloneRectsAtom`.
-   - Cleanup with `bridge.unmountCodeComponentInspector()` on unmount or mode exit.
-3. In `src/canvas/selection/SelectionOverlay.tsx`: when `isVisualCodeComponentMode` is true and `selectedId` has entries in `codeComponentLinkedCloneRectsAtom`, render subtle dashed outlines (`border: 1px dashed var(--accent)`, `opacity: 0.45`, `pointerEvents: 'none'`) for every sibling clone except `activeCloneIndex`.
+1. **In `src/canvas/Canvas.tsx`:**
+   - Pass `codeComponentInspect: isVisualCodeComponentMode` into `CanvasRenderer`'s `RenderInput`.
+   - Add an effect watching `isVisualCodeComponentMode && interactionMode === 'interact'`: set `iframeRef.current.style.pointerEvents = active ? 'auto' : 'none'` (and cleanup `() => { if (iframeRef.current) iframeRef.current.style.pointerEvents = 'none'; }`), mirroring `SvgEditorOverlay.tsx:71` and `CanvasTextEditController.ts:780`.
+2. **In `src/canvas/mouse/CanvasMouseController.ts`:**
+   - At line `1164` (`enterComponentFile`): when `redirectedNode2.isCodeComponent`, extract `instancePreviewProps = extractCodeComponentProps(redirectedNode2)`, measure current rect width (`findNodeRect(redirectedNode2.id, clickedVpId)?.width`), derive `propCmsMap` from `redirectedNode2.propBindings` if present, and pass them to `enterComponentFile(...)`.
+   - When `this.store.get(isVisualCodeComponentModeAtom)` is true:
+     - **Preserve `Alt+Click`:** normal parent `Alt+Click` (line 1639) works automatically in `Select` mode via `rectCache`!
+     - **Block destructive canvas free-drag:** do not start `DragCoordinator` free-position drags on internal Code Component nodes (structural reorder lives safely in `LayersPanel` gated by `checkStructuralMoveSafety`).
+     - **Guard double-click inline text editing:** if `!node.textIsLiteral || node.textExpression`, do NOT invoke `CanvasTextEditController` (CMS-bound text still opens CMS overlay as on line 1211).
+3. **In `src/canvas/CodeComponentHost.tsx`:**
+   - Subscribe to `isVisualCodeComponentModeAtom`, `codeComponentInspectContextAtom`, `stableCodeAtom`, and `nodesAtom`:
+     - Mount/update inspector via `bridge.mountCodeComponentInspector(...)` when active.
+     - Sync `interactionMode` changes via `bridge.setCodeComponentInteractMode(mode)` without tearing down state.
+     - Register `bridge.onCodeComponentLinkedClones`: update `codeComponentLinkedCloneRectsAtom`.
+     - **Undo/Redo selection persistence:** track last `{ id, ephemeralAstId }` of selected node; if `nodesAtom` updates and `selectedId` disappears while a node with matching `ephemeralAstId` exists (undo of lazy `data-id`), remap `selectedIdsAtom` to that node's ID automatically!
+     - Cleanup with `bridge.unmountCodeComponentInspector()` on unmount or mode exit.
+4. **In `src/canvas/selection/SelectionOverlay.tsx`:**
+   - When `isVisualCodeComponentMode && interactionMode === 'interact'`, return `null` so overlays don't block live interaction.
+   - When `isVisualCodeComponentMode && interactionMode === 'select'` and `selectedId` has entries in `codeComponentLinkedCloneRectsAtom`, render subtle dashed outlines (`border: 1px dashed var(--accent)`, `opacity: 0.45`, `pointerEvents: 'none'`) for sibling `.map()` clones.
 
 - [ ] **Step 4: Run tests & typecheck**
 
-Run: `npx vitest run src/canvas/CodeComponentHost.inspect.test.tsx src/canvas/CodeComponentHost.test.ts; npx tsc --noEmit`
+Run: `npx vitest run src/canvas/CodeComponentHost.inspect.test.tsx src/canvas/CodeComponentHost.test.ts src/canvas/mouse/CanvasMouseController.test.ts; npx tsc --noEmit`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add src/canvas/CodeComponentHost.tsx src/canvas/Canvas.tsx src/canvas/selection/SelectionOverlay.tsx src/canvas/CodeComponentHost.inspect.test.tsx; git commit -m "feat(canvas): mount live code component inspector host and render linked .map() clone outlines"
+git add src/canvas/CodeComponentHost.tsx src/canvas/Canvas.tsx src/canvas/mouse/CanvasMouseController.ts src/canvas/selection/SelectionOverlay.tsx src/canvas/CodeComponentHost.inspect.test.tsx; git commit -m "feat(canvas): mount live code component inspector, toggle iframe Interact events, guard canvas drag/text-edit, and render clone outlines"
 ```
 
 ---
@@ -1645,6 +1691,7 @@ Expected: FAIL.
      - Artboard width dropdown (`Instance`, `Desktop 1280`, `Tablet 810`, `Mobile 390`) updating `codeComponentInspectContextAtom.artboardWidth`.
      - Compact `Reset` icon button incrementing `remountNonce`.
      - When `editability.level === 1`, render subtle badge `"Styles only"`.
+   - **Exit cleanup:** in `switchWithZoom` (when navigating back to the page or another file), reset `codeComponentInspectContextAtom` to `null` so `Interact` mode never leaks onto regular pages!
 
 - [ ] **Step 4: Run tests & typecheck**
 
