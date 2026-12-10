@@ -372,6 +372,7 @@ export default function ToolPopup({ isOpen, onClose, title, children, anchorRef,
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (openPopupStack[openPopupStack.length - 1] !== stackToken.current) return; // a nested popup is on top
+        if ((e.target as HTMLElement | null)?.closest?.('[data-escape-handled-by-child="true"]')) return;
         e.stopPropagation();
         if (canGoBack) popPanel();
         else onClose();

@@ -12,6 +12,7 @@ import ToolPopup from '../../ui/ToolPopup';
 import { useControl, type PropertyProvenance } from '../../controls/ControlProvider';
 import { selectedIdsAtom } from '@/code/stores/store';
 import { cssRulesIndexAtom } from '@/code/stores/css-rules-store';
+import { presetTokensAtom } from '@/code/stores/preset-store';
 import { BUILTIN_PSEUDO_ELEMENTS, type PseudoKind } from '@/code/parsing/pseudo-parser';
 import { DEFAULT_STYLE_TARGET, type StyleTarget } from '@/code/stores/style-target-store';
 import { getCanvasBridge } from '@/canvas/canvas-bridge';
@@ -26,6 +27,7 @@ import {
   formatStylesToCssDeclarations,
   parseCssDeclarationsStrict,
 } from './css-inspector-utils';
+import { getCssAutocompleteSuggestions, type CssAutocompleteSuggestion } from './css-autocomplete';
 
 const PSEUDO_ELEMENT_SET = new Set<string>(BUILTIN_PSEUDO_ELEMENTS);
 
@@ -57,6 +59,7 @@ export function StyleRuleInspectorPopup({
 }: StyleRuleInspectorPopupProps) {
   const control = useControl();
   const cssRulesIndex = useAtomValue(cssRulesIndexAtom);
+  const presetTokens = useAtomValue(presetTokensAtom);
   const selectedIdsFromAtom = useAtomValue(selectedIdsAtom);
 
   const node = control.node ?? null;
@@ -114,7 +117,12 @@ export function StyleRuleInspectorPopup({
   const [isDirty, setIsDirty] = useState(false);
   const [showDynamicSpoiler, setShowDynamicSpoiler] = useState(false);
   const [showContextSpoiler, setShowContextSpoiler] = useState(false);
+  const [cursorPos, setCursorPos] = useState(0);
+  const [autocompleteDismissed, setAutocompleteDismissed] = useState(true);
+  const [selectedSuggestionIdx, setSelectedSuggestionIdx] = useState(0);
 
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const autocompleteListRef = useRef<HTMLDivElement>(null);
   const liveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const liveInlinePatchedKeysRef = useRef<Set<string>>(new Set());
   const baselineSnapshotRef = useRef<{
@@ -206,8 +214,69 @@ export function StyleRuleInspectorPopup({
     if (!isOpen) {
       clearLivePreview();
       setIsDirty(false);
+      setAutocompleteDismissed(true);
     }
   }, [isOpen, clearLivePreview]);
+
+  useEffect(() => {
+    if (baselineSnapshotRef.current.identityKey !== targetIdentityKey) {
+      setAutocompleteDismissed(true);
+    }
+  }, [targetIdentityKey]);
+
+  const suggestions = useMemo(() => {
+    if (!isOpen || autocompleteDismissed) return [];
+    return getCssAutocompleteSuggestions(draft, cursorPos, presetTokens);
+  }, [isOpen, autocompleteDismissed, draft, cursorPos, presetTokens]);
+
+  useEffect(() => {
+    setSelectedSuggestionIdx(0);
+  }, [suggestions.length, cursorPos]);
+
+  useEffect(() => {
+    if (!autocompleteListRef.current || suggestions.length === 0) return;
+    const item = autocompleteListRef.current.querySelector<HTMLElement>(
+      `[data-index="${selectedSuggestionIdx}"]`,
+    );
+    item?.scrollIntoView?.({ block: 'nearest' });
+  }, [selectedSuggestionIdx, suggestions.length]);
+
+  // Dismiss autocomplete when clicking outside textarea & dropdown
+  useEffect(() => {
+    if (suggestions.length === 0) return;
+    const onMouseDown = (e: globalThis.MouseEvent) => {
+      const target = e.target as Node;
+      if (!textareaRef.current?.contains(target) && !autocompleteListRef.current?.contains(target)) {
+        setAutocompleteDismissed(true);
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    return () => document.removeEventListener('mousedown', onMouseDown);
+  }, [suggestions.length]);
+
+  const applyAutocompleteSuggestion = useCallback(
+    (suggestion: CssAutocompleteSuggestion) => {
+      const next =
+        draft.slice(0, suggestion.replaceFrom) +
+        suggestion.insertText +
+        draft.slice(suggestion.replaceTo);
+      const nextPos = suggestion.replaceFrom + suggestion.insertText.length;
+      setDraft(next);
+      setIsDirty(true);
+      setCursorPos(nextPos);
+      setSelectedSuggestionIdx(0);
+      setAutocompleteDismissed(!suggestion.triggerValueNext);
+
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextPos, nextPos);
+        }
+      });
+    },
+    [draft],
+  );
 
   useEffect(() => {
     return () => {
@@ -360,20 +429,49 @@ export function StyleRuleInspectorPopup({
   const handleEditorKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
+      setAutocompleteDismissed(true);
       handleApply();
       return;
     }
+
+    if (suggestions.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSelectedSuggestionIdx((i) => (i + 1) % suggestions.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSelectedSuggestionIdx((i) => (i - 1 + suggestions.length) % suggestions.length);
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        const picked = suggestions[selectedSuggestionIdx] ?? suggestions[0];
+        if (picked) applyAutocompleteSuggestion(picked);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setAutocompleteDismissed(true);
+        return;
+      }
+    }
+
     if (e.key === 'Tab') {
       e.preventDefault();
       const target = e.currentTarget;
       const start = target.selectionStart;
       const end = target.selectionEnd;
       const next = `${draft.slice(0, start)}  ${draft.slice(end)}`;
+      const nextPos = start + 2;
       setDraft(next);
       setIsDirty(true);
+      setCursorPos(nextPos);
       requestAnimationFrame(() => {
-        target.selectionStart = start + 2;
-        target.selectionEnd = start + 2;
+        target.selectionStart = nextPos;
+        target.selectionEnd = nextPos;
       });
     }
   };
@@ -556,13 +654,23 @@ export function StyleRuleInspectorPopup({
         </div>
 
         {/* Monospace CSS Declaration Editor */}
-        <div className="relative">
+        <div
+          className="relative"
+          data-escape-handled-by-child={suggestions.length > 0 ? 'true' : undefined}
+        >
           <textarea
+            ref={textareaRef}
             data-testid="css-inspector-textarea"
             value={draft}
             onChange={(e) => {
               setDraft(e.target.value);
               setIsDirty(true);
+              setCursorPos(e.target.selectionStart ?? e.target.value.length);
+              setAutocompleteDismissed(false);
+            }}
+            onClick={(e) => {
+              setCursorPos(e.currentTarget.selectionStart ?? 0);
+              setAutocompleteDismissed(true);
             }}
             onKeyDown={handleEditorKeyDown}
             rows={8}
@@ -576,6 +684,55 @@ export function StyleRuleInspectorPopup({
                   : 'border-[var(--control-border)] focus:border-[var(--accent)]'
             }`}
           />
+          {suggestions.length > 0 && (
+            <div
+              ref={autocompleteListRef}
+              data-testid="css-autocomplete-dropdown"
+              className="mt-1 bg-[var(--panel-bg)] border border-[var(--border-light)] cut-corners shadow-xl overflow-y-auto max-h-[156px] py-1"
+            >
+              {suggestions.map((item, idx) => {
+                const active = idx === selectedSuggestionIdx;
+                return (
+                  <button
+                    key={`${item.kind}-${item.label}`}
+                    type="button"
+                    data-index={idx}
+                    data-testid={`css-autocomplete-item-${item.label}`}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      applyAutocompleteSuggestion(item);
+                    }}
+                    onMouseEnter={() => setSelectedSuggestionIdx(idx)}
+                    className={`w-full px-2.5 py-1 flex items-center justify-between gap-2 text-left text-[11px] font-mono border-none cursor-pointer transition-colors ${
+                      active
+                        ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
+                        : 'bg-transparent text-[var(--text-primary)] hover:bg-[var(--grid-line)]'
+                    }`}
+                  >
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      {item.colorSwatch && (
+                        <span
+                          className="w-2.5 h-2.5 rounded-[2px] border border-white/25 shrink-0"
+                          style={{ backgroundColor: item.colorSwatch }}
+                        />
+                      )}
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    {item.hint && (
+                      <span
+                        className={`text-[9.5px] shrink-0 ${
+                          active ? 'opacity-85' : 'text-[var(--text-disabled)]'
+                        }`}
+                      >
+                        {item.hint}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Syntax Error Banner */}

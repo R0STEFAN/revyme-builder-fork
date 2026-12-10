@@ -10,6 +10,7 @@ import {
   formatStylesToCssDeclarations,
   parseCssDeclarationsStrict,
 } from './css-inspector-utils';
+import { getCssAutocompleteSuggestions } from './css-autocomplete';
 import type { CssRuleEntry } from '@/code/parsing/css-rules-parser';
 import { stableCodeAtom } from '@/code/stores/store';
 import { activeFilePathAtom } from '@/code/project/active-file-store';
@@ -374,5 +375,85 @@ export default function Page() {
     expect(tabletCss).toBe(
       '@scope ([data-viewport="tablet"]) { .hero-card { grid-template-columns: repeat(2, 1fr); } }',
     );
+  });
+});
+
+describe('css-autocomplete', () => {
+  it('suggests properties on prefix match, ignores empty lines and comments', () => {
+    const props = getCssAutocompleteSuggestions('padding: 12px;\ndis', 'padding: 12px;\ndis'.length);
+    expect(props[0]?.label).toBe('display');
+    expect(props[0]?.insertText).toBe('display: ');
+    expect(props[0]?.triggerValueNext).toBe(true);
+
+    expect(getCssAutocompleteSuggestions('padding: 12px;\n', 'padding: 12px;\n'.length)).toEqual([]);
+    expect(getCssAutocompleteSuggestions('/* dis', '/* dis'.length)).toEqual([]);
+  });
+
+  it('suggests context-appropriate keyword values and project color tokens, and skips numeric measurements', () => {
+    const displayVals = getCssAutocompleteSuggestions('display: ', 'display: '.length);
+    expect(displayVals.map((s) => s.label)).toContain('flex');
+    expect(displayVals.map((s) => s.label)).toContain('grid');
+
+    const justifyVals = getCssAutocompleteSuggestions('justify-content: sp', 'justify-content: sp'.length);
+    expect(justifyVals.map((s) => s.label)).toEqual(['space-between', 'space-around', 'space-evenly']);
+
+    // Unambiguous exact value hides dropdown so Enter adds a new line
+    expect(getCssAutocompleteSuggestions('display: grid', 'display: grid'.length)).toEqual([]);
+
+    // Numeric input does not spam keyword suggestions
+    expect(getCssAutocompleteSuggestions('padding: 16', 'padding: 16'.length)).toEqual([]);
+
+    // Color property suggests color preset tokens + var(--...) completions
+    const colorTokens = [
+      { name: 'accent', value: '#3b82f6', category: 'color' as const },
+      { name: 'surface', value: '#111111', category: 'color' as const },
+    ];
+    const colorVals = getCssAutocompleteSuggestions('color: ', 'color: '.length, colorTokens);
+    expect(colorVals.some((s) => s.label === 'var(--accent)' && s.colorSwatch === '#3b82f6')).toBe(true);
+
+    const varInsideVals = getCssAutocompleteSuggestions('background: var(--ac', 'background: var(--ac'.length, colorTokens);
+    expect(varInsideVals[0]?.label).toBe('--accent');
+    expect(varInsideVals[0]?.insertText).toBe('--accent)');
+  });
+
+  it('chains property -> value completion in StyleRuleInspectorPopup and keeps Escape scoped to dropdown', () => {
+    const store = createStore();
+    store.set(activeFilePathAtom, 'app/page.client.tsx');
+    store.set(stableCodeAtom, "'use client'; export default function Page() { return <div data-id=\"card-1\" />; }");
+
+    render(<Provider store={store}><SelectorBar /></Provider>);
+    fireEvent.click(screen.getByTestId('selector-css-inspector-btn'));
+
+    const textarea = screen.getByTestId('css-inspector-textarea') as HTMLTextAreaElement;
+    const textWithPrefix = 'padding: 24px;\ndis';
+    fireEvent.change(textarea, {
+      target: { value: textWithPrefix, selectionStart: textWithPrefix.length, selectionEnd: textWithPrefix.length },
+    });
+
+    expect(screen.getByTestId('css-autocomplete-dropdown')).toBeDefined();
+    expect(screen.getByTestId('css-autocomplete-item-display')).toBeDefined();
+
+    // Enter selects 'display: ' and immediately transitions into keyword value suggestions
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    expect(textarea.value).toBe('padding: 24px;\ndisplay: ');
+    expect(screen.getByTestId('css-autocomplete-dropdown')).toBeDefined();
+    expect(screen.getByTestId('css-autocomplete-item-flex')).toBeDefined();
+    expect(screen.getByTestId('css-autocomplete-item-grid')).toBeDefined();
+
+    // ArrowDown highlights 'grid', Enter inserts 'grid;'
+    fireEvent.keyDown(textarea, { key: 'ArrowDown' });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    expect(textarea.value).toBe('padding: 24px;\ndisplay: grid;');
+    expect(screen.queryByTestId('css-autocomplete-dropdown')).toBeNull();
+
+    // Opening autocomplete and pressing Escape dismisses only the dropdown, keeping popup mounted
+    const nextText = 'padding: 24px;\ndisplay: grid;\npos';
+    fireEvent.change(textarea, {
+      target: { value: nextText, selectionStart: nextText.length, selectionEnd: nextText.length },
+    });
+    expect(screen.getByTestId('css-autocomplete-dropdown')).toBeDefined();
+    fireEvent.keyDown(textarea, { key: 'Escape' });
+    expect(screen.queryByTestId('css-autocomplete-dropdown')).toBeNull();
+    expect(screen.getByTestId('css-inspector-popup')).toBeDefined();
   });
 });
