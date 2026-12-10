@@ -59,6 +59,11 @@ import { isPickingAnimTargetAtom } from '@/code/stores/animation-store';
 import { panHighlightAtom } from '@/code/stores/tool-store';
 import { cameraMoveOps } from '@/canvas/camera-move-store';
 import { dragStateOps } from '@/canvas/drag/drag-state-store';
+import {
+  isVisualCodeComponentModeAtom,
+  codeComponentInteractionModeAtom,
+  codeComponentLinkedCloneRectsAtom,
+} from '@/code/stores/code-component-inspect-store';
 
 /**
  * Determine if hover should be suppressed (hovering the exact same element as selection).
@@ -162,6 +167,9 @@ export default function SelectionOverlay({ onGripDragStart, onSnapGuidesChange }
     return false;
   }, [selectedId, nodes]);
   const mapItemIndex = useAtomValue(mapItemIndexAtom);
+  const isVisualCodeComponentMode = useAtomValue(isVisualCodeComponentModeAtom);
+  const codeComponentInteractionMode = useAtomValue(codeComponentInteractionModeAtom);
+  const linkedCloneRectsMap = useAtomValue(codeComponentLinkedCloneRectsAtom);
   const setViewportWidths = useSetAtom(viewportWidthsAtom);
   const setViewportsConfig = useSetAtom(viewportsConfigAtom);
   const setVpPositions = useSetAtom(viewportPositionsAtom);
@@ -657,6 +665,10 @@ export default function SelectionOverlay({ onGripDragStart, onSnapGuidesChange }
   // corners used here only update on render, which lags behind the live
   // contentEditable expansion and produced the "outline doesn't follow
   // the text" mismatch.
+  // Visual Code Component Interact mode: hide all selection chrome so pointer
+  // events pass straight through to the live React component.
+  if (isVisualCodeComponentMode && codeComponentInteractionMode === 'interact') return null;
+
   if (isTextEditing) return null;
 
   // Pan mode (space held or hand tool) — hide all overlays, no hover, no selection handles
@@ -1051,13 +1063,37 @@ export default function SelectionOverlay({ onGripDragStart, onSnapGuidesChange }
       {/* Collection ghost outlines + arrow connectors — shows when the
           selected node is inside a CMS collection list's `.map()`. Blue
           matches the CMS pill / accent. */}
-      {selectedId && isCmsCollectionTemplate && (
+      {selectedId && isCmsCollectionTemplate && !isVisualCodeComponentMode && (
         <MapGhostOverlay
           nodeId={selectedId}
           vpId={vpId}
           color={SELECTION_COLOR}
         />
       )}
+
+      {/* Visual Code Component Mode: subtle dashed outlines on .map() sibling clones */}
+      {isVisualCodeComponentMode && codeComponentInteractionMode === 'select' && selectedId && (() => {
+        const cloneRects = linkedCloneRectsMap.get(selectedId);
+        if (!cloneRects || cloneRects.length === 0) return null;
+        return cloneRects.map((rect, idx) => (
+          <div
+            key={`cc-linked-clone-${selectedId}-${idx}`}
+            data-cc-linked-clone-outline="true"
+            style={{
+              position: 'fixed',
+              left: rect.left ?? rect.x,
+              top: rect.top ?? rect.y,
+              width: rect.width,
+              height: rect.height,
+              border: '1px dashed var(--accent)',
+              opacity: 0.45,
+              pointerEvents: 'none',
+              zIndex: 1,
+              boxSizing: 'border-box',
+            }}
+          />
+        ));
+      })()}
 
       {/* Style helper tooltip — always mounted so setter is registered */}
       <StyleUpdateHelper />

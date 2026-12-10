@@ -2,8 +2,8 @@
 // Watches nodesAtom for Code component instances, compiles their source, and renders them.
 
 import { useEffect, useRef, useCallback, useMemo } from 'react';
-import { useAtomValue, getDefaultStore } from 'jotai';
-import { nodesAtom, codeAtom } from '@/code/stores/store';
+import { useAtomValue, useSetAtom, getDefaultStore } from 'jotai';
+import { nodesAtom, codeAtom, selectedIdsAtom } from '@/code/stores/store';
 import { coerceScalar } from '@/code/values/value-eval';
 import { projectFS } from '@/code/project/project-fs';
 import { compileCodeComponent, clearCodeComponentCache } from './code-component-runtime';
@@ -24,6 +24,13 @@ import { resolveCmsRowValues } from '@/code/generation/cms-row-resolve';
 
 import { getCdnComponent, loadCdnComponent } from '@/cloud/components/cdn-component-cache';
 import { previewModeAtom } from '@/code/stores/editor-store';
+import {
+  codeComponentInspectContextAtom,
+  isVisualCodeComponentModeAtom,
+  codeComponentInteractionModeAtom,
+  codeComponentLinkedCloneRectsAtom,
+} from '@/code/stores/code-component-inspect-store';
+import { isEphemeralCodeComponentId } from '@/code/components/code-component-element-ids';
 
 /**
  * A code component is CANVAS-STATIC only while the canvas is the canvas.
@@ -399,6 +406,21 @@ export default function CodeComponentHost() {
   const code = useAtomValue(codeAtom);
   const activeFilePath = useAtomValue(activeFilePathAtom);
   const projectVersion = useAtomValue(projectVersionAtom);
+  const isVisualCodeComponentMode = useAtomValue(isVisualCodeComponentModeAtom);
+  const inspectContext = useAtomValue(codeComponentInspectContextAtom);
+  const interactionMode = useAtomValue(codeComponentInteractionModeAtom);
+  const selectedIds = useAtomValue(selectedIdsAtom);
+  const setSelectedIds = useSetAtom(selectedIdsAtom);
+  const setLinkedCloneRects = useSetAtom(codeComponentLinkedCloneRectsAtom);
+  const isVisualCodeComponentModeRef = useRef(isVisualCodeComponentMode);
+  isVisualCodeComponentModeRef.current = isVisualCodeComponentMode;
+  const inspectContextRef = useRef(inspectContext);
+  inspectContextRef.current = inspectContext;
+  const codeRef = useRef(code);
+  codeRef.current = code;
+  const inspectorMountedRef = useRef(false);
+  const lastInteractionModeRef = useRef<'select' | 'interact' | null>(null);
+  const lastEphemeralByIdRef = useRef<Map<string, string>>(new Map());
   /** The template this page is built on, if any. */
   const templateFilePath = useMemo(() => {
     const layoutPath = getLayoutForPage(activeFilePath);
@@ -465,6 +487,10 @@ export default function CodeComponentHost() {
   slotConnectionsRef.current = slotConnections;
 
   const syncCodeComponents = useCallback(() => {
+    if (isVisualCodeComponentModeRef.current) {
+      trace.action('code-component-host:skip-batch-in-inspect-mode', {});
+      return;
+    }
     const nodes = nodesRef.current;
     const contentEl = getContentRoot();
     if (!contentEl) {
@@ -698,6 +724,7 @@ export default function CodeComponentHost() {
     let timer: ReturnType<typeof setTimeout> | null = null;
 
     const trySync = () => {
+      if (isVisualCodeComponentModeRef.current) return;
       syncCodeComponents();
       attempts++;
 
@@ -760,6 +787,129 @@ export default function CodeComponentHost() {
       window.removeEventListener('revyme:cdn-component-loaded', handler);
     };
   }, [nodes, syncCodeComponents]);
+
+  // Visual Code Component Mode: lifecycle + linked clone rects
+  useEffect(() => {
+    if (!isVisualCodeComponentMode) return;
+    const bridge = getCanvasBridge();
+    const handleLinkedClones = (clones: Map<string, DOMRect[]>) => {
+      setLinkedCloneRects(clones);
+      trace.action('code-component-host:linked-clones', { count: clones.size });
+    };
+    bridge.onCodeComponentLinkedClones = handleLinkedClones;
+    return () => {
+      const activeBridge = getCanvasBridge();
+      if (activeBridge.onCodeComponentLinkedClones === handleLinkedClones) {
+        activeBridge.onCodeComponentLinkedClones = null;
+      }
+      activeBridge.unmountCodeComponentInspector?.();
+      setLinkedCloneRects(new Map());
+      inspectorMountedRef.current = false;
+      lastInteractionModeRef.current = null;
+      lastEphemeralByIdRef.current.clear();
+      trace.action('code-component-host:inspector-unmount', {});
+    };
+  }, [isVisualCodeComponentMode, setLinkedCloneRects]);
+
+  // Visual Code Component Mode: mount or update inspector without tearing down on interactionMode toggles
+  useEffect(() => {
+    if (!isVisualCodeComponentMode || !inspectContext || !code) return;
+    const syncMount = () => {
+      const ctx = inspectContextRef.current;
+      const latestCode = codeRef.current;
+      if (!ctx || !latestCode || !isVisualCodeComponentModeRef.current) return;
+      const bridge = getCanvasBridge();
+      if (!bridge.onCodeComponentLinkedClones) {
+        bridge.onCodeComponentLinkedClones = (clones: Map<string, DOMRect[]>) => {
+          setLinkedCloneRects(clones);
+          trace.action('code-component-host:linked-clones', { count: clones.size });
+        };
+      }
+      bridge.mountCodeComponentInspector?.(
+        latestCode,
+        ctx.previewProps,
+        ctx.artboardWidth,
+        ctx.interactionMode,
+        ctx.remountNonce,
+        ctx.activeCloneIndex,
+      );
+      inspectorMountedRef.current = true;
+      lastInteractionModeRef.current = ctx.interactionMode;
+      trace.action('code-component-host:inspector-mount', {
+        filePath: ctx.filePath,
+        vpWidth: ctx.artboardWidth,
+        interactionMode: ctx.interactionMode,
+        remountNonce: ctx.remountNonce,
+        activeCloneIndex: ctx.activeCloneIndex,
+      });
+    };
+    syncMount();
+    window.addEventListener('revyme:render-complete', syncMount);
+    return () => {
+      window.removeEventListener('revyme:render-complete', syncMount);
+    };
+  }, [
+    isVisualCodeComponentMode,
+    code,
+    inspectContext?.filePath,
+    inspectContext?.previewProps,
+    inspectContext?.artboardWidth,
+    inspectContext?.remountNonce,
+    inspectContext?.activeCloneIndex,
+    setLinkedCloneRects,
+  ]);
+
+  // Visual Code Component Mode: sync Select <-> Interact without remounting React state
+  useEffect(() => {
+    if (!isVisualCodeComponentMode || !inspectorMountedRef.current) return;
+    if (lastInteractionModeRef.current === interactionMode) return;
+    lastInteractionModeRef.current = interactionMode;
+    getCanvasBridge().setCodeComponentInteractMode?.(interactionMode);
+    trace.action('code-component-host:inspector-interact-mode', { mode: interactionMode });
+  }, [isVisualCodeComponentMode, interactionMode]);
+
+  // Visual Code Component Mode: undo/redo reconciliation for lazily minted data-id <-> ephemeralAstId
+  useEffect(() => {
+    if (!isVisualCodeComponentMode || selectedIds.length === 0) return;
+    let remapped = false;
+    const nextIds: string[] = [];
+    for (const id of selectedIds) {
+      const node = nodes.get(id);
+      if (node) {
+        if (node.ephemeralAstId) {
+          lastEphemeralByIdRef.current.set(id, node.ephemeralAstId);
+        }
+        nextIds.push(id);
+        continue;
+      }
+      const eph = lastEphemeralByIdRef.current.get(id)
+        ?? (isEphemeralCodeComponentId(id) ? id : undefined);
+      if (eph) {
+        let match: CanvasNode | undefined;
+        for (const candidate of nodes.values()) {
+          if (candidate.ephemeralAstId === eph) {
+            match = candidate;
+            break;
+          }
+        }
+        if (match) {
+          lastEphemeralByIdRef.current.set(match.id, eph);
+          nextIds.push(match.id);
+          remapped = true;
+          trace.action('code-component-host:remap-selection-ephemeral', {
+            from: id,
+            to: match.id,
+            ephemeralAstId: eph,
+          });
+          continue;
+        }
+      }
+      nextIds.push(id);
+    }
+    if (remapped) {
+      setSelectedIds(nextIds);
+    }
+  }, [isVisualCodeComponentMode, nodes, selectedIds, setSelectedIds]);
 
   // Cleanup on unmount
   useEffect(() => {

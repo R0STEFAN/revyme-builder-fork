@@ -136,6 +136,9 @@ import {
 } from '@/code/stores/tool-store';
 import { suppressSelectionBox } from '../selection/SelectionBox';
 import { enterComponentFile } from '../component-navigation';
+import { extractCodeComponentProps } from '../CodeComponentHost';
+import { isVisualCodeComponentModeAtom } from '@/code/stores/code-component-inspect-store';
+import type { CanvasNode } from '@/code/parsing/parser';
 import { getPageTemplate, listTemplates } from '@/code/project/template-ops';
 import { generateNodeId } from '@/shared/id-utils';
 import { createNode, getContentRoot, findNodeRect, findNodeComputedStyles, clearBridgeReadCaches, findFitInnerTextId } from '../node-ops';
@@ -1157,6 +1160,42 @@ export class CanvasMouseController {
           ? (redirectedNode2.attrs?.name as string | undefined)
           : undefined;
         const focusVariantName = !isContainerSet ? instanceVariant : undefined;
+        const isCodeComponent = !!redirectedNode2.isCodeComponent;
+        const instancePreviewProps = isCodeComponent
+          ? extractCodeComponentProps(redirectedNode2)
+          : undefined;
+        const instanceRect = isCodeComponent
+          ? findNodeRect(redirectedNode2.id, clickedVpId)
+          : null;
+        const instanceWidth =
+          instanceRect && Number.isFinite(instanceRect.width) && instanceRect.width > 0
+            ? Math.round(instanceRect.width)
+            : undefined;
+        let propCmsMap: Record<string, string> | undefined;
+        if (isCodeComponent && redirectedNode2.propBindings && redirectedNode2.propBindings.length > 0) {
+          const nodesMap = this.store.get(nodesAtom);
+          let cursor: CanvasNode | undefined = redirectedNode2;
+          let cmsSlug: string | undefined;
+          while (cursor) {
+            if (cursor.collectionList?.source) {
+              cmsSlug = cursor.collectionList.source;
+              break;
+            }
+            cursor = cursor.parentId ? nodesMap.get(cursor.parentId) : undefined;
+          }
+          if (!cmsSlug) {
+            const meta = this.store.get(cmsPageMetaAtom);
+            if (meta?.kind === 'detail') {
+              cmsSlug = meta.collection;
+            }
+          }
+          if (cmsSlug) {
+            propCmsMap = {};
+            for (const binding of redirectedNode2.propBindings) {
+              propCmsMap[binding.prop] = cmsSlug;
+            }
+          }
+        }
         this.lastClick = null;
         // Use getActiveFilePath() (imperative) not closure-captured activeFilePath —
         // the useCallback deps list doesn't include activeFilePath so it can go stale.
@@ -1168,6 +1207,9 @@ export class CanvasMouseController {
             initialVariant: instanceVariant,
             focusNodeId,
             focusVariantName,
+            instancePreviewProps,
+            instanceWidth,
+            propCmsMap,
           },
           {
             setActiveFile: this.opts.setActiveFilePath,
@@ -1302,7 +1344,8 @@ export class CanvasMouseController {
       // language. Doing that while translating produced a node whose default
       // text only exists in the locale you happened to be in (user report
       // 2026-08-09). Double-click falls through to plain selection instead.
-      const emptyFrameNode = this.store.get(isDefaultLocaleAtom)
+      const isVisualCodeInspect = this.store.get(isVisualCodeComponentModeAtom);
+      const emptyFrameNode = !isVisualCodeInspect && this.store.get(isDefaultLocaleAtom)
         ? this.store.get(nodesAtom).get(nodeId)
         : null;
       if (
@@ -1517,6 +1560,15 @@ export class CanvasMouseController {
       const node = this.store.get(nodesAtom).get(nodeId);
       if (node && node.children.length === 0
           && (node.textContent?.trim() || node.hasMixedContent || TEXT_TYPES.has(node.type))) {
+        if (isVisualCodeInspect) {
+          trace.action('canvas:dblclick-code-component-text-edit-blocked', {
+            nodeId,
+            textIsLiteral: node.textIsLiteral,
+            hasExpression: !!node.textExpression,
+          });
+          this.lastClick = null;
+          return;
+        }
         // For .map() ghosts, mount TipTap on the GHOST'S data-node-id (with __N suffix).
         const editTargetId = nodeId + ghostSuffix;
         trace.action('canvas:text-edit-from-dblclick-iframe', { nodeId: editTargetId, vpId });
@@ -1560,7 +1612,9 @@ export class CanvasMouseController {
       // `shift`-active modifier flows into each strategy's axis-lock
       // logic. The selection toggle above remains the no-movement
       // path (mouseup without crossing the threshold just toggles).
-      this.opts.dragCoordinatorRef.current?.startPending(redirected, e, getViewportPrefix(vpId));
+      if (!this.store.get(isVisualCodeComponentModeAtom)) {
+        this.opts.dragCoordinatorRef.current?.startPending(redirected, e, getViewportPrefix(vpId));
+      }
     } else {
       // Multi-select redirect: if the clicked node ISN'T in the current
       // multi-select but one of its ancestors IS, redirect the click to
@@ -1645,8 +1699,10 @@ export class CanvasMouseController {
         };
       }
 
-      // Start drag pending BEFORE triggering selection re-renders.
-      this.opts.dragCoordinatorRef.current?.startPending(redirected, e, getViewportPrefix(vpId));
+      // Start drag pending BEFORE triggering selection re-renders (blocked in Visual Code Component Mode).
+      if (!this.store.get(isVisualCodeComponentModeAtom)) {
+        this.opts.dragCoordinatorRef.current?.startPending(redirected, e, getViewportPrefix(vpId));
+      }
 
       if (!this.store.get(selectedIdsAtom).includes(redirected)) {
         this.store.set(selectedIdsAtom, [redirected]);

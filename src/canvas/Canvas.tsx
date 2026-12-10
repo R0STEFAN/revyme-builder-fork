@@ -16,6 +16,7 @@ import { parseCmsPageMeta } from '../code/project/cms-page-ops';
 import { slugPageReferrerByFileAtom } from '../code/stores/cms-page-store';
 import { viewportsConfigAtom, interactingViewportIdAtom, viewportPositionsAtom, viewportWidthsAtom, syncViewportWidths } from '../code/stores/viewport-store';
 import { selectionStylesAtom, isTextEditingAtom, textEditSnapshotAtom } from '../code/stores/editor-store';
+import { isVisualCodeComponentModeAtom, codeComponentInteractionModeAtom } from '@/code/stores/code-component-inspect-store';
 import { shapeEditingIdAtom, selectedPointAtom, selectedAnchorInfoAtom, groupEditingIdAtom, shapeEditCommitPendingAtom } from '@/code/stores/shape-edit-store';
 import { repositionSignalOps } from './drag/reposition-signal';
 import { dragStateOps } from './drag/drag-state-store';
@@ -406,6 +407,25 @@ export default function Canvas() {
   // ─── Iframe sandbox ─────────────────────────────────────────────────────
   // Canvas content always renders inside the cross-origin sandbox iframe.
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const isVisualCodeComponentMode = useAtomValue(isVisualCodeComponentModeAtom);
+  const codeComponentInteractionMode = useAtomValue(codeComponentInteractionModeAtom);
+  const isCodeComponentInteract = isVisualCodeComponentMode && codeComponentInteractionMode === 'interact';
+
+  // Visual Code Component Interact mode: flip iframe pointerEvents to 'auto'
+  // only while active so live React interactions reach the component, and always
+  // restore 'none' on switch back to Select or mode exit.
+  useEffect(() => {
+    const iframe = iframeRef.current;
+    if (!iframe || !isCodeComponentInteract) return;
+    iframe.style.pointerEvents = 'auto';
+    trace.action('canvas:code-component-interact-pointer', { pointerEvents: 'auto' });
+    return () => {
+      if (iframeRef.current) {
+        iframeRef.current.style.pointerEvents = 'none';
+      }
+      trace.action('canvas:code-component-interact-pointer', { pointerEvents: 'none' });
+    };
+  }, [isCodeComponentInteract]);
 
   // Render coordination: a single object owns the bridge.render() call and
   // the should-skip-this-render predicate. Replaces the previous 4-ref
@@ -820,6 +840,7 @@ export default function Canvas() {
       // long-lived, and `useLocaleOverrides` rewrites the atom whenever the
       // locale, page or messages change.
       localeOverrides: store.get(localeOverridesAtom),
+      codeComponentInspect: store.get(isVisualCodeComponentModeAtom),
     };
     // 'patch' (undo/redo): diff-patch via render() — no rebuild, no code-
     // component remount. INTENTIONAL: an undo restore must never be eaten by

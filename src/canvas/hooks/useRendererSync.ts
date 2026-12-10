@@ -20,6 +20,7 @@ import {
 } from '@/code/project/active-file-store';
 import { extractStyleCSS } from '@/code/parsing/parser';
 import { activeGradientAtom } from '@/code/stores/gradient-store';
+import { isVisualCodeComponentModeAtom } from '@/code/stores/code-component-inspect-store';
 import { dragStateOps } from '@/canvas/drag/drag-state-store';
 import {
   activeLocaleAtom,
@@ -149,6 +150,7 @@ export function useRendererSync(
   const previewItem = useAtomValue(activePreviewItemAtom);
   const activeRouteParams = useAtomValue(activePreviewRouteParamsAtom);
   const vpPositions = useAtomValue(viewportPositionsAtom);
+  const isVisualCodeComponentMode = useAtomValue(isVisualCodeComponentModeAtom);
 
   useEffect(() => {
     setPreviewRouteParams(activeRouteParams);
@@ -434,7 +436,7 @@ export function useRendererSync(
     // reached templated-page tiles (live find 2026-07-13). Compute the
     // prefixed CSS here (real fs) and ship it, exactly like globalsCss.
     let layoutCss = '';
-    if (code && !code.includes('LayoutClient') && !code.includes('RootLayout')) {
+    if (code && !isVisualCodeComponentMode && !code.includes('LayoutClient') && !code.includes('RootLayout')) {
       const layoutPath = getLayoutForPage(activeFilePath);
       const clientPath = layoutPath ? getLayoutClientPath(layoutPath) : null;
       const layoutClientCode = clientPath ? projectFS.readFile(clientPath) : null;
@@ -470,6 +472,7 @@ export function useRendererSync(
       },
       listDatasets,
       previewRouteParams: activeRouteParams,
+      codeComponentInspect: isVisualCodeComponentMode,
     };
     trace.action('renderer:render', {
       isFileSwitch,
@@ -509,7 +512,7 @@ export function useRendererSync(
     // re-renders the canvas immediately (otherwise the panel would update
     // but ghost copies on canvas would stay stale until another mutation
     // triggered a render).
-  }, [renderer, nodes, vpPositions, setSelectedIds, startTextEdit, commitTextEdit, activeLocale, localeOverrides, sandboxReady, cmsSchemas, cmsData, cmsPageMeta, previewItem, activeRouteParams, activeFilePath, listDatasets]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [renderer, nodes, vpPositions, setSelectedIds, startTextEdit, commitTextEdit, activeLocale, localeOverrides, sandboxReady, cmsSchemas, cmsData, cmsPageMeta, previewItem, activeRouteParams, activeFilePath, listDatasets, isVisualCodeComponentMode]); // eslint-disable-line react-hooks/exhaustive-deps
 
 
   // ─── Viewport headers render effect ─────────────────────────────────────
