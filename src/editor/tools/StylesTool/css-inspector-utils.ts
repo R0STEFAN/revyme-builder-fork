@@ -317,6 +317,7 @@ export interface LiveCssRuleInput {
   selectedIds: string[];
   styles: Record<string, string>;
   isReplica: boolean;
+  vpId?: string;
   vpWidth: number;
   isVisualCodeComponentMode: boolean;
   buildInlinePseudoSelector: (nodeId: string, pseudo: NonNullable<StyleTarget['pseudo']>) => string;
@@ -325,6 +326,10 @@ export interface LiveCssRuleInput {
 /**
  * Build a scoped `<style>` payload for targets whose live preview uses `setLiveSelectorCSS`
  * (class rules, inline pseudo rules, and visual code-component breakpoint rules).
+ *
+ * Scopes page live previews strictly to the active viewport root (`[data-viewport-primary="true"]`
+ * on desktop or `[data-viewport="<vpId>"]` on replicas) so live rules in `[data-canvas-live-selector]`
+ * never bleed into or override sibling viewport `@container` rules across the canvas.
  * Returns `null` when live preview should go through inline DOM `patchStyles` instead.
  */
 export function buildScopedLiveCssRule(input: LiveCssRuleInput): string | null {
@@ -334,6 +339,7 @@ export function buildScopedLiveCssRule(input: LiveCssRuleInput): string | null {
     selectedIds,
     styles,
     isReplica,
+    vpId,
     vpWidth,
     isVisualCodeComponentMode,
     buildInlinePseudoSelector,
@@ -347,9 +353,16 @@ export function buildScopedLiveCssRule(input: LiveCssRuleInput): string | null {
     const decls = toCssDeclarationString(styles, false);
     if (!decls) return '';
     const innerRule = `${selector} { ${decls} }`;
-    return isReplica && vpWidth > 0
-      ? `@scope ([data-content-root]) { @container (max-width: ${vpWidth}px) { ${innerRule} } }`
-      : `@scope ([data-content-root]) { ${innerRule} }`;
+    if (isReplica && vpWidth > 0) {
+      if (!isVisualCodeComponentMode && vpId) {
+        return `@scope ([data-viewport="${vpId}"]) { ${innerRule} }`;
+      }
+      return `@scope ([data-content-root]) { @container (max-width: ${vpWidth}px) { ${innerRule} } }`;
+    }
+    if (!isVisualCodeComponentMode) {
+      return `@scope ([data-viewport-primary="true"]) { ${innerRule} }`;
+    }
+    return `@scope ([data-content-root]) { ${innerRule} }`;
   }
 
   if (styleTarget.kind === 'inline' && styleTarget.pseudo) {
@@ -359,6 +372,12 @@ export function buildScopedLiveCssRule(input: LiveCssRuleInput): string | null {
     const rules = selectedIds
       .map((id) => `${buildInlinePseudoSelector(id, styleTarget.pseudo!)} { ${decls} }`)
       .join(' ');
+    if (isReplica && vpId && !isVisualCodeComponentMode) {
+      return `@scope ([data-viewport="${vpId}"]) { ${rules} }`;
+    }
+    if (!isReplica && !isVisualCodeComponentMode) {
+      return `@scope ([data-viewport-primary="true"]) { ${rules} }`;
+    }
     return `@scope ([data-content-root]) { ${rules} }`;
   }
 

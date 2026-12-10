@@ -4,6 +4,7 @@ import { Provider, createStore } from 'jotai';
 import React from 'react';
 import { SelectorBar } from './SelectorBar';
 import {
+  buildScopedLiveCssRule,
   diffStyleMaps,
   extractExactTargetStyles,
   formatStylesToCssDeclarations,
@@ -323,18 +324,27 @@ export default function Page() {
     const textarea = screen.getByTestId('css-inspector-textarea') as HTMLTextAreaElement;
     expect(textarea.value).toBe('display: flex;\npadding: 20px;');
 
+    // Pressing Enter / adding a newline without changing declarations must NOT inject live CSS
+    fireEvent.change(textarea, { target: { value: 'display: flex;\npadding: 20px;\n' } });
+    act(() => {
+      vi.advanceTimersByTime(120);
+    });
+    expect(bridgeStub.setLiveSelectorCSS).not.toHaveBeenCalledWith(
+      expect.stringContaining('.hero-card'),
+    );
+
     // Type invalid CSS -> shows error banner, blocks Apply
     fireEvent.change(textarea, { target: { value: 'display: flex\npadding: 20px;' } });
     expect(screen.getByTestId('css-inspector-error').textContent).toContain('Line 1');
     expect((screen.getByTestId('css-inspector-apply-btn') as HTMLButtonElement).disabled).toBe(true);
 
-    // Fix CSS -> previews via setLiveSelectorCSS and applies on Cmd+Enter
+    // Fix CSS -> previews ONLY changed property scoped to desktop primary viewport
     fireEvent.change(textarea, { target: { value: 'display: grid;\npadding: 20px;' } });
     act(() => {
       vi.advanceTimersByTime(120);
     });
     expect(bridgeStub.setLiveSelectorCSS).toHaveBeenCalledWith(
-      expect.stringContaining('.hero-card { display: grid; padding: 20px; }'),
+      '@scope ([data-viewport-primary="true"]) { .hero-card { display: grid; } }',
     );
 
     fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
@@ -347,5 +357,22 @@ export default function Page() {
       classes: ['glass'],
       filePath: 'app/globals.css',
     });
+  });
+
+  it('scopes tablet replica live class preview to [data-viewport="tablet"] without affecting mobile', () => {
+    const tabletCss = buildScopedLiveCssRule({
+      styleTarget: { kind: 'class', classes: ['hero-card'], filePath: 'app/globals.css' },
+      activeSelector: '.hero-card',
+      selectedIds: ['card-1'],
+      styles: { gridTemplateColumns: 'repeat(2, 1fr)' },
+      isReplica: true,
+      vpId: 'tablet',
+      vpWidth: 810,
+      isVisualCodeComponentMode: false,
+      buildInlinePseudoSelector: (id, p) => `[data-id="${id}"]:${p}`,
+    });
+    expect(tabletCss).toBe(
+      '@scope ([data-viewport="tablet"]) { .hero-card { grid-template-columns: repeat(2, 1fr); } }',
+    );
   });
 });

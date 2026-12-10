@@ -232,12 +232,21 @@ export function StyleRuleInspectorPopup({
     if (liveTimerRef.current) clearTimeout(liveTimerRef.current);
     liveTimerRef.current = setTimeout(() => {
       liveTimerRef.current = null;
+
+      // Only preview actual declaration modifications/additions. Pure whitespace,
+      // blank lines (Enter), or comments produce an empty diff and must not inject CSS.
+      const changedNonEmptyStyles: Record<string, string> = {};
+      for (const [k, v] of Object.entries(pendingDiff)) {
+        if (v !== '') changedNonEmptyStyles[k] = v;
+      }
+
       const scopedCss = buildScopedLiveCssRule({
         styleTarget,
         activeSelector: control.activeSelector ?? null,
         selectedIds: targetIds,
-        styles: parseResult.styles,
+        styles: changedNonEmptyStyles,
         isReplica,
+        vpId,
         vpWidth,
         isVisualCodeComponentMode,
         buildInlinePseudoSelector: buildInlinePseudoTargetSelector,
@@ -254,7 +263,7 @@ export function StyleRuleInspectorPopup({
 
       // Base inline preview via DOM patch
       const patch: Record<string, string> = {
-        ...diffStyleMaps(exactStyles, parseResult.styles, dynamicStyleKeys),
+        ...pendingDiff,
       };
       for (const prevKey of liveInlinePatchedKeysRef.current) {
         if (!(prevKey in parseResult.styles) && !(prevKey in exactStyles)) {
@@ -293,6 +302,7 @@ export function StyleRuleInspectorPopup({
     isOpen,
     isDirty,
     parseResult,
+    pendingDiff,
     styleTarget,
     control.activeSelector,
     targetIds,
@@ -301,7 +311,6 @@ export function StyleRuleInspectorPopup({
     vpId,
     isVisualCodeComponentMode,
     exactStyles,
-    dynamicStyleKeys,
   ]);
 
   const handleClose = useCallback(() => {
