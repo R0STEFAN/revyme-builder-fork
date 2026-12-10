@@ -25,6 +25,8 @@ import {
 } from '@/shared/runtime-shims';
 import { upgradeVectorSetInstanceBranch } from '@/code/icons/icon-set-template';
 import { projectFS } from '@/code/project/project-fs';
+import { assignCodeComponentElementIds } from '@/code/components/code-component-element-ids';
+import { findAttribute, parseJSX } from '@/code/parsing/ast-utils';
 
 // ─── Unified withResponsiveProps HOC ────────────────────────────────────────
 // Single implementation used by both canvas (via MODULE_MAP) and production
@@ -670,20 +672,56 @@ function createModuleRequire(
   };
 }
 
+/**
+ * Stamp deterministic `data-cc-id` attributes onto inspectable JSX elements in
+ * memory before Babel compilation so live-rendered DOM maps 1:1 to AST nodes.
+ */
+export function instrumentCodeForVisualInspect(code: string): string {
+  const ast = parseJSX(code);
+  if (!ast) return code;
+
+  const elements = assignCodeComponentElementIds(ast);
+  if (elements.length === 0) return code;
+
+  // Splice in strictly descending byte order so earlier offsets remain valid.
+  const sorted = [...elements].sort(
+    (a, b) => b.sourceRange.tagNameEnd - a.sourceRange.tagNameEnd,
+  );
+
+  let out = code;
+  for (const item of sorted) {
+    const pos = item.sourceRange.tagNameEnd;
+    if (pos <= 0 || pos > out.length) continue;
+    if (findAttribute(item.node.openingElement, 'data-cc-id')) continue;
+    out = out.slice(0, pos) + ` data-cc-id=${JSON.stringify(item.id)}` + out.slice(pos);
+  }
+
+  trace.fn('code-component-runtime:instrument-inspect', { count: sorted.length });
+  return out;
+}
+
 export function compileCodeComponent(
   code: string,
   componentName: string = 'Component',
-  opts?: { previewMode?: boolean; extraModules?: Record<string, any>; skipCache?: boolean },
+  opts?: { previewMode?: boolean; inspectMode?: boolean; extraModules?: Record<string, any>; skipCache?: boolean },
 ): React.ComponentType<any> | null {
   // Upgrade legacy VECTOR SET files so an instance SCALES its vector with the box
   // (older files left the inner <svg> at a fixed px size → the vector didn't grow
   // when you resized the instance). Idempotent no-op for everything else.
   code = upgradeVectorSetInstanceBranch(code);
-  // Check cache — preview mode and componentName get separate cache keys so
+  // Check cache — preview mode, inspect mode, and componentName get separate cache
+  // keys so normal canvas renders and inspector renders never collide, and
   // identically-coded components with different names never share stale
   // `data-revyme-loc` filenames.
   // Hash the WHOLE source so edits past the file header invalidate.
-  const cacheKey = (opts?.previewMode ? 'preview:' : 'canvas:') + componentName + ':' + code.length + ':' + fastContentHash(code);
+  const cacheKey =
+    (opts?.previewMode ? 'preview:' : 'canvas:') +
+    (opts?.inspectMode ? 'inspect:' : '') +
+    componentName +
+    ':' +
+    code.length +
+    ':' +
+    fastContentHash(code);
   if (opts?.skipCache) {
     codeComponentCache.delete(cacheKey);
   }
@@ -694,7 +732,9 @@ export function compileCodeComponent(
   }
 
   try {
-    const neededOptional = detectRequiredOptionalModules(code);
+    const sourceForCompile = opts?.inspectMode ? instrumentCodeForVisualInspect(code) : code;
+
+    const neededOptional = detectRequiredOptionalModules(sourceForCompile);
     neededOptional.forEach((spec) => {
       if (isOptionalModuleLoaded(spec)) {
         MODULE_MAP[spec] = getLoadedOptionalModule(spec);
@@ -702,12 +742,12 @@ export function compileCodeComponent(
     });
 
     // Check if the source already wraps with withResponsiveProps
-    const hasNativeResponsive = code.includes('withResponsiveProps');
+    const hasNativeResponsive = sourceForCompile.includes('withResponsiveProps');
 
     // 1. Strip @canvas and @controls comment blocks (not needed at runtime)
     // Preserve newline count 1:1 so Babel JSX line numbers match the original file.
     // 2. Strip 'use client' directive while preserving newline count
-    let cleanCode = stripCodeComponentMeta(code);
+    let cleanCode = stripCodeComponentMeta(sourceForCompile);
 
     // 2d. Auto-inject missing framer-motion import.
     let prependedLines = 1; // Leading IIFE wrapper line `(function(__require, __import, React) {\n`
