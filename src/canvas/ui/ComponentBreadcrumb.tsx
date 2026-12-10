@@ -3,12 +3,17 @@
 // Shows: [Page button] > [Component1] > [Component2] breadcrumb navigation.
 // Visible whenever activeFile is a component file — not just when entered via double-click.
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { nextFrames } from '@/shared/dom-utils';
 import { createPortal } from 'react-dom';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { activeFilePathAtom, componentBreadcrumbAtom, healBreadcrumbTrail, getFileDisplayName, isMasterFilePath, isComponentLikeFilePath, isTemplateFilePath, getRouteGroup, getHomePageFilePath, getSlugPageParentFile, syncUrlToPage } from '@/code/project/active-file-store';
 import { selectedIdsAtom } from '@/code/stores/store';
+import {
+  isVisualCodeComponentModeAtom,
+  codeComponentInspectContextAtom,
+} from '@/code/stores/code-component-inspect-store';
+import { componentEditorFileAtom } from '@/code/stores/component-editor-store';
 import { overlayEditingIdAtom, overlayCallsAtom } from '@/code/stores/overlay-store';
 import { suppressSelectionOverlayAtom } from '@/code/stores/editor-store';
 import { collectionDataAtom } from '@/code/stores/cms-store';
@@ -22,7 +27,7 @@ import { projectFS } from '@/code/project/project-fs';
 import { zoomToFit, zoomToFitCanvasBounds, cameraStash, transformManager } from '@/canvas/transform';
 import { getContentRoot } from '@/canvas/node-ops';
 import { computeFileEntryBounds } from '@/canvas/component-navigation';
-import { PageDocumentIcon, ComponentClusterIcon, TemplateIcon, CmsIcon, CmsItemIcon } from '@/shared/icons';
+import { PageDocumentIcon, ComponentClusterIcon, TemplateIcon, CmsIcon, CmsItemIcon, ReloadIcon } from '@/shared/icons';
 import Breadcrumb, { type BreadcrumbSegment } from '@/design-system/Breadcrumb';
 import VariableModal from '@/editor/ui/VariableModal';
 import { trace } from '@/shared/debug-trace';
@@ -52,6 +57,28 @@ export default function ComponentBreadcrumb() {
   const openCmsEditor = useSetAtom(openCmsEditorAtom);
   const setLeftPanel = useSetAtom(leftPanelAtom);
   const [variablesOpen, setVariablesOpen] = useState(false);
+  const isVisualCodeComponentMode = useAtomValue(isVisualCodeComponentModeAtom);
+  const [inspectContext, setInspectContext] = useAtom(codeComponentInspectContextAtom);
+  const setComponentEditorFile = useSetAtom(componentEditorFileAtom);
+  const initialInstanceWidthRef = useRef<{ filePath: string; width: number } | null>(null);
+  const [widthPreset, setWidthPreset] = useState<'instance' | '1280' | '810' | '390'>('instance');
+
+  if (!inspectContext) {
+    initialInstanceWidthRef.current = null;
+  } else if (
+    !initialInstanceWidthRef.current ||
+    initialInstanceWidthRef.current.filePath !== inspectContext.filePath
+  ) {
+    initialInstanceWidthRef.current = {
+      filePath: inspectContext.filePath,
+      width: inspectContext.artboardWidth,
+    };
+  }
+
+  const inspectFilePath = inspectContext?.filePath ?? null;
+  useEffect(() => {
+    setWidthPreset('instance');
+  }, [inspectFilePath]);
   // Overlay-edit mode: this top bar (the only top chrome on a component master,
   // which has no per-viewport headers) becomes the standard "Editing Overlay"
   // + Exit affordance, REPLACING the breadcrumb so it isn't hidden behind it.
@@ -94,6 +121,7 @@ export default function ComponentBreadcrumb() {
     // iframe to commit the patched DOM, second for the bridge's
     // batched rect push to land in the cache.
     setSuppressSelectionOverlay(true);
+    setInspectContext(null);
     const releaseOverlay = () => {
       nextFrames(2, () => {
         setSuppressSelectionOverlay(false);
@@ -353,6 +381,87 @@ export default function ComponentBreadcrumb() {
       ) : (
         <>
           <Breadcrumb segments={segments} />
+
+          {isVisualCodeComponentMode && inspectContext && (
+            <div className="flex items-center gap-2 ml-3 shrink-0" data-testid="visual-code-controls">
+              <div
+                className="flex items-center p-0.5 h-[30px] bg-[var(--grid-line)] border border-[var(--control-border)] cut-corners cut-border [--cut-border-color:var(--control-border)]"
+                role="group"
+                aria-label="Component editor mode"
+              >
+                <button
+                  type="button"
+                  data-testid="visual-code-mode-visual"
+                  aria-pressed="true"
+                  className="px-2 h-[24px] text-xs font-medium cut-corners bg-[var(--accent)] text-[var(--accent-fg)] transition-colors cursor-default whitespace-nowrap"
+                  style={{ border: 'none' }}
+                >
+                  Visual
+                </button>
+                <button
+                  type="button"
+                  data-testid="visual-code-mode-code"
+                  aria-pressed="false"
+                  onClick={() => {
+                    trace.action('breadcrumb:switch-to-code', { file: activeFile });
+                    setComponentEditorFile(activeFile);
+                  }}
+                  title="Open Code Editor"
+                  className="px-2 h-[24px] text-xs font-medium cut-corners text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer whitespace-nowrap"
+                  style={{ border: 'none', backgroundColor: 'transparent' }}
+                >
+                  Code
+                </button>
+              </div>
+
+              <select
+                aria-label="Artboard width"
+                data-testid="visual-code-width-select"
+                value={widthPreset}
+                onChange={(e) => {
+                  const preset = e.target.value as 'instance' | '1280' | '810' | '390';
+                  const instanceWidth = initialInstanceWidthRef.current?.width ?? inspectContext.artboardWidth;
+                  const nextWidth = preset === 'instance' ? instanceWidth : Number(preset);
+                  setWidthPreset(preset);
+                  trace.action('breadcrumb:code-component-width', { preset, width: nextWidth });
+                  setInspectContext((prev) => (prev ? { ...prev, artboardWidth: nextWidth } : prev));
+                }}
+                className="h-[30px] px-2 text-xs font-medium bg-[var(--grid-line)] text-[var(--text-primary)] border border-[var(--control-border)] hover:border-[var(--border-focus)] cut-corners cut-border [--cut-border-color:var(--control-border)] outline-none cursor-pointer"
+              >
+                <option value="instance">
+                  Instance ({initialInstanceWidthRef.current?.width ?? inspectContext.artboardWidth}px)
+                </option>
+                <option value="1280">Desktop 1280</option>
+                <option value="810">Tablet 810</option>
+                <option value="390">Mobile 390</option>
+              </select>
+
+              <button
+                type="button"
+                data-testid="visual-code-reset-state"
+                onClick={() => {
+                  trace.action('breadcrumb:reset-code-component-state', { file: activeFile });
+                  setInspectContext((prev) => (prev ? { ...prev, remountNonce: prev.remountNonce + 1 } : prev));
+                }}
+                title="Reset State"
+                aria-label="Reset State"
+                className="flex items-center gap-1 px-2 h-[30px] text-xs font-medium bg-[var(--grid-line)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-[var(--control-border)] hover:border-[var(--border-focus)] cut-corners cut-border [--cut-border-color:var(--control-border)] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <ReloadIcon className="w-3.5 h-3.5 shrink-0" />
+                <span>Reset</span>
+              </button>
+
+              {inspectContext.editability.level === 1 && (
+                <span
+                  data-testid="visual-code-styles-only-badge"
+                  title={inspectContext.editability.reason || 'Dynamic structure — styles and CSS classes can be edited visually'}
+                  className="px-2 h-[24px] flex items-center text-[11px] font-medium text-[var(--text-secondary)] bg-[var(--button-secondary-bg,rgba(255,255,255,0.06))] border border-[var(--border-light)] cut-corners whitespace-nowrap select-none"
+                >
+                  Styles only
+                </span>
+              )}
+            </div>
+          )}
 
           {/* Spacer pushes the Variables button to the right edge of the bar. */}
           <div className="flex-1" />

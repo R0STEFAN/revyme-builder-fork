@@ -11,6 +11,10 @@ import { toolModeAtom, panHighlightAtom, isShapeMode, isLayoutMode, type ToolMod
 import { transformManager, zoomIn, zoomOut, zoomTo100, zoomToFit, zoomToFitSelection } from '@/canvas/transform';
 import { getContentRoot, refreshCanvasTokens } from '@/canvas/node-ops';
 import { selectedNodeAtom } from '@/code/stores/store';
+import {
+  isVisualCodeComponentModeAtom,
+  codeComponentInteractionModeAtom,
+} from '@/code/stores/code-component-inspect-store';
 import { activeFilePathAtom, isIconSetFilePath } from '@/code/project/active-file-store';
 import { i18nConfigAtom, activeLocaleAtom, isDefaultLocaleAtom } from '@/code/stores/locale-store';
 import { creatorToolsLockedAtom } from '@/code/stores/tool-store';
@@ -40,6 +44,14 @@ const ChevronDownSvg = () => (
 const CheckSvg = () => (
   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
     <polyline points="20 6 9 17 4 12" />
+  </svg>
+);
+
+const InteractPointerIcon = ({ className }: { className?: string }) => (
+  <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M9 11V6a2 2 0 0 1 4 0v5" />
+    <path d="M13 10.5a2 2 0 0 1 4 0V12" />
+    <path d="M17 11.5a2 2 0 0 1 4 0V16a6 6 0 0 1-6 6h-2.5a6 6 0 0 1-4.8-2.4L4.2 15a1.8 1.8 0 0 1 2.7-2.3L9 14.5" />
   </svg>
 );
 
@@ -131,15 +143,16 @@ function SplitButton({ active, icon, onClick, onChevronClick, title }: {
 
 // ─── Tool Button (simple) ───────────────────────────────────────────────────
 
-function ToolButton({ active, onClick, title, children, dataTutorial }: {
+function ToolButton({ active, onClick, title, children, dataTutorial, 'data-testid': dataTestId }: {
   active?: boolean; onClick: () => void; title: string; children: React.ReactNode;
-  dataTutorial?: string;
+  dataTutorial?: string; 'data-testid'?: string;
 }) {
   return (
     <button
       onClick={onClick}
       title={title}
       data-tutorial={dataTutorial}
+      data-testid={dataTestId}
       className={`flex items-center justify-center px-1.5 h-[32px] cut-corners transition-colors ${
         active
           ? 'bg-[var(--accent)] text-[var(--accent-fg)] hover:brightness-110'
@@ -508,6 +521,14 @@ export default function BottomToolbar() {
   const selectedId = useAtomValue(selectedNodeAtom);
   const activeFile = useAtomValue(activeFilePathAtom);
   const isIconSetMaster = isIconSetFilePath(activeFile);
+  const isVisualCodeComponentMode = useAtomValue(isVisualCodeComponentModeAtom);
+  const [interactionMode, setInteractionMode] = useAtom(codeComponentInteractionModeAtom);
+
+  const handleInteractToggle = useCallback(() => {
+    const nextMode = interactionMode === 'interact' ? 'select' : 'interact';
+    trace.action('bottom-toolbar:toggle-interact', { nextMode });
+    setInteractionMode(nextMode);
+  }, [interactionMode, setInteractionMode]);
   // Container-set (icon-set) masters suppress the
   // shared creators (Frame / Text / Layout). The kind-specific
   // tools stay visible:
@@ -618,7 +639,7 @@ export default function BottomToolbar() {
             authoring context — icons hold vector shapes; it doesn't
             benefit from layout chrome. */}
         {!isContainerSetMaster && (
-          <CreatorGate locked={creatorLocked}>
+          <CreatorGate locked={creatorLocked || isVisualCodeComponentMode}>
             <ToolButton active={toolMode === 'frame'} onClick={() => handleToolClick('frame')} title="Draw Frame (F)" dataTutorial="frame-tool">
               <FrameToolbarIcon className="w-[22px] h-[22px]" />
             </ToolButton>
@@ -626,7 +647,7 @@ export default function BottomToolbar() {
         )}
 
         {!isContainerSetMaster && (
-          <CreatorGate locked={creatorLocked}>
+          <CreatorGate locked={creatorLocked || isVisualCodeComponentMode}>
             <ToolButton active={toolMode === 'text'} onClick={() => handleToolClick('text')} title="Draw Text (T)" dataTutorial="text-tool">
               <TextToolbarIcon className="w-[22px] h-[22px]" />
             </ToolButton>
@@ -640,7 +661,7 @@ export default function BottomToolbar() {
             cursor → frame → text → layout → shape → sketch, mirroring
             the user's mental order (structure before primitives). */}
         {!isContainerSetMaster && (
-          <CreatorGate locked={creatorLocked}><LayoutDropdown toolMode={toolMode} onSelect={(layout) => {
+          <CreatorGate locked={creatorLocked || isVisualCodeComponentMode}><LayoutDropdown toolMode={toolMode} onSelect={(layout) => {
             const layoutToMode: Record<string, ToolMode> = {
               rows: 'layout-rows',
               columns: 'layout-columns',
@@ -680,7 +701,7 @@ export default function BottomToolbar() {
             </ToolButton>
           </>
         ) : (
-          <CreatorGate locked={creatorLocked}><ShapeDropdown
+          <CreatorGate locked={creatorLocked || isVisualCodeComponentMode}><ShapeDropdown
             active={isShapeMode(toolMode)}
             sketchActive={toolMode === 'sketch'}
             onSketch={() => handleToolClick('sketch')}
@@ -770,6 +791,30 @@ export default function BottomToolbar() {
             >
               Upgrade
             </button>
+          </>
+        )}
+
+        {/* ── Interact (Visual Code Component Mode) ── */}
+        {isVisualCodeComponentMode && (
+          <>
+            <Separator />
+            <ToolButton
+              active={interactionMode === 'interact'}
+              onClick={handleInteractToggle}
+              title={
+                interactionMode === 'interact'
+                  ? 'Exit Interactive Mode (back to Select)'
+                  : 'Interact with Component (click filters, tabs, menus)'
+              }
+              data-testid="bottom-interact-toggle"
+            >
+              <span className="flex items-center gap-1 px-0.5">
+                <InteractPointerIcon className="w-[18px] h-[18px]" />
+                {interactionMode === 'interact' && (
+                  <span className="text-[11px] font-medium whitespace-nowrap">Interact</span>
+                )}
+              </span>
+            </ToolButton>
           </>
         )}
 
