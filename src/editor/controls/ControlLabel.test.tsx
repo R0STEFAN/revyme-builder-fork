@@ -98,7 +98,7 @@ vi.mock('@/code/stores/page-variables-store', () => ({
 }));
 
 vi.mock('@/code/project/project-fs', () => ({
-  projectFS: { readFile: () => '', listFiles: () => [] },
+  projectFS: { readFile: () => '', listFiles: () => [], exists: () => false },
   projectVersionAtom: atom(1),
 }));
 
@@ -524,5 +524,67 @@ export default function InteractiveArchive() {
       vpWidth: 680,
       styles: { gap: '12px' },
     });
+  });
+
+  it('resolves parentLayout and parentFlexDirection from parent CSS classes in both inline and class modes', async () => {
+    const actual = await vi.importActual<typeof import('./ControlProvider')>('./ControlProvider');
+    const { cssRulesVersionAtom } = await import('@/code/stores/css-rules-store');
+    const store = getDefaultStore();
+
+    const pageCode = `export default function Home() {
+  return (
+    <div data-id="div-47" className="tz-grid-12" style={{ marginTop: '112px', alignItems: 'start', position: 'relative' }}>
+      <div data-id="div-50" className="tz-col-4" style={{ position: 'relative', display: 'flex', flexDirection: 'column' }}>Child</div>
+    </div>
+  );
+}
+`;
+    const globalsCss = `
+.tz-grid-12 {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+}
+.tz-col-4 {
+  grid-column: span 4;
+}
+`;
+    vi.spyOn(projectFS, 'listFiles').mockImplementation(() => ['app/globals.css', 'app/page.client.tsx']);
+    vi.spyOn(projectFS, 'readFile').mockImplementation((path: string) => {
+      if (path === 'app/page.client.tsx') return pageCode;
+      if (path === 'app/globals.css') return globalsCss;
+      return '';
+    });
+
+    store.set(activeFilePathAtom as unknown as WritableAtom<string, [string], unknown>, 'app/page.client.tsx');
+    store.set(codeComponentInspectContextAtom, null);
+    store.set(styleTargetAtom, { kind: 'inline' });
+    store.set(projectVersionAtom as unknown as WritableAtom<number, [number], unknown>, 4);
+    store.set(cssRulesVersionAtom as unknown as WritableAtom<number, [number], unknown>, 4);
+    store.set(stableCodeAtom, pageCode);
+    store.get(nodesAtom);
+    store.set(selectedIdsAtom, ['div-50']);
+
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <Provider store={store}>
+        <actual.ControlProvider>{children}</actual.ControlProvider>
+      </Provider>
+    );
+
+    const { result } = renderHook(() => actual.useControl(), { wrapper });
+
+    // Inline mode: parentLayout must still detect grid from parent class .tz-grid-12
+    expect(result.current.styleTarget).toEqual({ kind: 'inline' });
+    expect(result.current.parentLayout).toBe('grid');
+
+    // Class mode (.tz-col-4): parentLayout remains grid and exposes class gridColumn value
+    act(() => {
+      result.current.setStyleTarget({
+        kind: 'class',
+        classes: ['tz-col-4'],
+        filePath: 'app/globals.css',
+      });
+    });
+    expect(result.current.parentLayout).toBe('grid');
+    expect(result.current.styles.gridColumn).toBe('span 4');
   });
 });

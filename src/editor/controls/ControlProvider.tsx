@@ -201,6 +201,41 @@ export interface ControlContextValue {
 
 const ControlContext = createContext<ControlContextValue | null>(null);
 
+/** Collect and sort cascaded class CSS rules matching `classList` at the active breakpoint. */
+function collectMatchedClassRules(
+  classList: readonly string[],
+  cssRulesIndex: ReadonlyArray<CssRuleEntry>,
+  isReplica: boolean,
+  vpWidth: number,
+): Array<{ rule: CssRuleEntry; index: number }> {
+  if (classList.length === 0 || cssRulesIndex.length === 0) return [];
+  const classSet = new Set(classList);
+  return cssRulesIndex
+    .map((rule, index) => ({ rule, index }))
+    .filter(({ rule }) => {
+      if (rule.pseudo || rule.descendant) return false;
+      if (rule.baseClasses.length === 0 || !rule.baseClasses.every((c) => classSet.has(c))) return false;
+      if (!isReplica || !vpWidth) return rule.mediaMaxWidth === undefined;
+      return rule.mediaMaxWidth === undefined || vpWidth <= rule.mediaMaxWidth;
+    })
+    .sort((a, b) => {
+      const aIsMedia = a.rule.mediaMaxWidth !== undefined ? 1 : 0;
+      const bIsMedia = b.rule.mediaMaxWidth !== undefined ? 1 : 0;
+      if (aIsMedia !== bIsMedia) return aIsMedia - bIsMedia;
+      if (
+        a.rule.mediaMaxWidth !== undefined &&
+        b.rule.mediaMaxWidth !== undefined &&
+        a.rule.mediaMaxWidth !== b.rule.mediaMaxWidth
+      ) {
+        return b.rule.mediaMaxWidth - a.rule.mediaMaxWidth;
+      }
+      if (a.rule.baseClasses.length !== b.rule.baseClasses.length) {
+        return a.rule.baseClasses.length - b.rule.baseClasses.length;
+      }
+      return a.index - b.index;
+    });
+}
+
 // ─── Provider ───────────────────────────────────────────────────────────────
 
 /**
@@ -625,27 +660,7 @@ export function ControlProvider({ children }: { children: ReactNode }) {
       return { styles: inlineStyles, styleProvenance: provenance };
     }
 
-    const classSet = new Set(classList);
-    const matchingRules = cssRulesIndex
-      .map((rule, index) => ({ rule, index }))
-      .filter(({ rule }) => {
-        if (rule.pseudo || rule.descendant) return false;
-        if (rule.baseClasses.length === 0 || !rule.baseClasses.every((c) => classSet.has(c))) return false;
-        if (!isReplica || !vpWidth) return rule.mediaMaxWidth === undefined;
-        return rule.mediaMaxWidth === undefined || vpWidth <= rule.mediaMaxWidth;
-      })
-      .sort((a, b) => {
-        const aIsMedia = a.rule.mediaMaxWidth !== undefined ? 1 : 0;
-        const bIsMedia = b.rule.mediaMaxWidth !== undefined ? 1 : 0;
-        if (aIsMedia !== bIsMedia) return aIsMedia - bIsMedia;
-        if (a.rule.mediaMaxWidth !== undefined && b.rule.mediaMaxWidth !== undefined && a.rule.mediaMaxWidth !== b.rule.mediaMaxWidth) {
-          return b.rule.mediaMaxWidth - a.rule.mediaMaxWidth;
-        }
-        if (a.rule.baseClasses.length !== b.rule.baseClasses.length) {
-          return a.rule.baseClasses.length - b.rule.baseClasses.length;
-        }
-        return a.index - b.index;
-      });
+    const matchingRules = collectMatchedClassRules(classList, cssRulesIndex, isReplica, vpWidth);
 
     const matchedRuleByProp = new Map<string, CssRuleEntry>();
     for (const { rule } of matchingRules) {
@@ -709,19 +724,38 @@ export function ControlProvider({ children }: { children: ReactNode }) {
   // (base ← variant object ← conditional ternary). A conditional with no entry
   // for this variant falls back to its `default` key — that's the ternary's ELSE
   // branch, which is what the other variants actually render.
+  const parentClassStyles = useMemo(() => {
+    if (!parentNode || cssRulesIndex.length === 0) return EMPTY_STYLES;
+    const classes = [...(parentNode.classList ?? []), ...(parentNode.detectedDynamicClasses ?? [])];
+    const matched = collectMatchedClassRules(classes, cssRulesIndex, isReplica, vpWidth);
+    if (matched.length === 0) return EMPTY_STYLES;
+    const resolved: Record<string, string> = {};
+    for (const { rule } of matched) {
+      for (const [k, v] of Object.entries(rule.styles)) {
+        if (v !== undefined && v !== '') resolved[k] = v;
+      }
+    }
+    return resolved;
+  }, [parentNode, cssRulesIndex, isReplica, vpWidth]);
+
   const parentVariantStyle = (prop: string): string | undefined => (
     isComponentVariantViewport
       ? resolveParentVariantStyle(parentNode as never, activeComponentVariant, prop)
       : undefined
   );
   const parentDisplay = parentVariantStyle('display')
-    || parentOverrides?.get('display') || parentNode?.styles.display || '';
+    || parentOverrides?.get('display')
+    || parentNode?.styles.display
+    || parentClassStyles.display
+    || '';
   const parentLayout: 'grid' | 'flex' | 'none' = parentDisplay.includes('grid') ? 'grid'
     : parentDisplay.includes('flex') ? 'flex'
     : 'none';
   const parentFlexDirection = parentVariantStyle('flexDirection')
     || parentOverrides?.get('flexDirection')
-    || parentNode?.styles.flexDirection || 'row';
+    || parentNode?.styles.flexDirection
+    || parentClassStyles.flexDirection
+    || 'row';
 
   /**
    * Centralized style update — routing is handled inside updateNodeStyles
