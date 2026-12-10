@@ -414,6 +414,43 @@ describe('css-autocomplete', () => {
     const varInsideVals = getCssAutocompleteSuggestions('background: var(--ac', 'background: var(--ac'.length, colorTokens);
     expect(varInsideVals[0]?.label).toBe('--accent');
     expect(varInsideVals[0]?.insertText).toBe('--accent)');
+
+    // Typing standalone `--` or `--size` in ANY property value suggests ALL variables across categories and wraps into `var(--...)`
+    const mixedTokens = [
+      { name: 'accent', value: '#3b82f6', category: 'color' as const },
+      { name: 'size-md', value: '16px', category: 'spacing' as const },
+      { name: 'size-lg', value: '24px', category: 'spacing' as const },
+      { name: 'radius-card', value: '12px', category: 'radius' as const },
+    ];
+    const cssRuleVars = [
+      {
+        key: 'app/globals.css::base::.card',
+        source: 'globals' as const,
+        selector: '.card',
+        baseClasses: ['card'],
+        filePath: 'app/globals.css',
+        styles: { '--card-size': '320px' },
+        range: { start: 0, end: 30 },
+      },
+    ];
+
+    const allOnDashDash = getCssAutocompleteSuggestions('padding: --', 'padding: --'.length, mixedTokens, cssRuleVars);
+    expect(allOnDashDash.map((s) => s.label)).toEqual([
+      '--accent',
+      '--card-size',
+      '--radius-card',
+      '--size-lg',
+      '--size-md',
+    ]);
+
+    const filteredSize = getCssAutocompleteSuggestions('font-size: --size', 'font-size: --size'.length, mixedTokens, cssRuleVars);
+    expect(filteredSize.map((s) => s.label)).toEqual(['--size-lg', '--size-md', '--card-size']);
+    expect(filteredSize[0]?.insertText).toBe('var(--size-lg);');
+    expect(filteredSize[1]?.insertText).toBe('var(--size-md);');
+
+    // Mid-shorthand completion omits trailing semicolon so `1px solid --ac` becomes `1px solid var(--accent)`
+    const midShorthand = getCssAutocompleteSuggestions('border: 1px solid --ac', 'border: 1px solid --ac'.length, mixedTokens, cssRuleVars);
+    expect(midShorthand[0]?.insertText).toBe('var(--accent)');
   });
 
   it('chains property -> value completion in StyleRuleInspectorPopup and keeps Escape scoped to dropdown', () => {

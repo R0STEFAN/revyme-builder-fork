@@ -226,8 +226,8 @@ export function StyleRuleInspectorPopup({
 
   const suggestions = useMemo(() => {
     if (!isOpen || autocompleteDismissed) return [];
-    return getCssAutocompleteSuggestions(draft, cursorPos, presetTokens);
-  }, [isOpen, autocompleteDismissed, draft, cursorPos, presetTokens]);
+    return getCssAutocompleteSuggestions(draft, cursorPos, presetTokens, cssRulesIndex, exactStyles);
+  }, [isOpen, autocompleteDismissed, draft, cursorPos, presetTokens, cssRulesIndex, exactStyles]);
 
   useEffect(() => {
     setSelectedSuggestionIdx(0);
