@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'vitest';
-import { computeSelectionSets, overlayExpandPath, type FlatLayer } from './LayersPanel';
+import { computeSelectionSets, overlayExpandPath, canDropLayerInCodeComponent, type FlatLayer } from './LayersPanel';
 import type { CanvasNode } from '@/code/parsing/parser';
 
 // ─── Test helpers ──────────────────────────────────────────────────────────
@@ -329,5 +329,57 @@ describe('overlayExpandPath', () => {
     nodes.set('b', { ...makeNode('b', [], 'a') });
     nodes.set('ov', { ...makeNode('ov', [], 'a'), attrs: overlayAttrs('a') } as CanvasNode);
     expect(() => overlayExpandPath(nodes, 'ov', 'desktop')).not.toThrow();
+  });
+});
+
+// ─── Visual Code Component drop safety guard ───────────────────────────────
+
+describe('canDropLayerInCodeComponent', () => {
+  const GALLERY_CODE = `
+export default function Gallery({ items }: { items: Array<{ id: string; title: string }> }) {
+  return (
+    <section data-id="root">
+      <div data-id="header">
+        <h2 data-id="heading">Portfolio</h2>
+        <p data-id="sub">Selected works</p>
+      </div>
+      <div data-id="grid">
+        {items.map((item) => (
+          <article key={item.id} data-id="card">
+            <h3 data-id="card-title">{item.title}</h3>
+            <span data-id="card-tag">Featured</span>
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+}
+`;
+
+  test('returns Styles-only mode refusal when editabilityLevel < 2', () => {
+    expect(canDropLayerInCodeComponent(GALLERY_CODE, 1, 'sub', 'header')).toEqual({
+      allowed: false,
+      reason: 'Styles-only mode',
+    });
+    expect(canDropLayerInCodeComponent(GALLERY_CODE, 0, 'sub', 'header')).toEqual({
+      allowed: false,
+      reason: 'Styles-only mode',
+    });
+  });
+
+  test('blocks dragging an item.title node out of .map() with blockingVars: [item]', () => {
+    const result = canDropLayerInCodeComponent(GALLERY_CODE, 2, 'card-title', 'header');
+    expect(result.allowed).toBe(false);
+    expect(result.blockingVars).toEqual(['item']);
+    expect(result.reason).toBeTruthy();
+  });
+
+  test('allows reordering siblings inside the same card or header in level 2', () => {
+    expect(canDropLayerInCodeComponent(GALLERY_CODE, 2, 'card-title', 'card')).toEqual({
+      allowed: true,
+    });
+    expect(canDropLayerInCodeComponent(GALLERY_CODE, 2, 'sub', 'header')).toEqual({
+      allowed: true,
+    });
   });
 });

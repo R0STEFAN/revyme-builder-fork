@@ -6,7 +6,9 @@
 import React, { useState, useCallback, useRef, useMemo, useEffect, useDeferredValue } from 'react';
 import { useAtomValue, useSetAtom, useAtom } from 'jotai';
 import { overlayEditingIdAtom } from '@/code/stores/overlay-store';
-import { nodesAtom, selectedNodeAtom, selectedIdsAtom, layerDropTargetAtom, nodeTreeStructureVersionAtom, getCachedNodesMap } from '@/code/stores/store';
+import { nodesAtom, selectedNodeAtom, selectedIdsAtom, layerDropTargetAtom, nodeTreeStructureVersionAtom, getCachedNodesMap, stableCodeAtom } from '@/code/stores/store';
+import { isVisualCodeComponentModeAtom, codeComponentInspectContextAtom } from '@/code/stores/code-component-inspect-store';
+import { checkStructuralMoveSafety, type MoveSafetyResult } from '@/code/generation/code-component-structural-safety';
 import { activeFilePathAtom, isComponentFilePath, isComponentLikeFilePath, isIconSetFilePath, getLayoutForPage, getLayoutClientPath } from '@/code/project/active-file-store';
 import { flushNow } from '@/code/mutation/mutation-queue';
 import { visibleViewportsAtom, interactingViewportIdAtom, viewportsConfigAtom, viewportWidthsAtom, toggleViewportHidden } from '@/code/stores/viewport-store';
@@ -36,6 +38,24 @@ import { startLayerDrag, vpIdFromLayerId } from './LayersPanel/drag';
 import { filterLayersForSearch } from './LayersPanel/search';
 
 export { computeSelectionSets, computeRangeSelection, overlayExpandPath, type FlatLayer } from './LayersPanel/rows';
+
+/**
+ * Pure drop safety guard for Visual Code Component Mode.
+ * Rejects all structural moves in Level < 2 (Styles-only mode), and delegates
+ * scope-safety and structural validity checks to `checkStructuralMoveSafety`
+ * in Level 2.
+ */
+export function canDropLayerInCodeComponent(
+  code: string,
+  editabilityLevel: number,
+  sourceId: string,
+  targetParentId: string,
+): MoveSafetyResult {
+  if (editabilityLevel < 2) {
+    return { allowed: false, reason: 'Styles-only mode' };
+  }
+  return checkStructuralMoveSafety(code, sourceId, targetParentId);
+}
 
 // ─── Component ──────────────────────────────────────────────────────────────
 
@@ -111,9 +131,13 @@ export default function LayersPanel() {
   // to the `expanded` set during search.
   const [layerSearchQuery, setLayerSearchQuery] = useState('');
   const layerSearchActive = layerSearchQuery.trim().length > 0;
+  const isVisualCodeComponentMode = useAtomValue(isVisualCodeComponentModeAtom);
+  const codeComponentInspectCtx = useAtomValue(codeComponentInspectContextAtom);
+  const stableCode = useAtomValue(stableCodeAtom);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [activeLayerId, setActiveLayerId] = useState<string | null>(null);
   const [dropIndicator, setDropIndicator] = useState<{ layerId: string; nodeId: string; position: 'before' | 'after' | 'inside'; depth: number } | null>(null);
+  const [blockedDrop, setBlockedDrop] = useState<{ layerId: string; reason: string } | null>(null);
   // Optimistic eye-icon state (nodeId → isHidden). The eye indicator falls back to
   // the bridge computed-cache, which is STALE for a few ms after a visibility toggle
   // (the canvas re-renders async), so without this the eye only flips on the NEXT
@@ -144,6 +168,25 @@ export default function LayersPanel() {
   const activeIdRef = useRef<string | null>(null);
   const activeLayerIdRef = useRef<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const codeCompGuardRef = useRef({
+    active: isVisualCodeComponentMode,
+    level: codeComponentInspectCtx?.editability.level ?? 1,
+    code: stableCode,
+    nodes,
+  });
+  codeCompGuardRef.current = {
+    active: isVisualCodeComponentMode,
+    level: codeComponentInspectCtx?.editability.level ?? 1,
+    code: stableCode,
+    nodes,
+  };
+  const lastSafetyCheckRef = useRef<{
+    code: string;
+    level: number;
+    sourceId: string;
+    targetParentId: string;
+    result: MoveSafetyResult;
+  } | null>(null);
 
   // Find root nodes (no parentId, not style elements)
   const rootNodeIds = useMemo(() => {
@@ -989,6 +1032,93 @@ export default function LayersPanel() {
 
   // ─── Drag and Drop (mousemove-based) ─────────────────────────────────────
 
+  const guardedSetDropIndicator = useCallback((next: { layerId: string; nodeId: string; position: 'before' | 'after' | 'inside'; depth: number } | null) => {
+    if (!next) {
+      setBlockedDrop((prev) => (prev === null ? prev : null));
+      dropIndicatorRef.current = null;
+      setDropIndicator(null);
+      return;
+    }
+
+    const guard = codeCompGuardRef.current;
+    if (!guard.active) {
+      setBlockedDrop((prev) => (prev === null ? prev : null));
+      dropIndicatorRef.current = next;
+      setDropIndicator(next);
+      return;
+    }
+
+    const sourceId = activeIdRef.current;
+    if (!sourceId) {
+      setBlockedDrop((prev) => (prev === null ? prev : null));
+      dropIndicatorRef.current = null;
+      setDropIndicator(null);
+      return;
+    }
+
+    let effectiveNext = next;
+    let targetParentId: string | null = null;
+    if (next.position === 'inside') {
+      let resolvedTargetId = next.nodeId;
+      if (next.layerId.startsWith('__vp_') && !guard.nodes.has(resolvedTargetId)) {
+        for (const [id, n] of guard.nodes) {
+          if (!n.parentId && !n.isCanvasNode && n.type !== 'style' && !n.attrs?.['data-overlay']) {
+            resolvedTargetId = id;
+            break;
+          }
+        }
+        effectiveNext = { ...next, nodeId: resolvedTargetId };
+      }
+      targetParentId = resolvedTargetId;
+    } else {
+      targetParentId = guard.nodes.get(next.nodeId)?.parentId ?? null;
+    }
+
+    let safety: MoveSafetyResult;
+    if (!targetParentId) {
+      safety = { allowed: false, reason: 'Cannot move outside component root' };
+    } else {
+      const cached = lastSafetyCheckRef.current;
+      if (
+        cached &&
+        cached.code === guard.code &&
+        cached.level === guard.level &&
+        cached.sourceId === sourceId &&
+        cached.targetParentId === targetParentId
+      ) {
+        safety = cached.result;
+      } else {
+        safety = canDropLayerInCodeComponent(guard.code, guard.level, sourceId, targetParentId);
+        lastSafetyCheckRef.current = {
+          code: guard.code,
+          level: guard.level,
+          sourceId,
+          targetParentId,
+          result: safety,
+        };
+      }
+    }
+
+    if (!safety.allowed) {
+      const reason = safety.reason ?? 'Cannot drop here';
+      trace.action('layers:code-component-drop-blocked', {
+        sourceId,
+        targetParentId,
+        layerId: next.layerId,
+        reason,
+        blockingVars: safety.blockingVars,
+      });
+      setBlockedDrop((prev) => (prev?.layerId === next.layerId && prev?.reason === reason ? prev : { layerId: next.layerId, reason }));
+      dropIndicatorRef.current = null;
+      setDropIndicator(null);
+      return;
+    }
+
+    setBlockedDrop((prev) => (prev === null ? prev : null));
+    dropIndicatorRef.current = effectiveNext;
+    setDropIndicator(effectiveNext);
+  }, []);
+
   const handleLayerDragStart = useCallback((e: React.MouseEvent, layerId: string, nodeId: string) => {
     // Same FIT-pair redirect as handleSelect and handleContextMenu — drag was
     // the ONE row handler that skipped it.
@@ -1001,11 +1131,11 @@ export default function LayersPanel() {
     // was left orphaned behind it (user report 2026-09-20).
     const dragNodeId = redirectToFitTextWrapper(nodeId, nodes) ?? nodeId;
     startLayerDrag({
-      nodes, isCompMode, vpWidths, vpConfigs, activeFilePath,
+      nodes, isCompMode, isVisualCodeComponentMode, vpWidths, vpConfigs, activeFilePath,
       dragStartPos, dragThresholdMet, activeIdRef, activeLayerIdRef, dropIndicatorRef,
-      setActiveId, setActiveLayerId, setDropIndicator,
+      setActiveId, setActiveLayerId, setDropIndicator: guardedSetDropIndicator,
     }, e, layerId, dragNodeId);
-  }, [nodes, isCompMode, vpWidths, vpConfigs, activeFilePath]);
+  }, [nodes, isCompMode, isVisualCodeComponentMode, vpWidths, vpConfigs, activeFilePath, guardedSetDropIndicator]);
 
   // Context menu on right-click
   const setContextMenu = useSetAtom(contextMenuAtom);
@@ -1270,35 +1400,75 @@ export default function LayersPanel() {
               if (cachedDisplay === 'none') effectiveHidden = true;
             }
           }
+          const blockedReason = isVisualCodeComponentMode && blockedDrop?.layerId === layer.id ? blockedDrop.reason : undefined;
+          const cmsLoopSource = isVisualCodeComponentMode && layer.nodeId ? layer.node.collectionList?.source : undefined;
+          const isConditionalNode = isVisualCodeComponentMode && layer.nodeId != null && layer.node.codeEditCaps?.structuralContext === 'conditional';
+          const showBadges = Boolean(cmsLoopSource || isConditionalNode);
           return (
-            <LayerRow
+            <div
               key={layer.id}
-              layer={layer}
-              nodes={nodes}
-              layerDisplay={layerDisplay?.display}
-              layerFlexDirection={layerFlexDir}
-              presetTokens={presetTokens}
-              isSelected={layer.id === selectedLayerId || (layer.nodeId != null && selectedIds.includes(layer.nodeId) && layer.viewportId === interactingVpId)}
-              isChildOfSelected={childOfSelectedSet.has(layer.id)}
-              hasHighlightedChildren={highlightedChildrenSet.has(layer.id)}
-              isLastHighlightedChild={lastHighlightedChildSet.has(layer.id)}
-              isDragOver={dropIndicator?.layerId === layer.id && !!activeId}
-              dropPosition={dropIndicator?.layerId === layer.id ? dropIndicator.position : null}
-              dropDepth={dropIndicator?.layerId === layer.id ? dropIndicator.depth : 0}
-              isDragging={!!activeLayerId && activeLayerId === layer.id}
-              effectiveHidden={effectiveHidden}
-              onSelect={handleLayerClick}
-              onToggleExpand={toggleExpand}
-              onDragStart={handleLayerDragStart}
-              onContextMenu={handleContextMenu}
-              onToggleLock={handleToggleLock}
-              onToggleVisibility={handleToggleVisibility}
-              isRenaming={(!!layer.nodeId || !!layer.isVariantHeader) && layer.id === renamingId}
-              onRenameCommit={handleRenameCommit}
-              onVariantRenameCommit={handleVariantRenameCommit}
-              onDoubleClickLayout={handleDoubleClickLayout}
-              isComponentMode={isCompLikeMode}
-            />
+              className="relative"
+              title={blockedReason}
+              data-drop-blocked={blockedReason ? 'true' : undefined}
+            >
+              <LayerRow
+                layer={layer}
+                nodes={nodes}
+                layerDisplay={layerDisplay?.display}
+                layerFlexDirection={layerFlexDir}
+                presetTokens={presetTokens}
+                isSelected={layer.id === selectedLayerId || (layer.nodeId != null && selectedIds.includes(layer.nodeId) && layer.viewportId === interactingVpId)}
+                isChildOfSelected={childOfSelectedSet.has(layer.id)}
+                hasHighlightedChildren={highlightedChildrenSet.has(layer.id)}
+                isLastHighlightedChild={lastHighlightedChildSet.has(layer.id)}
+                isDragOver={dropIndicator?.layerId === layer.id && !!activeId}
+                dropPosition={dropIndicator?.layerId === layer.id ? dropIndicator.position : null}
+                dropDepth={dropIndicator?.layerId === layer.id ? dropIndicator.depth : 0}
+                isDragging={!!activeLayerId && activeLayerId === layer.id}
+                effectiveHidden={effectiveHidden}
+                onSelect={handleLayerClick}
+                onToggleExpand={toggleExpand}
+                onDragStart={handleLayerDragStart}
+                onContextMenu={handleContextMenu}
+                onToggleLock={handleToggleLock}
+                onToggleVisibility={handleToggleVisibility}
+                isRenaming={(!!layer.nodeId || !!layer.isVariantHeader) && layer.id === renamingId}
+                onRenameCommit={handleRenameCommit}
+                onVariantRenameCommit={handleVariantRenameCommit}
+                onDoubleClickLayout={handleDoubleClickLayout}
+                isComponentMode={isCompLikeMode}
+              />
+              {blockedReason && (
+                <div
+                  className="pointer-events-none absolute inset-0 rounded border border-red-500/70 bg-red-500/10 z-40"
+                  aria-hidden="true"
+                />
+              )}
+              {showBadges && (
+                <div
+                  className="pointer-events-none absolute right-14 top-1/2 -translate-y-1/2 z-20 flex items-center gap-1"
+                  data-testid="code-component-layer-badges"
+                >
+                  {cmsLoopSource && (
+                    <span
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium leading-none bg-[var(--accent)]/15 text-[var(--accent)] border border-[var(--accent)]/30"
+                      data-testid="code-component-cms-badge"
+                    >
+                      <span aria-hidden="true">↻</span>
+                      <span>{cmsLoopSource}</span>
+                    </span>
+                  )}
+                  {isConditionalNode && (
+                    <span
+                      className="inline-flex items-center justify-center px-1 py-0.5 rounded text-[10px] font-medium leading-none bg-amber-500/15 text-amber-400 border border-amber-500/30"
+                      data-testid="code-component-conditional-badge"
+                    >
+                      ⑂
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
           );
         })}
         </div>

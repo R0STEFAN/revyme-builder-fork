@@ -171,6 +171,7 @@ export function resolveLayerDropStructure(
 export interface LayerDragContext {
   nodes: Map<string, CanvasNode>;
   isCompMode: boolean;
+  isVisualCodeComponentMode?: boolean;
   vpWidths: Record<string, number>;
   vpConfigs: Array<{ id: string; width: number; isPrimary: boolean }>;
   activeFilePath: string;
@@ -186,7 +187,7 @@ export interface LayerDragContext {
 
 export function startLayerDrag(ctx: LayerDragContext, e: ReactMouseEvent, layerId: string, nodeId: string) {
   const {
-    nodes, isCompMode, vpWidths, vpConfigs, activeFilePath,
+    nodes, isCompMode, isVisualCodeComponentMode = false, vpWidths, vpConfigs, activeFilePath,
     dragStartPos, dragThresholdMet, activeIdRef, activeLayerIdRef, dropIndicatorRef,
     setActiveId, setActiveLayerId, setDropIndicator,
   } = ctx;
@@ -469,7 +470,7 @@ export function startLayerDrag(ctx: LayerDragContext, e: ReactMouseEvent, layerI
         destIsCanvas ? true : (sourceIsCanvas ? false : undefined);
 
       const moveStyles: Record<string, string> = {};
-      if (sourceIsCanvas && !destIsCanvas) {
+      if (!isVisualCodeComponentMode && sourceIsCanvas && !destIsCanvas) {
         // Position the entering canvas node by the DESTINATION's layout — NOT
         // by page-vs-component. `parentLayout` was resolved above for the same
         // finalParentId + dropVpId.
@@ -518,68 +519,47 @@ export function startLayerDrag(ctx: LayerDragContext, e: ReactMouseEvent, layerI
       // uses, which is still a valid pin.
       const destIsTextContainer = destNode ? isTextContainerTag(destNode.type) : false;
       const destHasLayout = parentLayout === 'flex' || parentLayout === 'grid';
-      if (!destHasLayout && !destIsTextContainer) {
-        const pcs = findNodeComputedStyles(finalParentId, dropVpId, ['width', 'height']);
-        const ncs = findNodeComputedStyles(draggedId, dropVpId, ['width', 'height']);
-        const pw = parseFloat(pcs.width) || 0;
-        const ph = parseFloat(pcs.height) || 0;
-        const nw = parseFloat(ncs.width) || 0;
-        const nh = parseFloat(ncs.height) || 0;
-        moveStyles.position = 'absolute';
-        moveStyles.left = `${Math.max(0, Math.round((pw - nw) / 2))}px`;
-        moveStyles.top = `${Math.max(0, Math.round((ph - nh) / 2))}px`;
-        // Clear the OTHER axis anchors: keeping a stale `right`/`bottom` next to
-        // the new left/top pins both edges and stretches the node.
-        moveStyles.right = '';
-        moveStyles.bottom = '';
-        trace.action('layers:drop-into-no-layout-absolute', {
-          draggedId, finalParentId, dropVpId, parentLayout,
-          left: moveStyles.left, top: moveStyles.top, pw, ph, nw, nh,
-        });
-      } else if (destIsTextContainer) {
-        moveStyles.position = 'relative';
-        moveStyles.left = '';
-        moveStyles.top = '';
-        moveStyles.right = '';
-        moveStyles.bottom = '';
-        moveStyles.flex = '';
-      }
+      if (!isVisualCodeComponentMode) {
+        if (!destHasLayout && !destIsTextContainer) {
+          const pcs = findNodeComputedStyles(finalParentId, dropVpId, ['width', 'height']);
+          const ncs = findNodeComputedStyles(draggedId, dropVpId, ['width', 'height']);
+          const pw = parseFloat(pcs.width) || 0;
+          const ph = parseFloat(pcs.height) || 0;
+          const nw = parseFloat(ncs.width) || 0;
+          const nh = parseFloat(ncs.height) || 0;
+          moveStyles.position = 'absolute';
+          moveStyles.left = `${Math.max(0, Math.round((pw - nw) / 2))}px`;
+          moveStyles.top = `${Math.max(0, Math.round((ph - nh) / 2))}px`;
+          // Clear the OTHER axis anchors: keeping a stale `right`/`bottom` next to
+          // the new left/top pins both edges and stretches the node.
+          moveStyles.right = '';
+          moveStyles.bottom = '';
+          trace.action('layers:drop-into-no-layout-absolute', {
+            draggedId, finalParentId, dropVpId, parentLayout,
+            left: moveStyles.left, top: moveStyles.top, pw, ph, nw, nh,
+          });
+        } else if (destIsTextContainer) {
+          moveStyles.position = 'relative';
+          moveStyles.left = '';
+          moveStyles.top = '';
+          moveStyles.right = '';
+          moveStyles.bottom = '';
+          moveStyles.flex = '';
+        }
 
-      // Any node entering a FLEX parent must be pinned to `0 0 auto` unless it
-      // already sizes itself — a flow child with no explicit flex defaults to
-      // shrink:1 and collapses to ~0 (the "disappears on drop into a flex
-      // layout" bug). Applies to BOTH canvas nodes and tree rows dragged into a
-      // flex child (drop `inside` OR before/after a flex sibling).
-      // `fixed` never survives a reparent into a frame — see the helper. Only
-      // when no earlier branch already decided the position (canvas-source
-      // flow entry / no-layout absolute both take precedence).
-      const fixedFix = positionFixupForLayersReparent(draggedNode.styles, parentLayout);
-      if (fixedFix && !('position' in moveStyles)) {
-        Object.assign(moveStyles, fixedFix);
-        trace.action('layers:drop-position-fixup', { draggedId, finalParentId, dropVpId, parentLayout, fix: fixedFix });
+        const fixedFix = positionFixupForLayersReparent(draggedNode.styles, parentLayout);
+        if (fixedFix && !('position' in moveStyles)) {
+          Object.assign(moveStyles, fixedFix);
+          trace.action('layers:drop-position-fixup', { draggedId, finalParentId, dropVpId, parentLayout, fix: fixedFix });
+        }
+        const effectivePosition = moveStyles.position !== undefined ? moveStyles.position : (draggedNode.styles?.position ?? '');
+        const outOfFlow = effectivePosition === 'absolute' || effectivePosition === 'fixed';
+        const enterFlex = (outOfFlow || destIsTextContainer) ? null : flexForFlowChildEnteringFlex(draggedNode.styles, parentLayout);
+        if (enterFlex) moveStyles.flex = enterFlex;
       }
-      // Out-of-flow children (absolute/fixed) don't take part in flex layout —
-      // don't stamp inert `flex` on them.
-      const effectivePosition = moveStyles.position !== undefined ? moveStyles.position : (draggedNode.styles?.position ?? '');
-      const outOfFlow = effectivePosition === 'absolute' || effectivePosition === 'fixed';
-      const enterFlex = (outOfFlow || destIsTextContainer) ? null : flexForFlowChildEnteringFlex(draggedNode.styles, parentLayout);
-      if (enterFlex) moveStyles.flex = enterFlex;
-      // A canvas node (present in NO viewport) entering a NON-PRIMARY page
-      // replica should appear ONLY there — same as the canvas drag. Hide it on
-      // the base here; the entered viewport's `@container` unhides it below. (A
-      // normal tree node is already shared across every viewport — a structural
-      // reorder must NOT silently hide it elsewhere, so it's excluded.)
-      const enteringReplica = sourceIsCanvas && !isPrimaryViewport(dropVpId) && !isCompMode && !destIsCanvas;
+      const enteringReplica = !isVisualCodeComponentMode && sourceIsCanvas && !isPrimaryViewport(dropVpId) && !isCompMode && !destIsCanvas;
       if (enteringReplica) moveStyles.display = 'none';
-      // Component-master equivalent: a canvas node dropped onto a NON-PRIMARY
-      // VARIANT header is isolated to that variant via setVariantVisibility
-      // (AnimatePresence conditional render — see variant-visibility-gen). NO
-      // inline display:none here: on a component file that freezes into
-      // `variants.default`; the variant system owns visibility. Mirrors the
-      // canvas drag's hideInAllOthers branch for component files. Dropping onto
-      // the PRIMARY (default) variant keeps it as the shared base (shows in all
-      // variants), exactly like dropping into a primary page viewport.
-      const enteringVariant = sourceIsCanvas && !isPrimaryViewport(dropVpId) && isCompMode && !destIsCanvas;
+      const enteringVariant = !isVisualCodeComponentMode && sourceIsCanvas && !isPrimaryViewport(dropVpId) && isCompMode && !destIsCanvas;
 
       const moveExtras = {
         ...(Object.keys(moveStyles).length > 0 ? { styles: moveStyles } : {}),
@@ -647,7 +627,7 @@ export function startLayerDrag(ctx: LayerDragContext, e: ReactMouseEvent, layerI
         trace.action('layers:drop-canvas-into-variant', { draggedId, variant: dropVpId });
       }
 
-      if (isOrderedLayout) {
+      if (isOrderedLayout && !isVisualCodeComponentMode) {
         // Build desired visual order. The current visual order comes from
         // the bridge rect cache (same source LayoutLiftedStrategy and
         // arrow-nudge use), sorted on the parent's primary axis. Remove
