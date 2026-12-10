@@ -8,6 +8,7 @@ import { getProjectDir, isFolderProject, readFolderUploadsMeta } from './folder-
 import { writeJsonAtomicSync } from './fs-atomic';
 import { OPTIMIZE_IMAGES_SCRIPT, IMAGE_UTILS_TS } from '../src/shared/image-export-constants';
 import { ensureLinkResetInCss } from '../src/shared/link-reset';
+import { trace } from '../src/shared/debug-trace';
 
 /** Publish preparation pipeline (prepareSiteFiles), injected by the dev server. */
 export type PrepareSiteFilesFn = (files: Record<string, string>) => Promise<Record<string, string>>;
@@ -406,11 +407,207 @@ const DEFAULT_NEXT_CONFIG = `/** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
   cacheComponents: true,
-  partialPrefetching: true,
   typescript: { ignoreBuildErrors: true },
 };
 export default nextConfig;
 `;
+
+/**
+ * Neutralize `cloudflare:workers` dynamic imports for the LOCAL Node build.
+ *
+ * The generated forms relay (`app/api/form/route.ts`, see form-gen.ts) probes
+ * `await import("cloudflare:workers")` inside try/catch to read CF env
+ * bindings when published (OpenNext resolves the scheme there). Under a plain
+ * Node `next build` both webpack (UnhandledSchemeError) and Turbopack try to
+ * RESOLVE the literal specifier at build time and fail the whole build, even
+ * though the runtime import would simply reject and fall back to process.env.
+ * For the local build only, swap the literal import for an unconditional
+ * rejection — the existing try/catch then yields `process.env`, which is the
+ * correct env source on the local server anyway. The project file itself
+ * (and therefore the published Cloudflare build) is untouched.
+ */
+export function neutralizeCloudflareWorkersForLocalBuild(
+  files: Record<string, string>,
+): Record<string, string> {
+  const cfImportRe = /await\s+import\s*\(\s*(['"])cloudflare:workers\1\s*\)/g;
+  let out = files;
+  for (const [path, content] of Object.entries(files)) {
+    if (typeof content !== 'string' || !content.includes('cloudflare:workers')) continue;
+    if (!/\.(ts|tsx|js|jsx|mjs|cjs)$/.test(path)) continue;
+    const next = content.replace(
+      cfImportRe,
+      'await Promise.reject(new Error("cloudflare:workers unavailable in local build"))',
+    );
+    if (next !== content) {
+      if (out === files) out = { ...files };
+      out[path] = next;
+      trace.action('local-server:neutralize-cloudflare-workers-import', { path });
+    }
+  }
+  return out;
+}
+
+const LOCAL_FONT_SHIM_PATH = 'lib/revyme-next-font-google.ts';
+
+function escapeRegExpStr(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Relative posix import specifier from a file's directory to the font shim. */
+function relativeImportToShim(fromFile: string): string {
+  const fromDir = fromFile.slice(0, fromFile.lastIndexOf('/'));
+  const fromParts = fromDir && fromDir !== '.' ? fromDir.split('/') : [];
+  const toParts = LOCAL_FONT_SHIM_PATH.split('/');
+  let common = 0;
+  while (common < fromParts.length && common < toParts.length && fromParts[common] === toParts[common]) common++;
+  const ups = Array.from({ length: fromParts.length - common }, () => '..');
+  const relParts = [...ups, ...toParts.slice(common)];
+  relParts[relParts.length - 1] = relParts[relParts.length - 1].replace(/\.(ts|tsx|js|jsx)$/, '');
+  const rel = relParts.join('/');
+  return rel.startsWith('.') ? rel : `./${rel}`;
+}
+
+function googleFontsCss2Url(family: string, weights: string[], styles: string[]): string {
+  const fam = family.replace(/\s+/g, '+');
+  const cleanWeights = weights.filter((w) => /^\d+$/.test(w));
+  const hasItalic = styles.some((s) => s === 'italic');
+  let axis = '';
+  if (cleanWeights.length > 0) {
+    axis = hasItalic
+      ? `:ital,wght@${cleanWeights.map((w) => `0,${w}`).concat(cleanWeights.map((w) => `1,${w}`)).join(';')}`
+      : `:wght@${cleanWeights.join(';')}`;
+  }
+  return `https://fonts.googleapis.com/css2?family=${fam}${axis}&display=swap`;
+}
+
+/**
+ * Replace `next/font/google` with a tiny local shim for the LOCAL build only.
+ *
+ * The real loader downloads font CSS/files from Google at build time and is
+ * flaky in two independent ways: Turbopack fails multi-subset families
+ * ("next/font/google queries have exactly one entry"), and the webpack loader
+ * intermittently receives legacy `fonts.gstatic.com/l/font?kit=…` URLs with
+ * no file extension and crashes reading `[1]` of the extension match. A
+ * retry only helps sometimes. The shim keeps the exact call-site contract
+ * (`Font({ variable, … })` → `{ variable, className, style }`), defines each
+ * `--font-*` variable via a generated class, and loads the webfonts with a
+ * plain css2 `@import` in globals.css (the browser resolves woff2 itself, no
+ * build-time fetch). Published/exported builds keep the real loader.
+ *
+ * Parsing is intentionally shallow (regex over import + first call options
+ * object per imported name) — builder-generated layouts use flat options.
+ */
+export function localizeGoogleFontsForLocalBuild(
+  files: Record<string, string>,
+): Record<string, string> {
+  const importRe = /import\s*\{([^}]*)\}\s*from\s*['"]next\/font\/google['"];?/g;
+  const fontFiles = Object.entries(files).filter(
+    ([p, c]) => typeof c === 'string' && c.includes('next/font/google') && /\.(ts|tsx|js|jsx)$/.test(p),
+  );
+  if (fontFiles.length === 0) return files;
+
+  interface FontCall {
+    fnName: string;
+    family: string;
+    variable: string | null;
+    weights: string[];
+    styles: string[];
+    className: string;
+  }
+  const calls: FontCall[] = [];
+  const classByVariable = new Map<string, string>();
+  const classByFn = new Map<string, string>();
+
+  const ensureCall = (fnName: string, family: string, optsText: string): FontCall => {
+    const variable = /variable\s*:\s*['"]([^'"]+)['"]/.exec(optsText)?.[1] ?? null;
+    const weights = [...optsText.matchAll(/['"](\d{3,4}|variable)['"]/g)]
+      .map((m) => m[1])
+      .filter((w) => w !== 'variable');
+    // `weight:` may be a single string; `styles`/`weight` arrays contribute
+    // the digits above, but subsets like 'latin' must not leak in — digits
+    // only already guarantees that. Styles:
+    const styles = [...optsText.matchAll(/['"](normal|italic)['"]/g)].map((m) => m[1]);
+    const className = `revyme-f-${calls.length}`;
+    const call: FontCall = { fnName, family, variable, weights, styles, className };
+    calls.push(call);
+    if (variable && !classByVariable.has(variable)) classByVariable.set(variable, className);
+    if (!classByFn.has(fnName)) classByFn.set(fnName, className);
+    return call;
+  };
+
+  let out = files;
+  const mutable = () => {
+    if (out === files) out = { ...files };
+    return out;
+  };
+
+  for (const [path, content] of fontFiles) {
+    // Parse imported names first (original exported name -> local alias).
+    const imports: Array<{ exported: string; local: string }> = [];
+    for (const m of content.matchAll(importRe)) {
+      for (const part of m[1].split(',')) {
+        const trimmed = part.trim();
+        if (!trimmed) continue;
+        const asMatch = /^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(trimmed);
+        if (asMatch) imports.push({ exported: asMatch[1], local: asMatch[2] });
+        else if (/^[A-Za-z_$][\w$]*$/.test(trimmed)) imports.push({ exported: trimmed, local: trimmed });
+      }
+    }
+    if (imports.length === 0) continue;
+
+    for (const { exported, local } of imports) {
+      const family = exported.replace(/_/g, ' ');
+      // Every call site of this font in the file (usually exactly one).
+      const callRe = new RegExp(`${escapeRegExpStr(local)}\\s*\\(\\s*\\{([\\s\\S]*?)\\}\\s*\\)`, 'g');
+      let found = false;
+      for (const cm of content.matchAll(callRe)) {
+        found = true;
+        ensureCall(exported, family, cm[1]);
+      }
+      if (!found) ensureCall(exported, family, '');
+    }
+
+    const shimImport = relativeImportToShim(path);
+    const next = content.replace(importRe, `import {${imports.map((i) => (i.exported === i.local ? i.local : `${i.exported} as ${i.local}`)).join(', ')}} from '${shimImport}';`);
+    if (next !== content) {
+      mutable()[path] = next;
+      trace.action('local-server:localize-google-font', { path, fonts: imports.map((i) => i.exported) });
+    }
+  }
+
+  if (calls.length === 0) return out;
+
+  // Shim module: same { variable, className, style } contract as next/font.
+  const shimLines = [
+    '// AUTO-GENERATED by Revyme for local builds — replaces next/font/google',
+    '// (whose build-time Google Fonts fetch is unreliable). Do not edit.',
+    `const VAR_CLASSES: Record<string, string> = ${JSON.stringify(Object.fromEntries(classByVariable), null, 2)};`,
+    `const FN_CLASSES: Record<string, string> = ${JSON.stringify(Object.fromEntries(classByFn), null, 2)};`,
+    'function makeFont(fnName: string, family: string, opts?: { variable?: string }) {',
+    "  const cls = VAR_CLASSES[opts?.variable || ''] || FN_CLASSES[fnName] || '';",
+    `  return { variable: cls, className: cls, style: { fontFamily: "'" + family + "', sans-serif" } };`,
+    '}',
+    ...[...new Set(calls.map((c) => c.fnName))].map(
+      (fn) => `export function ${fn}(opts?: { variable?: string }) { return makeFont('${fn}', '${calls.find((c) => c.fnName === fn)!.family}', opts); }`,
+    ),
+    '',
+  ];
+  mutable()[LOCAL_FONT_SHIM_PATH] = shimLines.join('\n');
+
+  // globals.css: @import the css2 sheets (must precede other statements) and
+  // define each `--font-*` variable on its generated class.
+  const globalsPath = 'app/globals.css';
+  const existingGlobals = out[globalsPath] ?? '';
+  const importsCss = [...new Set(calls.map((c) => googleFontsCss2Url(c.family, c.weights, c.styles)))]
+    .map((u) => `@import url('${u}');`)
+    .join('\n');
+  const classCss = calls
+    .filter((c) => c.variable)
+    .map((c) => `.${c.className} {\n  ${c.variable}: '${c.family}', '${c.family} Fallback', sans-serif;\n}`)
+    .join('\n');
+  mutable()[globalsPath] = `${importsCss}\n${existingGlobals}${existingGlobals && !existingGlobals.endsWith('\n') ? '\n' : ''}${classCss}\n`;
+  return out;
+}
 
 const DEFAULT_TSCONFIG = `{
   "compilerOptions": {
@@ -609,6 +806,7 @@ export class LocalServerManager {
   }
 
   exportProject(projectId: string, files: Record<string, string>): string {
+    files = localizeGoogleFontsForLocalBuild(neutralizeCloudflareWorkersForLocalBuild(files));
     const targetDir = this.getBuildDir(projectId);
     if (!fs.existsSync(targetDir)) {
       fs.mkdirSync(targetDir, { recursive: true });
@@ -1333,18 +1531,7 @@ export class LocalServerManager {
           });
         });
 
-      let attempt = await runNextBuild([]);
-      // Turbopack in Next.js 16 can fail resolving @vercel/turbopack-next/internal/font/google/font
-      // ("next/font/google queries have exactly one entry"). Retry cleanly with --webpack on that error.
-      const combinedFailLog = `${attempt.log}\n${attempt.rawError ?? ''}`;
-      if (
-        !attempt.success &&
-        record.status !== 'cancelled' &&
-        !abortController.signal.aborted &&
-        /@vercel\/turbopack-next\/internal\/font|next\/font\/google queries have exactly one entry|TurbopackInternalError/i.test(combinedFailLog)
-      ) {
-        this.appendLiveLog(record, '\nRetrying build with --webpack (Turbopack font/internal fallback)...\n');
-        record.lastError = null;
+      const cleanNextBuildDir = () => {
         if (fs.existsSync(nextBuildDir)) {
           try {
             fs.rmSync(nextBuildDir, { recursive: true, force: true });
@@ -1352,6 +1539,39 @@ export class LocalServerManager {
             // ignore if locked
           }
         }
+      };
+      const notCancelled = () =>
+        record.status !== 'cancelled' && !abortController.signal.aborted;
+
+      let attempt = await runNextBuild([]);
+      // Turbopack in Next.js 16 can fail resolving @vercel/turbopack-next/internal/font/google/font
+      // ("next/font/google queries have exactly one entry"). Retry cleanly with --webpack on that error.
+      const combinedFailLog = `${attempt.log}\n${attempt.rawError ?? ''}`;
+      if (
+        !attempt.success &&
+        notCancelled() &&
+        /@vercel\/turbopack-next\/internal\/font|next\/font\/google queries have exactly one entry|TurbopackInternalError/i.test(combinedFailLog)
+      ) {
+        this.appendLiveLog(record, '\nRetrying build with --webpack (Turbopack font/internal fallback)...\n');
+        record.lastError = null;
+        cleanNextBuildDir();
+        attempt = await runNextBuild(['--webpack']);
+      }
+
+      // The webpack Google-fonts loader is flaky against fonts.googleapis.com:
+      // it occasionally receives legacy `fonts.gstatic.com/l/font?kit=…` URLs
+      // (no file extension), crashing on `exec(url)[1]` ("Cannot read
+      // properties of null (reading '1')" in @next/font google loader). A
+      // clean retry usually gets woff2 URLs and passes — retry --webpack once.
+      const webpackFailLog = `${attempt.log}\n${attempt.rawError ?? ''}`;
+      if (
+        !attempt.success &&
+        notCancelled() &&
+        /google[\\/]loader\.js|Cannot read properties of null \(reading '1'\)|Failed to fetch[^\n]*from Google Fonts/i.test(webpackFailLog)
+      ) {
+        this.appendLiveLog(record, '\nRetrying build with --webpack (Google Fonts loader fallback)...\n');
+        record.lastError = null;
+        cleanNextBuildDir();
         attempt = await runNextBuild(['--webpack']);
       }
 

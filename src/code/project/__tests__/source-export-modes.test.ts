@@ -868,10 +868,12 @@ export default function Page() {
 });
 
 describe('Next.js 16 Cache Components Export Compliance', () => {
-  it('buildNextConfig enables cacheComponents + partialPrefetching for server builds and omits them for static export', () => {
+  it('buildNextConfig enables cacheComponents for server builds and omits cache keys for static export', () => {
     const serverCfg = buildNextConfig();
     expect(serverCfg).toContain('cacheComponents: true');
-    expect(serverCfg).toContain('partialPrefetching: true');
+    // partialPrefetching is not a valid key in the pinned Next 16.2 line
+    // ("Unrecognized key(s) in object: 'partialPrefetching'" on every build).
+    expect(serverCfg).not.toContain('partialPrefetching');
     expect(serverCfg).not.toContain("output: 'export'");
 
     const staticCfg = buildNextConfig({ isStaticExport: true });
@@ -966,7 +968,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
       { name: 'refresh-test', runtimeRange: 'latest' },
     );
     expect(exported.files['next.config.mjs']).toContain('cacheComponents: true');
-    expect(exported.files['next.config.mjs']).toContain('partialPrefetching: true');
+    expect(exported.files['next.config.mjs']).not.toContain('partialPrefetching');
 
     const customConfig = `export default { images: { domains: ['example.com'] } };\n`;
     const exportedCustom = await buildSourceExport(

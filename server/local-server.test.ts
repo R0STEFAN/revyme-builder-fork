@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
-import { LocalServerManager, localServerManager, sanitizeId, parseBuildProgress, detectLanIpv4, type BuildProgress } from './local-server';
+import { LocalServerManager, localServerManager, sanitizeId, parseBuildProgress, detectLanIpv4, neutralizeCloudflareWorkersForLocalBuild, localizeGoogleFontsForLocalBuild, type BuildProgress } from './local-server';
 import { saveProject, saveUpload } from './storage';
 import { prepareSiteFiles } from '../src/code/project/source-export';
 
@@ -264,7 +264,7 @@ describe('LocalServerManager', () => {
       expect(fs.existsSync(path.join(targetDir, 'next.config.mjs'))).toBe(true);
       const nextCfg = fs.readFileSync(path.join(targetDir, 'next.config.mjs'), 'utf-8');
       expect(nextCfg).toContain('cacheComponents: true');
-      expect(nextCfg).toContain('partialPrefetching: true');
+      expect(nextCfg).not.toContain('partialPrefetching');
       expect(fs.existsSync(path.join(targetDir, 'tsconfig.json'))).toBe(true);
       expect(fs.existsSync(path.join(targetDir, 'package.json'))).toBe(true);
 
@@ -653,6 +653,106 @@ describe('LocalServerManager', () => {
       expect(result.success).toBe(true);
       expect(mockSpawn).toHaveBeenCalledTimes(2);
       expect(mockSpawn.mock.calls[0][1]).toEqual([expect.any(String), 'build']);
+      expect(mockSpawn.mock.calls[1][1]).toEqual([expect.any(String), 'build', '--webpack']);
+    });
+
+    it('neutralizes cloudflare:workers imports in exported files so the local webpack build does not fail on the scheme', async () => {
+      const route = [
+        'async function getEnv() {',
+        '  try {',
+        '    const cf = await import("cloudflare:workers");',
+        '    return ((cf as any).env || process.env);',
+        '  } catch { return process.env; }',
+        '}',
+      ].join('\n');
+      const out = neutralizeCloudflareWorkersForLocalBuild({
+        'app/api/form/route.ts': route,
+        'app/page.tsx': 'export default () => <main>Hi</main>;',
+      });
+      expect(out['app/api/form/route.ts']).not.toContain('import("cloudflare:workers")');
+      expect(out['app/api/form/route.ts']).toContain('Promise.reject');
+      expect(out['app/page.tsx']).toBe('export default () => <main>Hi</main>;');
+
+      // …and the manager applies it to the files it materializes for the build.
+      const mockChild = createMockChild(4321);
+      mockSpawn.mockImplementation(() => {
+        setTimeout(() => {
+          mockChild.stdout.emit('data', Buffer.from('Compiled successfully'));
+          mockChild.emit('close', 0);
+        }, 10);
+        return mockChild;
+      });
+      const result = await manager.build('build-cf-neutralized', {
+        'app/page.tsx': 'export default () => <main>Hi</main>;',
+        'app/api/form/route.ts': route,
+      });
+      expect(result.success).toBe(true);
+      const exported = fs.readFileSync(
+        path.join(manager.getBuildDir('build-cf-neutralized'), 'app/api/form/route.ts'),
+        'utf8',
+      );
+      expect(exported).not.toContain('cloudflare:workers");');
+      expect(exported).toContain('Promise.reject');
+    });
+
+    it('localizes next/font/google to a shim + css2 @import for the local build', () => {
+      const layout = [
+        "import { JetBrains_Mono, Unbounded } from 'next/font/google';",
+        "const jb = JetBrains_Mono({ subsets: ['latin', 'cyrillic'], weight: ['400', '500', '600'], variable: '--font-jetbrains-mono', display: 'swap' });",
+        "const ub = Unbounded({ subsets: ['latin'], weight: ['700'], variable: '--font-unbounded' });",
+        'export default function L({ children }: any) { return <html className={jb.variable + ub.variable}><body>{children}</body></html>; }',
+      ].join('\n');
+      const out = localizeGoogleFontsForLocalBuild({
+        'app/layout.tsx': layout,
+        'app/globals.css': 'body { margin: 0; }\n',
+      });
+
+      // No next/font/google import remains (the flaky build-time fetch is gone)…
+      expect(out['app/layout.tsx']).not.toContain('next/font/google');
+      expect(out['app/layout.tsx']).toContain("from '../lib/revyme-next-font-google'");
+      // …the shim exports both font factories with the next/font contract…
+      const shim = out['lib/revyme-next-font-google.ts'];
+      expect(shim).toContain('export function JetBrains_Mono');
+      expect(shim).toContain('export function Unbounded');
+      expect(shim).toContain('"--font-jetbrains-mono": "revyme-f-0"');
+      // …globals.css @imports the css2 sheets first and defines the variables.
+      expect(out['app/globals.css'].startsWith('@import url(')).toBe(true);
+      expect(out['app/globals.css']).toContain('family=JetBrains+Mono:wght@400;500;600');
+      expect(out['app/globals.css']).toContain('family=Unbounded:wght@700');
+      expect(out['app/globals.css']).toContain("--font-jetbrains-mono: 'JetBrains Mono'");
+      expect(out['app/globals.css']).toContain('--font-unbounded:');
+      expect(out['app/globals.css']).toContain('body { margin: 0; }');
+    });
+
+    it('retries --webpack once when the Google Fonts loader flakes (legacy kit URLs crash)', async () => {
+      let attempt = 0;
+      mockSpawn.mockImplementation(() => {
+        attempt++;
+        const child = createMockChild(5000 + attempt);
+        setTimeout(() => {
+          if (attempt === 1) {
+            child.stderr.emit(
+              'data',
+              Buffer.from(
+                "TypeError: Cannot read properties of null (reading '1')\n" +
+                  'at node_modules/next/dist/compiled/@next/font/dist/google/loader.js:122:78',
+              ),
+            );
+            child.emit('close', 1);
+          } else {
+            child.stdout.emit('data', Buffer.from('Compiled successfully'));
+            child.emit('close', 0);
+          }
+        }, 10);
+        return child;
+      });
+
+      const result = await manager.build('build-font-flake-retry', {
+        'app/page.tsx': 'export default () => <main>Hi</main>;',
+      });
+
+      expect(result.success).toBe(true);
+      expect(mockSpawn).toHaveBeenCalledTimes(2);
       expect(mockSpawn.mock.calls[1][1]).toEqual([expect.any(String), 'build', '--webpack']);
     });
 

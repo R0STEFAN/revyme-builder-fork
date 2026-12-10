@@ -2384,7 +2384,6 @@ export default nextConfig;
 const nextConfig = {
   reactStrictMode: true,
   cacheComponents: true,
-  partialPrefetching: true,
   // Builder-generated code is runtime-correct but not always type-pristine
   // (e.g. a duplicate style key from an editing session — last one wins at
   // runtime). Don't let type nits fail a site build off-platform.
