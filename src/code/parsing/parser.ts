@@ -15,6 +15,7 @@ import { tickerFromJsxAttributes, type TickerConfig } from '@/shared/ticker-conf
 import { formattedBranchesOfDangerAttr, type FormattedBranches } from '@/shared/rich-message';
 import { parsePageVariables } from '../features/page-variables';
 import { projectFS } from '@/code/project/project-fs';
+import { assignCodeComponentElementIds, type IndexedCodeElement } from '@/code/components/code-component-element-ids';
 
 // Handle ESM/CJS interop
 const traverse = (typeof _traverse === 'function' ? _traverse : (_traverse as any).default) as typeof _traverse;
@@ -581,6 +582,24 @@ export interface CanvasNode {
     /** Optional poster image URL — only present when set in source. */
     poster?: string;
   };
+  /** Visual Code Component inspect metadata (populated only when `codeComponentInspect: true`). */
+  dynamicStyleKeys?: Record<string, string>;
+  hasDynamicStyleObject?: boolean;
+  dynamicStyleObjectExpr?: string;
+  detectedDynamicClasses?: string[];
+  ephemeralAstId?: string;
+  sourceRange?: { elStart: number; elEnd: number; openStart: number; openEnd: number; tagNameEnd: number };
+  codeEditCaps?: {
+    canEditStaticStyles: boolean;
+    canEditClasses: 'full' | 'rules-only' | 'none';
+    canReorderInParent: boolean;
+    structuralContext: 'static' | 'map-root' | 'map-descendant' | 'conditional' | 'helper-component';
+  };
+}
+
+export interface ParseJSXOptions {
+  codeComponentInspect?: boolean;
+  propCmsMap?: Record<string, string>;
 }
 
 /**
@@ -632,6 +651,9 @@ interface ParseCtx {
   /** Page-variable defaults, needed EARLY (before the node loop) — see the
    *  population site in parseJSXToNodes. */
   earlyPageVarDefaults: Record<string, string>;
+  /** Visual Code Component inspect mode flag + deterministic AST index map. */
+  codeComponentInspect?: boolean;
+  indexedByAstNode?: Map<JSXElement, IndexedCodeElement>;
 }
 
 /**
@@ -1064,7 +1086,11 @@ function isMotionElement(opening: any): boolean {
 }
 
 /** data-id, or a shared-counter auto id (`auto_<n>`) when the JSX has none. */
-function resolveElementId(attributes: any[], ctx: ParseCtx): string {
+function resolveElementId(attributes: any[], ctx: ParseCtx, el?: JSXElement): string {
+  if (ctx.codeComponentInspect && el && ctx.indexedByAstNode) {
+    const indexed = ctx.indexedByAstNode.get(el);
+    if (indexed) return indexed.id;
+  }
   let id = getAttr(attributes, 'data-id');
   if (!id) {
     id = `auto_${ctx.idCounter++}`;
@@ -1093,13 +1119,19 @@ function resolveElementName(tagName: string, attributes: any[]): string {
  * key — it was a fake CSS prop that never rendered. Real video fills now live
  * on a `<video data-bg-video>` child. Any value still in source is dead.
  */
-function extractElementStyles(attributes: any[], ctx: ParseCtx): { styles: Record<string, string>; conditionalStyles: Record<string, Record<string, string>> | null } {
-  const { styles, conditionalStyles } = extractStyles(attributes, ctx);
-  if ('backgroundVideo' in styles) {
-    delete styles.backgroundVideo;
+function extractElementStyles(attributes: any[], ctx: ParseCtx): {
+  styles: Record<string, string>;
+  conditionalStyles: Record<string, Record<string, string>> | null;
+  dynamicStyleKeys?: Record<string, string>;
+  hasDynamicStyleObject?: boolean;
+  dynamicStyleObjectExpr?: string;
+} {
+  const result = extractStyles(attributes, ctx);
+  if ('backgroundVideo' in result.styles) {
+    delete result.styles.backgroundVideo;
     trace.action('parser:legacy-backgroundVideo-stripped');
   }
-  return { styles, conditionalStyles };
+  return result;
 }
 
 function fallbackStringFromExpr(expr: any): string | undefined {
@@ -1333,11 +1365,108 @@ function attachToParent(ctx: ParseCtx, parentId: string | null, id: string): num
   return parentId && ctx.nodes.has(parentId) ? ctx.nodes.get(parentId)!.children.length - 1 : 0;
 }
 
+const VALID_CSS_CLASS_TOKEN_RE = /^[a-zA-Z_-][a-zA-Z0-9_-]*$/;
+
+/** Collect static CSS class tokens from dynamic className expressions (clsx, ternaries, templates). */
+function extractStaticClassesFromExpr(expr: any): string[] {
+  const tokens: string[] = [];
+  const seen = new Set<string>();
+  const addTokensFromStr = (raw: string) => {
+    for (const part of raw.trim().split(/\s+/)) {
+      if (part && VALID_CSS_CLASS_TOKEN_RE.test(part) && !seen.has(part)) {
+        seen.add(part);
+        tokens.push(part);
+      }
+    }
+  };
+
+  const walk = (node: any) => {
+    if (!node) return;
+    switch (node.type) {
+      case 'StringLiteral':
+        addTokensFromStr(node.value);
+        return;
+      case 'TemplateLiteral': {
+        const quasis = node.quasis ?? [];
+        const exprs = node.expressions ?? [];
+        if (exprs.length === 0) {
+          addTokensFromStr(quasis.map((q: any) => q.value?.cooked ?? q.value?.raw ?? '').join(''));
+          return;
+        }
+        for (let i = 0; i < quasis.length; i++) {
+          let raw = quasis[i]?.value?.cooked ?? quasis[i]?.value?.raw ?? '';
+          if (i > 0 && !/^\s/.test(raw)) raw = raw.replace(/^\S+/, '');
+          if (i < quasis.length - 1 && !/\s$/.test(raw)) raw = raw.replace(/\S+$/, '');
+          addTokensFromStr(raw);
+          if (i < exprs.length) walk(exprs[i]);
+        }
+        return;
+      }
+      case 'ConditionalExpression':
+        // Skip .test so condition comparisons like `active === 'web'` never leak as classes
+        walk(node.consequent);
+        walk(node.alternate);
+        return;
+      case 'LogicalExpression':
+        if (node.operator === '&&') {
+          walk(node.right);
+        } else {
+          if (node.left?.type !== 'BinaryExpression') walk(node.left);
+          walk(node.right);
+        }
+        return;
+      case 'BinaryExpression':
+      case 'UnaryExpression':
+        return;
+      case 'ArrayExpression':
+        for (const el of node.elements ?? []) {
+          if (!el) continue;
+          walk(el.type === 'SpreadElement' ? el.argument : el);
+        }
+        return;
+      case 'ObjectExpression':
+        for (const prop of node.properties ?? []) {
+          if (prop?.type !== 'ObjectProperty' || prop.computed) continue;
+          if (prop.key?.type === 'StringLiteral') addTokensFromStr(prop.key.value);
+          else if (prop.key?.type === 'Identifier') addTokensFromStr(prop.key.name);
+        }
+        return;
+      case 'CallExpression': {
+        if (
+          node.callee?.type === 'MemberExpression'
+          && node.callee.property?.type === 'Identifier'
+          && node.callee.property.name === 'join'
+        ) {
+          walk(node.callee.object);
+          return;
+        }
+        for (const arg of node.arguments ?? []) {
+          walk(arg?.type === 'SpreadElement' ? arg.argument : arg);
+        }
+        return;
+      }
+      case 'ParenthesizedExpression':
+      case 'TSAsExpression':
+      case 'TSSatisfiesExpression':
+      case 'TypeCastExpression':
+      case 'TSNonNullExpression':
+        walk(node.expression);
+        return;
+      default:
+        return;
+    }
+  };
+
+  walk(expr);
+  return tokens;
+}
+
 /** Extract static `className` / `classList` or dynamic `classNameExpression` from JSX attrs. */
-function extractClassNameAttr(attrs: any[], code: string): {
+function extractClassNameAttr(attrs: any[], code: string, includeDynamicClasses = false): {
   className?: string;
   classList?: string[];
   classNameExpression?: string;
+  detectedDynamicClasses?: string[];
 } {
   const attr = attrs.find((a) => a?.type === 'JSXAttribute' && a.name?.name === 'className');
   if (!attr || !attr.value) return {};
@@ -1356,7 +1485,14 @@ function extractClassNameAttr(attrs: any[], code: string): {
       return normalized ? { className: normalized, classList: normalized.split(' ') } : {};
     }
     if (expr?.type !== 'JSXEmptyExpression' && typeof expr?.start === 'number' && typeof expr?.end === 'number') {
-      return { classNameExpression: code.slice(expr.start, expr.end) };
+      const classNameExpression = code.slice(expr.start, expr.end);
+      if (includeDynamicClasses) {
+        const detected = extractStaticClassesFromExpr(expr);
+        return detected.length > 0
+          ? { classNameExpression, detectedDynamicClasses: detected }
+          : { classNameExpression };
+      }
+      return { classNameExpression };
     }
   }
   return {};
@@ -1794,8 +1930,345 @@ function extractInstanceExpressionProps(opening: any, tagName: string, attrs: Re
 // Aggregate into one summary per parse instead (2026-08-07 undo-perf hunt).
 let _svgAttrCount = 0;
 
-export function parseJSXToNodes(code: string, propOverrides?: Record<string, string>): Map<string, CanvasNode> {
-  trace.fn('parser.parseJSXToNodes', { codeLength: code.length });
+const DERIVED_CMS_SAFE_METHODS = new Set(['filter', 'sort', 'toSorted', 'slice', 'reverse', 'toReversed', 'concat']);
+
+function unwrapTsAndParens(expr: any): any {
+  let cur = expr;
+  while (
+    cur
+    && (cur.type === 'ParenthesizedExpression'
+      || cur.type === 'TSAsExpression'
+      || cur.type === 'TSSatisfiesExpression'
+      || cur.type === 'TypeCastExpression'
+      || cur.type === 'TSNonNullExpression')
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function isEmptyArrayExpr(expr: any): boolean {
+  const cur = unwrapTsAndParens(expr);
+  return cur?.type === 'ArrayExpression' && (cur.elements?.length ?? 0) === 0;
+}
+
+function getHookCalleeName(callee: any): string | null {
+  if (callee?.type === 'Identifier') return callee.name;
+  if (
+    callee?.type === 'MemberExpression'
+    && callee.object?.type === 'Identifier'
+    && callee.object.name === 'React'
+    && callee.property?.type === 'Identifier'
+  ) {
+    return callee.property.name;
+  }
+  return null;
+}
+
+function collectReturnExprsInBlock(block: any, out: any[]): void {
+  if (!block || !Array.isArray(block.body)) return;
+  const walkStmt = (stmt: any) => {
+    if (!stmt || typeof stmt !== 'object') return;
+    if (stmt.type === 'ReturnStatement') {
+      if (stmt.argument) out.push(stmt.argument);
+      return;
+    }
+    if (stmt.type === 'BlockStatement') {
+      for (const s of stmt.body ?? []) walkStmt(s);
+      return;
+    }
+    if (stmt.type === 'IfStatement') {
+      walkStmt(stmt.consequent);
+      if (stmt.alternate) walkStmt(stmt.alternate);
+      return;
+    }
+    if (stmt.type === 'SwitchStatement') {
+      for (const c of stmt.cases ?? []) {
+        for (const s of c.consequent ?? []) walkStmt(s);
+      }
+    }
+  };
+  for (const s of block.body) walkStmt(s);
+}
+
+function resolveCmsSlugFromExpr(expr: any, cmsImports: Map<string, string>, allowMapReceiver = false): string | null {
+  const cur = unwrapTsAndParens(expr);
+  if (!cur) return null;
+
+  if (cur.type === 'Identifier') {
+    return cmsImports.get(cur.name) ?? null;
+  }
+
+  if (cur.type === 'ArrayExpression') {
+    if (cur.elements?.length === 1 && cur.elements[0]?.type === 'SpreadElement') {
+      return resolveCmsSlugFromExpr(cur.elements[0].argument, cmsImports, allowMapReceiver);
+    }
+    return null;
+  }
+
+  if (cur.type === 'ConditionalExpression') {
+    const aEmpty = isEmptyArrayExpr(cur.consequent);
+    const bEmpty = isEmptyArrayExpr(cur.alternate);
+    const slugA = aEmpty ? null : resolveCmsSlugFromExpr(cur.consequent, cmsImports, allowMapReceiver);
+    const slugB = bEmpty ? null : resolveCmsSlugFromExpr(cur.alternate, cmsImports, allowMapReceiver);
+    if (slugA && slugB) return slugA === slugB ? slugA : null;
+    if (slugA && bEmpty) return slugA;
+    if (slugB && aEmpty) return slugB;
+    return null;
+  }
+
+  if (cur.type === 'LogicalExpression') {
+    if ((cur.operator === '||' || cur.operator === '??') && isEmptyArrayExpr(cur.right)) {
+      return resolveCmsSlugFromExpr(cur.left, cmsImports, allowMapReceiver);
+    }
+    if (cur.operator === '&&') {
+      return resolveCmsSlugFromExpr(cur.right, cmsImports, allowMapReceiver);
+    }
+    return null;
+  }
+
+  if (cur.type === 'CallExpression' || cur.type === 'OptionalCallExpression') {
+    const callee = cur.callee;
+    if (
+      (callee?.type === 'MemberExpression' || callee?.type === 'OptionalMemberExpression')
+      && callee.property?.type === 'Identifier'
+    ) {
+      const method = callee.property.name;
+      if (method === 'map' && !allowMapReceiver) return null;
+      if (DERIVED_CMS_SAFE_METHODS.has(method)) {
+        return resolveCmsSlugFromExpr(callee.object, cmsImports, allowMapReceiver);
+      }
+      return null;
+    }
+
+    const hookName = getHookCalleeName(callee);
+    if (hookName === 'useState') {
+      const arg0 = unwrapTsAndParens(cur.arguments?.[0]);
+      if (arg0?.type === 'ArrowFunctionExpression' || arg0?.type === 'FunctionExpression') {
+        return resolveCmsSlugFromFn(arg0, cmsImports);
+      }
+      return resolveCmsSlugFromExpr(arg0, cmsImports, allowMapReceiver);
+    }
+    if (hookName === 'useMemo') {
+      const arg0 = unwrapTsAndParens(cur.arguments?.[0]);
+      if (arg0?.type === 'ArrowFunctionExpression' || arg0?.type === 'FunctionExpression') {
+        return resolveCmsSlugFromFn(arg0, cmsImports);
+      }
+      return null;
+    }
+    if (callee?.type === 'Identifier' && (callee.name === 'localizeRows' || callee.name === '__applyListConfig')) {
+      return resolveCmsSlugFromExpr(cur.arguments?.[0], cmsImports, allowMapReceiver);
+    }
+  }
+
+  return null;
+}
+
+function resolveCmsSlugFromFn(fn: any, cmsImports: Map<string, string>): string | null {
+  if (!fn) return null;
+  if (fn.body?.type !== 'BlockStatement') {
+    return resolveCmsSlugFromExpr(fn.body, cmsImports);
+  }
+  const returns: any[] = [];
+  collectReturnExprsInBlock(fn.body, returns);
+  if (returns.length === 0) return null;
+  let resolvedSlug: string | null = null;
+  for (const ret of returns) {
+    if (isEmptyArrayExpr(ret)) continue;
+    const s = resolveCmsSlugFromExpr(ret, cmsImports);
+    if (!s) return null;
+    if (resolvedSlug && resolvedSlug !== s) return null;
+    resolvedSlug = s;
+  }
+  return resolvedSlug;
+}
+
+function containsCmsMapCall(node: any, cmsImports: Map<string, string>): boolean {
+  if (!node || typeof node !== 'object') return false;
+  let found = false;
+  const visit = (n: any) => {
+    if (found || !n || typeof n !== 'object') return;
+    if (n.type === 'CallExpression' || n.type === 'OptionalCallExpression') {
+      const callee = n.callee;
+      if (
+        (callee?.type === 'MemberExpression' || callee?.type === 'OptionalMemberExpression')
+        && callee.property?.type === 'Identifier'
+        && callee.property.name === 'map'
+      ) {
+        if (resolveCmsSlugFromExpr(callee.object, cmsImports, true)) {
+          found = true;
+          return;
+        }
+      }
+    }
+    for (const key of Object.keys(n)) {
+      if (key === 'loc' || key === 'start' || key === 'end' || key === 'extra') continue;
+      const val = n[key];
+      if (Array.isArray(val)) {
+        for (const item of val) visit(item);
+      } else if (val && typeof val === 'object' && typeof val.type === 'string') {
+        visit(val);
+      }
+    }
+  };
+  visit(node);
+  return found;
+}
+
+/**
+ * Fixed-point data-flow trace for derived CMS variables (`const sorted = [...works].sort(...)`,
+ * `useMemo`, `useState`, ternaries). Explicitly rejects expressions containing `.map(...)` on
+ * the CMS source so scalar/category projections (e.g. `works.map(w => w.category)`) never bind.
+ */
+function traceDerivedCmsVars(ast: any, cmsImports: Map<string, string>): void {
+  if (cmsImports.size === 0) return;
+  for (let pass = 0; pass < 3; pass++) {
+    let added = false;
+    traverse(ast, {
+      VariableDeclarator(path) {
+        const decl: any = path.node;
+        if (!decl.init) return;
+        let targetName: string | null = null;
+        if (decl.id?.type === 'Identifier') {
+          targetName = decl.id.name;
+        } else if (
+          decl.id?.type === 'ArrayPattern'
+          && decl.id.elements?.[0]?.type === 'Identifier'
+          && decl.init?.type === 'CallExpression'
+          && getHookCalleeName(decl.init.callee) === 'useState'
+        ) {
+          targetName = decl.id.elements[0].name;
+        }
+        if (!targetName || cmsImports.has(targetName)) return;
+        if (containsCmsMapCall(decl.init, cmsImports)) return;
+        const slug = resolveCmsSlugFromExpr(decl.init, cmsImports);
+        if (slug) {
+          cmsImports.set(targetName, slug);
+          added = true;
+          trace.action('parser:derived-cms-var', { varName: targetName, slug, pass });
+        }
+      },
+    });
+    if (!added) break;
+  }
+}
+
+function findMainComponentFunction(program: any): any {
+  const decls = new Map<string, any>();
+  for (const stmt of program?.body ?? []) {
+    if (stmt.type === 'FunctionDeclaration' && stmt.id?.name) {
+      decls.set(stmt.id.name, stmt);
+    } else if (stmt.type === 'VariableDeclaration') {
+      for (const d of stmt.declarations ?? []) {
+        if (d.id?.type === 'Identifier' && d.init) decls.set(d.id.name, d.init);
+      }
+    } else if (stmt.type === 'ExportNamedDeclaration' && stmt.declaration) {
+      if (stmt.declaration.type === 'FunctionDeclaration' && stmt.declaration.id?.name) {
+        decls.set(stmt.declaration.id.name, stmt.declaration);
+      } else if (stmt.declaration.type === 'VariableDeclaration') {
+        for (const d of stmt.declaration.declarations ?? []) {
+          if (d.id?.type === 'Identifier' && d.init) decls.set(d.id.name, d.init);
+        }
+      }
+    }
+  }
+  const unwrap = (node: any, seen = new Set<string>()): any => {
+    if (!node) return null;
+    if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') {
+      return node;
+    }
+    if (node.type === 'Identifier') {
+      if (seen.has(node.name)) return null;
+      seen.add(node.name);
+      return unwrap(decls.get(node.name), seen);
+    }
+    if (node.type === 'CallExpression') {
+      for (const arg of node.arguments ?? []) {
+        const fn = unwrap(arg, seen);
+        if (fn) return fn;
+      }
+    }
+    return null;
+  };
+  for (const stmt of program?.body ?? []) {
+    if (stmt.type === 'ExportDefaultDeclaration') {
+      const fn = unwrap(stmt.declaration);
+      if (fn) return fn;
+    }
+  }
+  for (const stmt of program?.body ?? []) {
+    if (stmt.type === 'ExportNamedDeclaration' && stmt.declaration) {
+      const fn = unwrap(stmt.declaration);
+      if (fn) return fn;
+    }
+  }
+  return null;
+}
+
+function computeStructuralContext(
+  path: any,
+  mainComponentFn: any,
+): 'static' | 'map-root' | 'map-descendant' | 'conditional' | 'helper-component' {
+  let sawConditionalBeforeJsx = false;
+  let sawJsxParent = false;
+  let inMapCallback = false;
+  let isMapRoot = false;
+  let enclosingTopFn: any = null;
+
+  let p = path.parentPath;
+  while (p) {
+    const n = p.node;
+    if (!sawJsxParent) {
+      if (n.type === 'ConditionalExpression' || (n.type === 'LogicalExpression' && (n.operator === '&&' || n.operator === '||'))) {
+        sawConditionalBeforeJsx = true;
+      }
+    }
+    if (n.type === 'JSXElement') {
+      sawJsxParent = true;
+    }
+    if (
+      (n.type === 'ArrowFunctionExpression' || n.type === 'FunctionExpression')
+      && p.parentPath?.node?.type === 'CallExpression'
+      && p.parentPath.node.callee?.type === 'MemberExpression'
+      && p.parentPath.node.callee.property?.type === 'Identifier'
+      && p.parentPath.node.callee.property.name === 'map'
+      && p.parentPath.node.arguments?.[0] === n
+    ) {
+      inMapCallback = true;
+      if (!sawJsxParent) {
+        isMapRoot = true;
+      }
+    }
+    if (n.type === 'FunctionDeclaration' || n.type === 'FunctionExpression' || n.type === 'ArrowFunctionExpression') {
+      const parentType = p.parentPath?.node?.type;
+      const grandParentType = p.parentPath?.parentPath?.parentPath?.node?.type;
+      if (
+        parentType === 'Program'
+        || parentType === 'ExportDefaultDeclaration'
+        || parentType === 'ExportNamedDeclaration'
+        || (parentType === 'VariableDeclarator' && (grandParentType === 'Program' || grandParentType === 'ExportNamedDeclaration'))
+      ) {
+        enclosingTopFn = n;
+      }
+    }
+    p = p.parentPath;
+  }
+
+  if (mainComponentFn && enclosingTopFn && enclosingTopFn !== mainComponentFn) {
+    return 'helper-component';
+  }
+  if (isMapRoot) return 'map-root';
+  if (sawConditionalBeforeJsx) return 'conditional';
+  if (inMapCallback) return 'map-descendant';
+  return 'static';
+}
+
+export function parseJSXToNodes(
+  code: string,
+  propOverrides?: Record<string, string>,
+  options?: ParseJSXOptions,
+): Map<string, CanvasNode> {
+  trace.fn('parser.parseJSXToNodes', { codeLength: code.length, codeComponentInspect: !!options?.codeComponentInspect });
   const nodes = new Map<string, CanvasNode>();
   const ctx: ParseCtx = {
     code,
@@ -1811,6 +2284,7 @@ export function parseJSXToNodes(code: string, propOverrides?: Record<string, str
     pendingTickersByInnerId: new Map(),
     currentVariantConfig: [],
     earlyPageVarDefaults: {},
+    codeComponentInspect: options?.codeComponentInspect,
   };
   // Scan media-query gate consts up front (`const __mq0 = useMediaQuery('…')`).
   for (const m of code.matchAll(/const\s+(__mq\d+)\s*=\s*useMediaQuery\(\s*['"]([^'"]+)['"]\s*\)/g)) {
@@ -1843,8 +2317,20 @@ export function parseJSXToNodes(code: string, propOverrides?: Record<string, str
     if (!(name in ctx.earlyPageVarDefaults)) ctx.earlyPageVarDefaults[name] = value;
   }
 
+  let mainComponentFn: any = null;
+  if (ctx.codeComponentInspect) {
+    const indexedElements = assignCodeComponentElementIds(ast);
+    ctx.indexedByAstNode = new Map(indexedElements.map((item) => [item.node, item]));
+    mainComponentFn = findMainComponentFunction(ast.program);
+  }
+
   // Parse all imports: CMS collections, package imports (next/link, next/image), etc.
   const cmsImports = new Map<string, string>(); // varName → slug
+  if (options?.propCmsMap) {
+    for (const [propName, slug] of Object.entries(options.propCmsMap)) {
+      if (slug) cmsImports.set(propName, slug);
+    }
+  }
   const packageImports = new Set<string>(); // component names imported from packages (not local files)
   for (const stmt of ast.program.body) {
     if (stmt.type !== 'ImportDeclaration') continue;
@@ -1932,7 +2418,7 @@ export function parseJSXToNodes(code: string, propOverrides?: Record<string, str
                   }
                 },
               });
-              if (!matchedSlug && cmsImports.size === 1) {
+              if (!matchedSlug && cmsImports.size === 1 && !options?.codeComponentInspect) {
                 matchedSlug = [...cmsImports.values()][0];
               }
               if (matchedSlug) {
@@ -1944,6 +2430,10 @@ export function parseJSXToNodes(code: string, propOverrides?: Record<string, str
         }
       },
     });
+  }
+
+  if (options?.codeComponentInspect) {
+    traceDerivedCmsVars(ast, cmsImports);
   }
 
   // Module-level `const X = motion.create(Y)` / `motion(Y)` wrappers (e.g.
@@ -2012,8 +2502,11 @@ export function parseJSXToNodes(code: string, propOverrides?: Record<string, str
         const tagName = resolveTagName(opening);
 
         // Skip <style> elements — they're for CSS injection, not canvas nodes
-        if (tagName === 'style') {
+        if (tagName === 'style' || (ctx.codeComponentInspect && tagName === 'script')) {
           path.skip(); // don't visit children either
+          return;
+        }
+        if (ctx.codeComponentInspect && (tagName === 'Suspense' || tagName === 'StrictMode')) {
           return;
         }
 
@@ -2208,14 +2701,21 @@ export function parseJSXToNodes(code: string, propOverrides?: Record<string, str
         // intentionally NOT skipped in the parser. They get auto-IDs and become child nodes.
         // The Renderer handles deduplication by skipping innerHTML for SVG nodes.
 
-        // Extract data-id
-        const id = resolveElementId(opening.attributes as any[], ctx);
+        // Extract data-id (or deterministic __cc_N ephemeral ID in codeComponentInspect mode)
+        const indexed = ctx.codeComponentInspect ? ctx.indexedByAstNode?.get(el) : undefined;
+        const id = resolveElementId(opening.attributes as any[], ctx, el);
 
         // Extract data-name (sketch wrappers ALWAYS surface as "Sketch" — see resolveElementName).
         const name = resolveElementName(tagName, opening.attributes as any[]);
 
         // Extract style object + conditional styles (ternary expressions like order: variant === 'v1' ? 1 : 0)
-        const { styles, conditionalStyles } = extractElementStyles(opening.attributes, ctx);
+        const {
+          styles,
+          conditionalStyles,
+          dynamicStyleKeys,
+          hasDynamicStyleObject,
+          dynamicStyleObjectExpr,
+        } = extractElementStyles(opening.attributes, ctx);
 
         // Extract HTML attributes (src, alt, href, etc.) + component expression
         // props ({500}, {true}, per-parent-variant ternaries, per-viewport prop
@@ -2695,13 +3195,38 @@ export function parseJSXToNodes(code: string, propOverrides?: Record<string, str
           textContent, hasMixedContent, textIsLiteral, order,
           isCanvasNode, motionVariantsRef, motionProps,
         });
-        const classAttr = extractClassNameAttr(opening.attributes as any[], code);
+        const classAttr = extractClassNameAttr(opening.attributes as any[], code, !!ctx.codeComponentInspect);
         if (classAttr.className) {
           node.className = classAttr.className;
           node.classList = classAttr.classList;
         }
         if (classAttr.classNameExpression) {
           node.classNameExpression = classAttr.classNameExpression;
+        }
+        if (ctx.codeComponentInspect) {
+          if (dynamicStyleKeys && Object.keys(dynamicStyleKeys).length > 0) {
+            node.dynamicStyleKeys = dynamicStyleKeys;
+          }
+          if (hasDynamicStyleObject) {
+            node.hasDynamicStyleObject = true;
+          }
+          if (dynamicStyleObjectExpr) {
+            node.dynamicStyleObjectExpr = dynamicStyleObjectExpr;
+          }
+          if (classAttr.detectedDynamicClasses && classAttr.detectedDynamicClasses.length > 0) {
+            node.detectedDynamicClasses = classAttr.detectedDynamicClasses;
+          }
+          if (indexed) {
+            node.ephemeralAstId = indexed.ephemeralId;
+            node.sourceRange = indexed.sourceRange;
+            const structuralContext = computeStructuralContext(path, mainComponentFn);
+            node.codeEditCaps = {
+              canEditStaticStyles: true,
+              canEditClasses: classAttr.classNameExpression ? 'rules-only' : 'full',
+              canReorderInParent: parentId !== null && structuralContext !== 'map-root' && structuralContext !== 'helper-component',
+              structuralContext,
+            };
+          }
         }
         if (isCollectionTemplate) node.isCollectionTemplate = true;
         if (binding) node.binding = binding;
@@ -2847,7 +3372,8 @@ export function parseJSXToNodes(code: string, propOverrides?: Record<string, str
         if (tagName === 'AnimatePresence' || tagName === 'LayoutGroup'
             || tagName === 'MotionConfig' || tagName === 'Fragment'
             || tagName === 'style' || tagName === 'PageTransitions'
-            || tagName === 'Override' || tagName === 'RevymeTicker' || tagName === 'RevymeSplitText') {
+            || tagName === 'Override' || tagName === 'RevymeTicker' || tagName === 'RevymeSplitText'
+            || (ctx.codeComponentInspect && (tagName === 'script' || tagName === 'Suspense' || tagName === 'StrictMode'))) {
           return;
         }
         // Glide wrappers (`<motion.div data-glide-item>`) are skipped on enter
@@ -2957,7 +3483,7 @@ export function parseJSXToNodes(code: string, propOverrides?: Record<string, str
             }
             p = p.parentPath;
           }
-          if (!cmsSlug && cmsImports.size === 1) {
+          if (!cmsSlug && cmsImports.size === 1 && !ctx.codeComponentInspect) {
             cmsSlug = [...cmsImports.values()][0];
           }
           if (cmsSlug) {
@@ -2994,10 +3520,15 @@ export function parseJSXToNodes(code: string, propOverrides?: Record<string, str
         while (parentPath) {
           if (parentPath.node.type === 'JSXElement') {
             const parentOpening = (parentPath.node as any).openingElement;
-            const parentDataId = getAttr(parentOpening.attributes, 'data-id');
+            const parentDataId =
+              (ctx.codeComponentInspect ? ctx.indexedByAstNode?.get(parentPath.node as JSXElement)?.id : undefined)
+              ?? getAttr(parentOpening.attributes, 'data-id');
             if (parentDataId && nodes.has(parentDataId)) {
-              // Find the first data-id in the template body (the root template element)
-              const templateRootId = findTemplateRootId(callback.body);
+              // Find the first data-id (or indexed __cc_N id) in the template body
+              const templateRootId = findTemplateRootId(
+                callback.body,
+                ctx.codeComponentInspect ? ctx.indexedByAstNode : undefined,
+              );
               const templateIds: Record<string, string> = {};
               if (templateRootId) {
                 templateIds['default'] = templateRootId;
@@ -3231,7 +3762,8 @@ export function parseJSXToNodes(code: string, propOverrides?: Record<string, str
         return;
       }
 
-      const id = resolveElementId(opening.attributes, ctx);
+      const indexedCanvas = ctx.codeComponentInspect ? ctx.indexedByAstNode?.get(el) : undefined;
+      const id = resolveElementId(opening.attributes, ctx, el);
 
       // The MAIN babel traverse (global) already visited this JSX and, for a
       // `.map()` collection list dropped on the canvas, detected the
@@ -3248,7 +3780,13 @@ export function parseJSXToNodes(code: string, propOverrides?: Record<string, str
       // always surfaces as "Sketch" so the editor labels are consistent
       // whether the wrapper lives in the page tree or in canvasNodes.
       const name = resolveElementName(tagName, opening.attributes as any[]);
-      const { styles, conditionalStyles } = extractElementStyles(opening.attributes, ctx);
+      const {
+        styles,
+        conditionalStyles,
+        dynamicStyleKeys: canvasDynamicStyleKeys,
+        hasDynamicStyleObject: canvasHasDynamicStyleObject,
+        dynamicStyleObjectExpr: canvasDynamicStyleObjectExpr,
+      } = extractElementStyles(opening.attributes, ctx);
 
       // SAME attr + instance-expression-prop extraction as the main walker —
       // the canvas copy used to be a hand-maintained subset that silently
@@ -3432,13 +3970,31 @@ export function parseJSXToNodes(code: string, propOverrides?: Record<string, str
         motionVariantsRef: null,
         motionProps: motionPropsCanvas,
       });
-      const classAttr = extractClassNameAttr(opening.attributes as any[], code);
+      const classAttr = extractClassNameAttr(opening.attributes as any[], code, !!ctx.codeComponentInspect);
       if (classAttr.className) {
         node.className = classAttr.className;
         node.classList = classAttr.classList;
       }
       if (classAttr.classNameExpression) {
         node.classNameExpression = classAttr.classNameExpression;
+      }
+      if (ctx.codeComponentInspect) {
+        if (canvasDynamicStyleKeys && Object.keys(canvasDynamicStyleKeys).length > 0) {
+          node.dynamicStyleKeys = canvasDynamicStyleKeys;
+        }
+        if (canvasHasDynamicStyleObject) {
+          node.hasDynamicStyleObject = true;
+        }
+        if (canvasDynamicStyleObjectExpr) {
+          node.dynamicStyleObjectExpr = canvasDynamicStyleObjectExpr;
+        }
+        if (classAttr.detectedDynamicClasses && classAttr.detectedDynamicClasses.length > 0) {
+          node.detectedDynamicClasses = classAttr.detectedDynamicClasses;
+        }
+        if (indexedCanvas) {
+          node.ephemeralAstId = indexedCanvas.ephemeralId;
+          node.sourceRange = indexedCanvas.sourceRange;
+        }
       }
 
       assignAttrExtras(node, {
@@ -3959,7 +4515,7 @@ function astLiteralToValue(n: any): any {
   }
 }
 
-function findTemplateRootId(body: any): string | null {
+function findTemplateRootId(body: any, indexedByAstNode?: Map<JSXElement, IndexedCodeElement>): string | null {
   // body could be: JSXElement, ParenthesizedExpression wrapping JSXElement, or BlockStatement with ReturnStatement
   let jsxNode: any = body;
   // Unwrap parenthesized expression
@@ -3979,8 +4535,10 @@ function findTemplateRootId(body: any): string | null {
   if (jsxNode.type === 'ParenthesizedExpression') {
     jsxNode = jsxNode.expression;
   }
-  // Now check if it's a JSXElement with data-id
+  // Now check if it's a JSXElement with data-id (or indexed __cc_N id in inspect mode)
   if (jsxNode.type === 'JSXElement') {
+    const indexedId = indexedByAstNode?.get(jsxNode)?.id;
+    if (indexedId) return indexedId;
     const attrs = jsxNode.openingElement?.attributes;
     if (attrs) {
       return getAttr(attrs, 'data-id');
@@ -4870,20 +5428,49 @@ function extractPropBindings(attrs: (JSXAttribute | any)[], itemVar: string): Cm
   return bindings;
 }
 
-function extractStyles(attrs: (JSXAttribute | any)[], ctx: ParseCtx): { styles: Record<string, string>; conditionalStyles: Record<string, Record<string, string>> | null } {
+function extractStyles(attrs: (JSXAttribute | any)[], ctx: ParseCtx): {
+  styles: Record<string, string>;
+  conditionalStyles: Record<string, Record<string, string>> | null;
+  dynamicStyleKeys?: Record<string, string>;
+  hasDynamicStyleObject?: boolean;
+  dynamicStyleObjectExpr?: string;
+} {
   const styles: Record<string, string> = {};
   let conditionalStyles: Record<string, Record<string, string>> | null = null;
+  const dynamicStyleKeys: Record<string, string> = {};
+  let hasDynamicStyleObject = false;
+  let dynamicStyleObjectExpr: string | undefined;
+
+  const activeCmsCtx = ctx.codeComponentInspect
+    ? (ctx.collectionContextStack.length > 0
+        ? ctx.collectionContextStack[ctx.collectionContextStack.length - 1]
+        : ctx.detailPageContext)
+    : null;
 
   for (const attr of attrs) {
     if (attr.type !== 'JSXAttribute' || attr.name?.name !== 'style') continue;
     if (attr.value?.type !== 'JSXExpressionContainer') continue;
 
     const expr = (attr.value as JSXExpressionContainer).expression;
-    if (expr.type !== 'ObjectExpression') continue;
+    if (expr.type !== 'ObjectExpression') {
+      if (
+        ctx.codeComponentInspect
+        && expr.type !== 'JSXEmptyExpression'
+        && expr.type !== 'NullLiteral'
+        && !(expr.type === 'Identifier' && expr.name === 'undefined')
+      ) {
+        hasDynamicStyleObject = true;
+        if (typeof expr.start === 'number' && typeof expr.end === 'number') {
+          dynamicStyleObjectExpr = ctx.code.slice(expr.start, expr.end);
+        }
+      }
+      continue;
+    }
 
     for (const prop of (expr as ObjectExpression).properties) {
       if (prop.type !== 'ObjectProperty') continue;
       const oprop = prop as ObjectProperty;
+      if (oprop.computed) continue;
       const key = oprop.key.type === 'Identifier' ? oprop.key.name :
                   oprop.key.type === 'StringLiteral' ? oprop.key.value : null;
       if (!key) continue;
@@ -4897,6 +5484,29 @@ function extractStyles(attrs: (JSXAttribute | any)[], ctx: ParseCtx): { styles: 
       else if (oprop.value.type === 'UnaryExpression' && (oprop.value as any).operator === '-'
         && (oprop.value as any).argument?.type === 'NumericLiteral') {
         value = String(-(oprop.value as any).argument.value);
+      }
+      else if (
+        ctx.codeComponentInspect
+        && oprop.value.type === 'TemplateLiteral'
+        && (oprop.value as any).expressions?.length === 0
+      ) {
+        value = (oprop.value as any).quasis.map((q: any) => q.value?.cooked ?? q.value?.raw ?? '').join('');
+      }
+      else if (ctx.codeComponentInspect) {
+        // In codeComponentInspect mode: skip CMS item.field bindings (captured by extractStyleBindings),
+        // and record every other non-static expression in dynamicStyleKeys instead of var:/token:/condvar:.
+        if (activeCmsCtx) {
+          const valNode = oprop.value as any;
+          const isDirectCms = valNode.type !== 'ConditionalExpression' && Boolean(extractItemMemberPath(valNode, activeCmsCtx.itemVar));
+          const isTplCms = valNode.type === 'TemplateLiteral'
+            && valNode.expressions?.length === 1
+            && Boolean(extractItemMemberPath(valNode.expressions[0], activeCmsCtx.itemVar));
+          if (isDirectCms || isTplCms) continue;
+        }
+        if (typeof (oprop.value as any).start === 'number' && typeof (oprop.value as any).end === 'number') {
+          dynamicStyleKeys[key] = ctx.code.slice((oprop.value as any).start, (oprop.value as any).end);
+        }
+        continue;
       }
       // Detect prop references: backgroundColor: bgColor → "var:bgColor"
       else if (oprop.value.type === 'Identifier') value = `var:${(oprop.value as any).name}`;
@@ -5048,7 +5658,12 @@ function extractStyles(attrs: (JSXAttribute | any)[], ctx: ParseCtx): { styles: 
     }
   }
 
-  return { styles, conditionalStyles };
+  return {
+    styles,
+    conditionalStyles,
+    ...(Object.keys(dynamicStyleKeys).length > 0 ? { dynamicStyleKeys } : {}),
+    ...(hasDynamicStyleObject ? { hasDynamicStyleObject, dynamicStyleObjectExpr } : {}),
+  };
 }
 
 /**

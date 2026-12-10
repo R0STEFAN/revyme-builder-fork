@@ -3,7 +3,7 @@
 // When the active file contains <Navbar />, reads components/Navbar.tsx
 // from ProjectFS and flattens its nodes into the canvas tree with boundary markers.
 
-import { parseJSXToNodes, extractStyleCSS, type CanvasNode } from './parser';
+import { parseJSXToNodes, extractStyleCSS, type CanvasNode, type ParseJSXOptions } from './parser';
 import { CDN_HOST_BARE } from '@/shared/hosts';
 import { isTruthy } from '@/code/values/value-eval';
 import { extractImports, resolveImportPath } from '../components/import-resolver';
@@ -125,6 +125,7 @@ export function parseProjectFile(
   // `mqvars` ternary) against these instead of the param defaults, so the canvas shows a template's
   // per-page colors WYSIWYG (the runtime `__tp` reassignment is invisible to the static parser).
   propOverrides?: Record<string, string>,
+  options?: ParseJSXOptions,
 ): Map<string, CanvasNode> {
   const code = codeOverride ?? fs.readFile(filePath);
   if (!code) return new Map();
@@ -132,7 +133,7 @@ export function parseProjectFile(
   const t0 = performance.now();
 
   // Parse the main file
-  const nodes = parseJSXToNodes(code, propOverrides);
+  const nodes = parseJSXToNodes(code, propOverrides, options);
 
   // Extract imports from the code
   const imports = extractImports(code);
