@@ -143,7 +143,7 @@ describe('sandbox-code-host visual inspector mode', () => {
     expect((vps[0] as HTMLElement).style.height).toBe('auto');
 
     const canvasStyles = root.querySelector('[data-canvas-styles]') as HTMLStyleElement;
-    expect(canvasStyles?.textContent).toContain(':not(:has([data-cc-interact="true"]))');
+    expect(canvasStyles?.textContent).toContain('*:not([data-cc-interact="true"] *)');
 
     mountCodeComponentInspector(root, GALLERY, {}, 1200, 'select', 0);
     await new Promise((r) => setTimeout(r, 20));

@@ -1093,7 +1093,7 @@ export function renderNodes(
     // overlay visible on a fresh page load. The overlay-edit-mode show rule
     // (`[data-id="x"][data-overlay-node]`, injected by Canvas.tsx) out-specifies
     // this base rule, so the edited overlay still appears.
-    const canvasOverrides = `[data-content-root]:not([data-state-preview-active]):not(:has([data-cc-interact="true"])) * { animation: none !important; transition: none !important; }\n`
+    const canvasOverrides = `[data-content-root]:not([data-state-preview-active]) *:not([data-cc-interact="true"] *) { animation: none !important; transition: none !important; }\n`
       + `[data-overlay-node] { display: none !important; }\n`
       + TICKER_CANVAS_CSS;
     // Component-instance carried CSS (raw) — the master's <style> block, flattened away during
