@@ -64,6 +64,53 @@ describe('sandbox-code-host visual inspector mode', () => {
     expect(root.querySelectorAll('[data-cc-id="card"]').length).toBe(1);
   });
 
+  it('paints one static frame in select mode (useStaticCanvas=true) and goes live in interact without remounting state', async () => {
+    const STATIC_GATED = `
+import React, { useState } from 'react';
+import { useStaticCanvas } from '@revyme/runtime';
+export default function StaticGated() {
+  const isStatic = useStaticCanvas();
+  const [count, setCount] = useState(0);
+  return (
+    <section data-id="sg-root">
+      <div data-id="sg-marker" data-static={String(isStatic)}>{count}</div>
+      <button data-id="sg-btn" onClick={() => setCount((c) => c + 1)}>+</button>
+    </section>
+  );
+}
+`;
+    const root = document.createElement('div');
+    root.setAttribute('data-content-root', '');
+    const vp = document.createElement('div');
+    vp.setAttribute('data-viewport', 'desktop');
+    root.appendChild(vp);
+    document.body.appendChild(root);
+
+    // Select mode: static canvas — rAF loops gated on useStaticCanvas() must NOT run,
+    // otherwise the canvas jumps every frame while editing styles.
+    mountCodeComponentInspector(root, STATIC_GATED, {}, 1200, 'select', 0);
+    await new Promise((r) => setTimeout(r, 20));
+    const marker = () => root.querySelector('[data-cc-id="sg-marker"]') as HTMLElement;
+    expect(marker().getAttribute('data-static')).toBe('true');
+
+    // Bump state, then toggle to interact via the bridge setter.
+    (root.querySelector('[data-cc-id="sg-btn"]') as HTMLButtonElement).click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(marker().textContent).toBe('1');
+
+    setCodeComponentInteractMode('interact');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(marker().getAttribute('data-static')).toBe('false');
+    // React state survives the mode flip (no remount/recompile).
+    expect(marker().textContent).toBe('1');
+
+    // …and back to select freezes again, still without losing state.
+    setCodeComponentInteractMode('select');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(marker().getAttribute('data-static')).toBe('true');
+    expect(marker().textContent).toBe('1');
+  });
+
   it('applies 60fps live styles across all .map() clones via [data-cc-id] style tag and clears cleanly', async () => {
     const root = document.createElement('div');
     root.setAttribute('data-content-root', '');

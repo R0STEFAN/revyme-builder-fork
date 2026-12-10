@@ -544,7 +544,7 @@ function resolveRelativeComponentPath(spec: string, baseDir: string): string | n
 function compileSiblingModule(
   siblingCode: string,
   siblingPath: string,
-  opts: { previewMode?: boolean; extraModules?: Record<string, any> } | undefined,
+  opts: { previewMode?: boolean; staticCanvas?: boolean | (() => boolean); extraModules?: Record<string, any> } | undefined,
   visited: Set<string>,
 ): Record<string, any> {
   if (visited.has(siblingPath)) return {};
@@ -607,15 +607,19 @@ function compileSiblingModule(
 }
 
 function createModuleRequire(
-  opts: { previewMode?: boolean; extraModules?: Record<string, any> } | undefined,
+  opts: { previewMode?: boolean; staticCanvas?: boolean | (() => boolean); extraModules?: Record<string, any> } | undefined,
   baseDir: string,
   visited: Set<string>,
 ) {
   const useIsCanvasRendererOverride = opts?.previewMode ? () => false : useIsCanvasRenderer;
+  const staticCanvasOpt = opts?.staticCanvas;
+  const staticCanvasOverride: () => boolean = typeof staticCanvasOpt === 'function'
+    ? staticCanvasOpt
+    : () => staticCanvasOpt ?? false;
   const previewOverrides: Record<string, any> = opts?.previewMode ? {
     '@/lib/useIsCanvasRenderer': { default: useIsCanvasRendererOverride, useIsCanvasRenderer: useIsCanvasRendererOverride },
     'lib/useIsCanvasRenderer': { default: useIsCanvasRendererOverride, useIsCanvasRenderer: useIsCanvasRendererOverride },
-    '@revyme/runtime': { ...revymeRuntime, useStaticCanvas: () => false },
+    '@revyme/runtime': { ...revymeRuntime, useStaticCanvas: staticCanvasOverride },
   } : {};
   const extraModules = opts?.extraModules || {};
 
@@ -703,7 +707,7 @@ export function instrumentCodeForVisualInspect(code: string): string {
 export function compileCodeComponent(
   code: string,
   componentName: string = 'Component',
-  opts?: { previewMode?: boolean; inspectMode?: boolean; extraModules?: Record<string, any>; skipCache?: boolean },
+  opts?: { previewMode?: boolean; inspectMode?: boolean; staticCanvas?: boolean | (() => boolean); extraModules?: Record<string, any>; skipCache?: boolean },
 ): React.ComponentType<any> | null {
   // Upgrade legacy VECTOR SET files so an instance SCALES its vector with the box
   // (older files left the inner <svg> at a fixed px size → the vector didn't grow

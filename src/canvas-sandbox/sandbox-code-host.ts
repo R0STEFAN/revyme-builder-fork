@@ -886,6 +886,18 @@ interface InspectorState {
 let _inspectorState: InspectorState | null = null;
 const _liveStyleRules = new Map<string, Record<string, string>>();
 
+/**
+ * Live-ness of the inspector mount, read by the compiled component's
+ * `useStaticCanvas()` at render time. The inspector compiles with
+ * `previewMode: true` so JSX handlers/hooks stay live in BOTH modes, but in
+ * Select mode the component must paint ONE static frame — otherwise rAF
+ * loops (e.g. a panorama marquee) re-render the subtree every frame and the
+ * canvas visibly jumps while the user is trying to edit styles. Interact
+ * mode flips this to live without recompiling or remounting React state.
+ */
+let _inspectorLive = false;
+const inspectorStaticCanvas = (): boolean => !_inspectorLive;
+
 function escapeCssAttrValue(value: string): string {
   if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
     return CSS.escape(value);
@@ -1019,6 +1031,7 @@ export function mountCodeComponentInspector(
   remountNonce = 0,
   activeCloneIndex = 0,
 ): void {
+  _inspectorLive = interactionMode === 'interact';
   const vpEl = contentRoot.querySelector('[data-viewport="desktop"]') as HTMLElement | null;
   if (!vpEl) {
     trace.warn('sandbox-code-host:inspector-missing-viewport', {});
@@ -1055,13 +1068,28 @@ export function mountCodeComponentInspector(
     _inspectorState.code === code &&
     _inspectorState.remountNonce === remountNonce
   ) {
+    const modeChanged = _inspectorState.interactionMode !== interactionMode;
+    const cloneChanged = _inspectorState.activeCloneIndex !== activeCloneIndex;
     _inspectorState.interactionMode = interactionMode;
     if (
       _inspectorState.propsHash === propsHash &&
       _inspectorState.vpWidth === vpWidth
     ) {
-      if (_inspectorState.activeCloneIndex !== activeCloneIndex) {
+      if (cloneChanged) {
         _inspectorState.activeCloneIndex = activeCloneIndex;
+      }
+      if (modeChanged) {
+        // Select <-> Interact flips `useStaticCanvas()` live-ness (see
+        // _inspectorLive). Re-render in place — same root/component/props, so
+        // React state survives — so effects gated on that hook re-run.
+        _inspectorState.root.render(makeInner(_inspectorState.Component, _inspectorState.props, vpWidth, true));
+        const current = _inspectorState;
+        if (current.fallbackTimer !== null) clearTimeout(current.fallbackTimer);
+        current.fallbackTimer = setTimeout(() => {
+          current.fallbackTimer = null;
+          if (!current.disposed) syncInspectorDomIds(current.mountEl, current.activeCloneIndex);
+        }, 0);
+      } else if (cloneChanged) {
         syncInspectorDomIds(mountEl, activeCloneIndex);
       }
       return;
@@ -1094,6 +1122,9 @@ export function mountCodeComponentInspector(
   const Component = compileCodeComponent(code, 'InspectorComponent', {
     inspectMode: true,
     previewMode: true,
+    // Static frame in Select mode, live in Interact — read at render time so
+    // toggling modes flips rAF-gated components without a recompile/remount.
+    staticCanvas: inspectorStaticCanvas,
   });
   if (!Component) {
     trace.error('sandbox-code-host:inspector-compile-null', {});
@@ -1175,6 +1206,7 @@ export function mountCodeComponentInspector(
 }
 
 export function unmountCodeComponentInspector(): void {
+  _inspectorLive = false;
   if (_inspectorState) {
     disposeInspectorState(_inspectorState);
     _inspectorState = null;
@@ -1195,8 +1227,22 @@ export function setCodeComponentInteractMode(mode: 'select' | 'interact'): void 
       vpEl.removeAttribute('data-cc-interact');
     }
   }
-  if (_inspectorState) {
+  _inspectorLive = mode === 'interact';
+  if (_inspectorState && _inspectorState.interactionMode !== mode) {
     _inspectorState.interactionMode = mode;
+    // Flip `useStaticCanvas()` live-ness in place (same root/component/props,
+    // React state preserved) so rAF loops start/stop with the toggle.
+    const state = _inspectorState;
+    try {
+      state.root.render(makeInner(state.Component, state.props, state.vpWidth, true));
+      if (state.fallbackTimer !== null) clearTimeout(state.fallbackTimer);
+      state.fallbackTimer = setTimeout(() => {
+        state.fallbackTimer = null;
+        if (!state.disposed) syncInspectorDomIds(state.mountEl, state.activeCloneIndex);
+      }, 0);
+    } catch {
+      /* re-render is best-effort; the [data-cc-interact] attr above is the contract */
+    }
   }
   trace.action('sandbox-code-host:inspector-interact-mode', { mode });
 }
