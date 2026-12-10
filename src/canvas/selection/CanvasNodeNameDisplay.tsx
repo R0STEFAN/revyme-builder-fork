@@ -30,6 +30,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { nodesAtom, selectedIdsAtom, canvasInteractingAtom, isComponentFileAtom } from '@/code/stores/store';
+import { isVisualCodeComponentModeAtom } from '@/code/stores/code-component-inspect-store';
 import { leftPanelAtom } from '@/code/stores/left-panel-store';
 import { useLiveNode, useLiveNodesMap } from '@/code/stores/node-family';
 import { contextMenuAtom } from '@/code/stores/context-menu-store';
@@ -168,6 +169,93 @@ export function labelStripGeometry(rect: { left: number; top: number; width: num
  *  than imported so the test states the relationship explicitly. */
 export const RESIZE_BAND_REACH = 4;
 
+/**
+ * Pure root-selection filter for floating canvas labels. In visual code
+ * component mode, helper sub-components, early returns, or sibling fragment
+ * children can all carry `parentId === null`; at most ONE primary root gets the
+ * top-level component label so `Default` never duplicates mid-component.
+ */
+export function selectLabeledNodeEntries(opts: {
+  nodes: ReadonlyMap<string, {
+    parentId?: string | null;
+    isCanvasNode?: boolean;
+    attrs?: Record<string, string>;
+    isOverlay?: boolean;
+    codeEditCaps?: { structuralContext?: string };
+  }>;
+  isComponentFile: boolean;
+  isTemplate: boolean;
+  isVisualCodeComponentMode: boolean;
+  vpId: string;
+  visibleViewports: ReadonlyArray<{ id: string }>;
+  getNodeRect?: (id: string, vpId: string) => { left: number; right: number; top: number; bottom: number } | null;
+  viewportBounds?: { width: number; height: number };
+}): Array<{ id: string; vpId: string }> {
+  const {
+    nodes,
+    isComponentFile,
+    isTemplate,
+    isVisualCodeComponentMode,
+    vpId,
+    visibleViewports,
+    getNodeRect,
+    viewportBounds,
+  } = opts;
+  const out: Array<{ id: string; vpId: string }> = [];
+  const seen = new Set<string>();
+  const isInCullWindow = (id: string, targetVpId: string): boolean => {
+    if (!getNodeRect || !viewportBounds) return true;
+    const r = getNodeRect(id, targetVpId);
+    if (!r) return true;
+    return !(
+      r.right < -200 ||
+      r.left > viewportBounds.width + 200 ||
+      r.bottom < -200 ||
+      r.top > viewportBounds.height + 200
+    );
+  };
+  const push = (id: string, targetVpId: string): void => {
+    const key = `${targetVpId}:${id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (!isInCullWindow(id, targetVpId)) return;
+    out.push({ id, vpId: targetVpId });
+  };
+
+  const codeRootCandidates: string[] = [];
+  for (const [id, node] of nodes) {
+    if (node.isOverlay) continue;
+    if (node.attrs?.['data-overlay']) continue;
+    if (node.isCanvasNode) {
+      push(id, vpId);
+      continue;
+    }
+    if (isComponentFile && !isTemplate && !node.parentId && !node.isCanvasNode) {
+      if (node.codeEditCaps?.structuralContext === 'helper-component') continue;
+      if (isVisualCodeComponentMode) {
+        codeRootCandidates.push(id);
+        continue;
+      }
+      if (visibleViewports.length > 0) {
+        for (const vp of visibleViewports) push(id, vp.id);
+      } else {
+        push(id, vpId);
+      }
+      continue;
+    }
+  }
+
+  if (codeRootCandidates.length > 0) {
+    // Prefer the first candidate with a mounted DOM rect so an unmounted early-return
+    // branch does not steal the single top-level label from the rendered component root.
+    const mountedRoot = getNodeRect
+      ? codeRootCandidates.find((id) => getNodeRect(id, vpId) !== null)
+      : undefined;
+    push(mountedRoot ?? codeRootCandidates[0], vpId);
+  }
+  return out;
+}
+
 // ─── Per-node label component ─────────────────────────────────────────────
 
 interface LabelProps {
@@ -192,6 +280,7 @@ function NameDisplay({ nodeId, vpId }: LabelProps) {
   const setContextMenu = useSetAtom(contextMenuAtom);
   const setLeftPanel = useSetAtom(leftPanelAtom);
   const isComponentFile = useAtomValue(isComponentFileAtom);
+  const isVisualCodeComponentMode = useAtomValue(isVisualCodeComponentModeAtom);
   // When a variant root label is clicked, switch the interacting
   // viewport to that variant — otherwise clicking variant-1's "Frame"
   // label leaves the user editing the default variant's styles.
@@ -298,7 +387,11 @@ function NameDisplay({ nodeId, vpId }: LabelProps) {
   // only sets it on the wrapper tag itself. Same fix the labeled
   // list above uses.
   const isComponentInstance = !!node.isComponentInstance;
-  const isVariantRoot = isComponentFile && !node.parentId && !node.isCanvasNode;
+  const isVariantRoot =
+    isComponentFile &&
+    !node.parentId &&
+    !node.isCanvasNode &&
+    node.codeEditCaps?.structuralContext !== 'helper-component';
   // INSIDE A COMPONENT MASTER, EVERY name label is purple — not just the
   // variant root. The whole of component-editing chrome (control labels,
   // selection, the layers tree, the modals) uses `--accent-secondary` to say
@@ -358,6 +451,10 @@ function NameDisplay({ nodeId, vpId }: LabelProps) {
   const commitRename = (newName: string) => {
     const trimmed = newName.trim();
     if (!trimmed || trimmed === displayName) {
+      setIsEditing(false);
+      return;
+    }
+    if (isVisualCodeComponentMode) {
       setIsEditing(false);
       return;
     }
@@ -447,6 +544,7 @@ function NameDisplay({ nodeId, vpId }: LabelProps) {
       onDoubleClick={(e) => {
         e.preventDefault();
         e.stopPropagation();
+        if (isVisualCodeComponentMode) return;
         if (!isEditing) {
           setEditingName(displayName);
           setIsEditing(true);
@@ -455,13 +553,10 @@ function NameDisplay({ nodeId, vpId }: LabelProps) {
       onMouseUp={(e) => { if (e.button !== 0) e.stopPropagation(); }}
       onMouseDown={(e) => {
         if (isEditing) return;
-        // Non-left button (right-click for the context menu): DON'T bubble to the
-        // canvas mouse controller — its handleMouseDown/Up would clear the
-        // selection, deselecting the node right before the menu opens. Selection
-        // is handled in onContextMenu below.
         if (e.button !== 0) { e.stopPropagation(); return; }
         e.preventDefault();
         e.stopPropagation();
+        if (isVisualCodeComponentMode) return;
 
         // 5px threshold drag detection — same pattern the old builder
         // used. Below threshold, treat as a click (selection only).
@@ -542,6 +637,7 @@ export default function CanvasNodeNameDisplay() {
   const nodes = useLiveNodesMap();
   const isInteracting = useAtomValue(canvasInteractingAtom);
   const isComponentFile = useAtomValue(isComponentFileAtom);
+  const isVisualCodeComponentMode = useAtomValue(isVisualCodeComponentModeAtom);
   // Templates (`LayoutClient.tsx`) are "component-like", so their root would
   // otherwise get a variant-root name+play label — but a template has no
   // variants and its root is just the page wrapper, so the label is noise.
@@ -615,64 +711,22 @@ export default function CanvasNodeNameDisplay() {
   // Output shape: `{ id, vpId }` so the same variant-root id can be
   // emitted once per variant viewport. For plain canvas-level nodes
   // there's only one viewport that matters (the interacting one).
-  const labeled = useMemo(() => {
-    const out: { id: string; vpId: string }[] = [];
-    // Dedup `(vpId, nodeId)` pairs — a node that satisfies multiple
-    // emission branches (e.g. a canvas-rooted component instance is
-    // BOTH a canvas node AND has componentFile) would otherwise get
-    // labeled twice and the user sees overlapping name + play
-    // button labels at the same position.
-    const seen = new Set<string>();
-    const push = (id: string, vpId: string): void => {
-      const key = `${vpId}:${id}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      // OFFSCREEN CULL: rect caches now REPLAY culled/offscreen nodes (they
-      // used to be simply absent), so without this gate EVERY canvas root on
-      // a big page mounts a label component with its own RAF poll — dozens
-      // of per-frame polls + React updates for labels nobody can see, plus
-      // an unmount/remount storm around every drag. ±200px margin keeps
-      // near-edge labels mounted; `cameraKey` in the deps re-runs the filter
-      // on pan/zoom. A missing rect keeps the label (the per-label component
-      // gates on it anyway — same as before).
-      const r = findNodeRect(id, vpId);
-      if (r && (r.right < -200 || r.left > window.innerWidth + 200 || r.bottom < -200 || r.top > window.innerHeight + 200)) return;
-      out.push({ id, vpId });
-    };
-    for (const [id, node] of nodes) {
-      if ((node as any).isOverlay) continue;
-      // Overlay extracted to the canvas (its trigger was dragged out): it's
-      // rendered/positioned by the overlay pipeline and only visible in overlay
-      // mode — a floating "div" name label over it is just noise. Skip it.
-      if (node.attrs?.['data-overlay']) continue;
-      if (node.isCanvasNode) {
-        push(id, vpId);
-        continue;
-      }
-      if (isComponentFile && !isTemplate && !node.parentId && !node.isCanvasNode) {
-        // Variant root: emit once per variant viewport so the name
-        // label is visible on every variant card simultaneously.
-        // Fall back to the interacting vpId when the visible-viewport
-        // list is empty (defensive — shouldn't happen on a master).
-        if (visibleViewports.length > 0) {
-          for (const vp of visibleViewports) push(id, vp.id);
-        } else {
-          push(id, vpId);
-        }
-        continue;
-      }
-      // No other label emission. Rule: a node only gets a floating
-      // name label when it has NO parent (canvas-level floaters and
-      // variant roots, handled above). Component instances sitting
-      // INSIDE a viewport — even at the top of the page tree —
-      // visually have a parent (the viewport / page root) and must
-      // stay quiet: the standard play affordance only applies
-      // to canvas-rooted instances, which are already covered by
-      // the `isCanvasNode` branch above. Nested instances obviously
-      // also stay unlabelled.
-    }
-    return out;
-  }, [nodes, isComponentFile, isTemplate, vpId, visibleViewports, cameraKey]);
+  const labeled = useMemo(
+    () =>
+      selectLabeledNodeEntries({
+        nodes,
+        isComponentFile,
+        isTemplate,
+        isVisualCodeComponentMode,
+        vpId,
+        visibleViewports,
+        getNodeRect: findNodeRect,
+        viewportBounds: typeof window !== 'undefined'
+          ? { width: window.innerWidth, height: window.innerHeight }
+          : undefined,
+      }),
+    [nodes, isComponentFile, isTemplate, isVisualCodeComponentMode, vpId, visibleViewports, cameraKey],
+  );
 
   // Defensive HMR-cleanup pass — remove any label divs in the document
   // whose key isn't in the current `labeled` set. Vite's hot reload

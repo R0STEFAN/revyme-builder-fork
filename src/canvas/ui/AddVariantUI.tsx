@@ -16,6 +16,7 @@ import { useState, useCallback, useEffect, useMemo } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { createPortal } from 'react-dom';
 import { selectedNodeAtom, selectedIdsAtom, codeAtom, canvasInteractingAtom, getNodesSnapshot } from '@/code/stores/store';
+import { isVisualCodeComponentModeAtom } from '@/code/stores/code-component-inspect-store';
 import { useNode } from '@/code/stores/node-family';
 import { activeFilePathAtom, isComponentFilePath } from '@/code/project/active-file-store';
 import { projectFS, projectVersionAtom } from '@/code/project/project-fs';
@@ -29,6 +30,20 @@ import { AddEntryCard, useAddEntryPlacement, whenNodeRectReady } from '@/canvas/
 import { screenPointToCanvas } from '@/canvas/drag/helpers/coords';
 import { PlusBadgeIcon } from '@/shared/icons';
 import { trace } from '@/shared/debug-trace';
+
+/** Code components manage state via React logic/@controls rather than variantConfig. */
+export function canShowAddVariantAffordance(opts: {
+  isComponentFile: boolean;
+  isTopLevel: boolean;
+  selectedId: string | null;
+  isVisualCodeComponentMode: boolean;
+  code: string;
+}): boolean {
+  if (!opts.isComponentFile || !opts.isTopLevel || !opts.selectedId) return false;
+  if (opts.isVisualCodeComponentMode) return false;
+  if (/\/\*\*?\s*@controls\s*\{/.test(opts.code)) return false;
+  return true;
+}
 
 /** Small portal/fixed dropdown menu shared by Variant and Hover/Pressed cards. */
 function AddDropdownMenu({
@@ -109,6 +124,7 @@ export default function AddVariantUI() {
   const vpId = useAtomValue(interactingViewportIdAtom);
   const code = useAtomValue(codeAtom);
   const isInteracting = useAtomValue(canvasInteractingAtom);
+  const isVisualCodeComponentMode = useAtomValue(isVisualCodeComponentModeAtom);
 
   // Component master files store variants in `variantConfig`, NOT in a
   // `@canvas` block. viewportsConfigAtom only reads `@canvas` and falls
@@ -154,8 +170,14 @@ export default function AddVariantUI() {
 
   const isComponentFile = isComponentFilePath(activeFilePath);
   const selectedNode = useNode(selectedId) ?? null;
-  const isTopLevel = selectedNode && !selectedNode.parentId && !selectedNode.isCanvasNode;
-  const shouldShow = isComponentFile && isTopLevel && !!selectedId;
+  const isTopLevel = !!(selectedNode && !selectedNode.parentId && !selectedNode.isCanvasNode);
+  const shouldShow = canShowAddVariantAffordance({
+    isComponentFile,
+    isTopLevel,
+    selectedId,
+    isVisualCodeComponentMode,
+    code,
+  });
 
   // Position polling — scan past sibling variant blocks on each axis so
   // the buttons never sit ON TOP of another variant viewport. Right scan

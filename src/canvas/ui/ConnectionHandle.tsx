@@ -7,6 +7,7 @@ import { useState, useCallback, useMemo } from 'react';
 import { useAtomValue } from 'jotai';
 import { createPortal } from 'react-dom';
 import { selectedNodeAtom, nodesAtom, canvasInteractingAtom, codeAtom } from '@/code/stores/store';
+import { isVisualCodeComponentModeAtom } from '@/code/stores/code-component-inspect-store';
 import { activeFilePathAtom, isComponentFilePath } from '@/code/project/active-file-store';
 import { interactingViewportIdAtom } from '@/code/stores/viewport-store';
 import { findNodeRect, getNodeHitsAtPoint, patchNodeStyles, getContentRoot, getViewportPrefix } from '@/canvas/node-ops';
@@ -18,6 +19,24 @@ import { projectFS } from '@/code/project/project-fs';
 import { parseComponentControlsMeta } from '@/code/components/controls-parser';
 import { COMPONENT_COLOR } from '@/shared/constants';
 import { trace } from '@/shared/debug-trace';
+
+/** Disable variant connection handles on code components (no variantConfig state machine). */
+export function canShowVariantConnectionHandle(opts: {
+  isComponent: boolean;
+  isOnVariantElement: boolean;
+  selectedId: string | null;
+  isInteracting: boolean;
+  isOnInteractionState: boolean;
+  hasSlotControls: boolean;
+  isVisualCodeComponentMode: boolean;
+  code: string;
+}): boolean {
+  if (!opts.isComponent || !opts.isOnVariantElement || !opts.selectedId) return false;
+  if (opts.isInteracting || opts.isOnInteractionState || opts.hasSlotControls) return false;
+  if (opts.isVisualCodeComponentMode) return false;
+  if (/\/\*\*?\s*@controls\s*\{/.test(opts.code)) return false;
+  return true;
+}
 
 const HANDLE_SIZE = 24;
 // COMPONENT_COLOR (mirrors --accent-secondary) is read live at render time —
@@ -49,6 +68,7 @@ export default function ConnectionHandle({ onConnectionCreated }: Props) {
   const [targetVariantId, setTargetVariantId] = useState<string | null>(null);
 
   const isInteracting = useAtomValue(canvasInteractingAtom);
+  const isVisualCodeComponentMode = useAtomValue(isVisualCodeComponentModeAtom);
   const code = useAtomValue(codeAtom);
 
   const isComponent = isComponentFilePath(activeFile);
@@ -119,7 +139,16 @@ export default function ConnectionHandle({ onConnectionCreated }: Props) {
     return Object.values(meta.controls).some(c => c.type === 'slot');
   }, [selectedNode]);
 
-  const shouldShow = isComponent && isOnVariantElement && !!selectedId && !isInteracting && !isOnInteractionState && !hasSlotControls;
+  const shouldShow = canShowVariantConnectionHandle({
+    isComponent,
+    isOnVariantElement,
+    selectedId,
+    isInteracting,
+    isOnInteractionState,
+    hasSlotControls,
+    isVisualCodeComponentMode,
+    code,
+  });
 
   // Track handle position (right edge midpoint of selected variant)
   const handlePos = usePolledValue<{ x: number; y: number }>(
