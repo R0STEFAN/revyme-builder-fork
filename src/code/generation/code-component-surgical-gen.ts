@@ -4,6 +4,9 @@ import {
   findIndexedCodeElement,
 } from '@/code/components/code-component-element-ids';
 import { generateNodeId } from '@/shared/id-utils';
+import { toKebab } from '@/shared/css-utils';
+import { findMediaBlockRanges } from '@/code/parsing/css-rules-parser';
+import { createPageStyleBlockInCode } from './class-style-gen';
 import { trace } from '@/shared/debug-trace';
 
 export interface SurgicalStyleOptions {
@@ -457,5 +460,193 @@ export function updateCodeComponentStyleSurgical(
     resolvedNodeId: el.id,
     mintedDataId: false,
     skippedDynamicKeys,
+  };
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function parseKebabDeclarations(body: string): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const decl of body.split(';')) {
+    const colon = decl.indexOf(':');
+    if (colon <= 0) continue;
+    const prop = decl.slice(0, colon).trim().toLowerCase();
+    const val = decl.slice(colon + 1).trim();
+    if (prop && val) map.set(prop, val);
+  }
+  return map;
+}
+
+function formatDataIdRule(nodeId: string, props: Map<string, string>, indent = '  '): string {
+  const decls = Array.from(props.entries())
+    .map(([k, v]) => `${k}: ${v}`)
+    .join('; ');
+  return `${indent}[data-id="${nodeId}"] { ${decls}; }`;
+}
+
+function cleanupEmptyMediaAtWidth(css: string, maxWidth: number): string {
+  const blocks = findMediaBlockRanges(css);
+  for (const block of blocks) {
+    if (block.maxWidth !== maxWidth) continue;
+    if (css.slice(block.openBrace + 1, block.closeBrace).trim().length === 0) {
+      let s = block.start;
+      let e = block.closeBrace + 1;
+      while (s > 0 && (css[s - 1] === ' ' || css[s - 1] === '\t')) s--;
+      while (s > 0 && (css[s - 1] === '\r' || css[s - 1] === '\n')) s--;
+      while (e < css.length && (css[e] === ' ' || css[e] === '\t')) e++;
+      while (e < css.length && (css[e] === '\r' || css[e] === '\n')) e++;
+      const left = css.slice(0, s).replace(/\s+$/, '');
+      const right = css.slice(e).replace(/^\s+/, '');
+      if (!left && !right) return '';
+      if (!left) return `${right}\n`;
+      if (!right) return `${left}\n`;
+      return `${left}\n\n${right}`;
+    }
+  }
+  return css;
+}
+
+function spliceBreakpointRuleInCss(
+  css: string,
+  nodeId: string,
+  maxWidth: number,
+  styles: Record<string, string>,
+): string {
+  const mediaBlocks = findMediaBlockRanges(css);
+  const targetMedia = mediaBlocks.find((b) => b.maxWidth === maxWidth);
+  const selectorRe = new RegExp(`\\[data-id="${escapeRegExp(nodeId)}"\\]\\s*\\{([^}]*)\\}`, 'g');
+
+  const applyProps = (props: Map<string, string>) => {
+    for (const [rawKey, rawVal] of Object.entries(styles)) {
+      const kebab = rawKey.startsWith('--') ? rawKey : toKebab(rawKey);
+      if (rawVal === '' || rawVal == null) {
+        props.delete(kebab);
+      } else {
+        const val = /\s!important\s*$/i.test(rawVal) ? rawVal : `${rawVal} !important`;
+        props.set(kebab, val);
+      }
+    }
+  };
+
+  if (targetMedia) {
+    const body = css.slice(targetMedia.openBrace + 1, targetMedia.closeBrace);
+    let foundMatch: RegExpExecArray | null = null;
+    let m: RegExpExecArray | null;
+    while ((m = selectorRe.exec(body)) !== null) {
+      const before = body.slice(Math.max(0, m.index - 80), m.index);
+      if (/:lang\([^)]*\)\s*(?:\[data-variant="[^"]*"\]\s*)?$/.test(before)) continue;
+      foundMatch = m;
+      break;
+    }
+
+    if (foundMatch) {
+      const props = parseKebabDeclarations(foundMatch[1]);
+      applyProps(props);
+      const absStart = targetMedia.openBrace + 1 + foundMatch.index;
+      const absEnd = absStart + foundMatch[0].length;
+      if (props.size === 0) {
+        let s = absStart;
+        while (s > targetMedia.openBrace + 1 && (css[s - 1] === ' ' || css[s - 1] === '\t')) s--;
+        if (s > targetMedia.openBrace + 1 && css[s - 1] === '\n') s--;
+        const nextCss = css.slice(0, s) + css.slice(absEnd);
+        return cleanupEmptyMediaAtWidth(nextCss, maxWidth);
+      }
+      const indent = getLineIndentAt(css, absStart) || '  ';
+      const formatted = formatDataIdRule(nodeId, props, '');
+      void indent;
+      return css.slice(0, absStart) + formatted + css.slice(absEnd);
+    }
+
+    const props = new Map<string, string>();
+    applyProps(props);
+    if (props.size === 0) return css;
+    const mediaIndent = getLineIndentAt(css, targetMedia.start);
+    const innerIndent = `${mediaIndent}  `;
+    const rule = formatDataIdRule(nodeId, props, innerIndent);
+    const beforeClose = css.slice(0, targetMedia.closeBrace).replace(/[ \t]+$/, '');
+    const needsNewline = beforeClose.length > 0 && !beforeClose.endsWith('\n');
+    return `${beforeClose}${needsNewline ? '\n' : ''}${rule}\n${mediaIndent}${css.slice(targetMedia.closeBrace)}`;
+  }
+
+  const props = new Map<string, string>();
+  applyProps(props);
+  if (props.size === 0) return css;
+
+  const blockText = `@media (max-width: ${maxWidth}px) {\n${formatDataIdRule(nodeId, props, '  ')}\n}`;
+  const narrower = mediaBlocks.find((b) => b.maxWidth < maxWidth);
+  if (narrower) {
+    const before = css.slice(0, narrower.start).replace(/\s+$/, '');
+    const after = css.slice(narrower.start).replace(/^\s+/, '');
+    return `${before ? `${before}\n\n` : ''}${blockText}\n\n${after}`;
+  }
+  const base = css.trim().length > 0 ? `${css.replace(/\s+$/, '')}\n\n` : '';
+  return `${base}${blockText}\n`;
+}
+
+/**
+ * Surgically insert, update, or delete `@media (max-width: Npx)` `[data-id="..."]` overrides
+ * inside a Code Component's `<style>` block without disturbing unrelated CSS, classes, or keyframes.
+ */
+export function updateCodeComponentBreakpointStyleSurgical(
+  code: string,
+  nodeId: string,
+  maxWidth: number,
+  styles: Record<string, string>,
+): SurgicalMutationResult {
+  trace.fn('code-component-surgical-gen:updateBreakpointStyle', { nodeId, maxWidth, keys: Object.keys(styles) });
+
+  const hasNonEmpty = Object.values(styles).some((v) => v !== '' && v != null);
+  const styleBlockRegex = /(<style\b[^>]*>\s*\{[`'])([\s\S]*?)([`']\}\s*<\/style>)/s;
+  const ast = parseJSX(code);
+  const el = ast ? findIndexedCodeElement(ast, nodeId) : null;
+  if (!el) {
+    return { code, resolvedNodeId: nodeId, mintedDataId: false, skippedDynamicKeys: [] };
+  }
+
+  // Deletion-only when node has no explicit data-id or no <style> block yet → safe no-op
+  if (!hasNonEmpty && (!el.hasExplicitDataId || !styleBlockRegex.test(code))) {
+    return { code, resolvedNodeId: el.id, mintedDataId: false, skippedDynamicKeys: [] };
+  }
+
+  const ensured = ensureNodeDataIdSurgical(code, nodeId);
+  const workingCode = ensured.code;
+  const resolvedId = ensured.resolvedNodeId;
+  const blockMatch = styleBlockRegex.exec(workingCode);
+
+  if (blockMatch) {
+    const [fullMatch, prefix, existingCSS, suffix] = blockMatch;
+    const nextCSS = spliceBreakpointRuleInCss(existingCSS, resolvedId, maxWidth, styles);
+    if (nextCSS === existingCSS) {
+      return { code, resolvedNodeId: el.id, mintedDataId: false, skippedDynamicKeys: [] };
+    }
+    const updatedCode =
+      workingCode.slice(0, blockMatch.index!) +
+      prefix +
+      nextCSS +
+      suffix +
+      workingCode.slice(blockMatch.index! + fullMatch.length);
+    return {
+      code: updatedCode,
+      resolvedNodeId: resolvedId,
+      mintedDataId: ensured.mintedDataId,
+      skippedDynamicKeys: [],
+    };
+  }
+
+  const nextCSS = spliceBreakpointRuleInCss('', resolvedId, maxWidth, styles);
+  if (!nextCSS.trim()) {
+    return { code, resolvedNodeId: el.id, mintedDataId: false, skippedDynamicKeys: [] };
+  }
+  const inserted = createPageStyleBlockInCode(workingCode, nextCSS);
+  if (inserted === workingCode) {
+    return { code, resolvedNodeId: el.id, mintedDataId: false, skippedDynamicKeys: [] };
+  }
+  return {
+    code: inserted,
+    resolvedNodeId: resolvedId,
+    mintedDataId: ensured.mintedDataId,
+    skippedDynamicKeys: [],
   };
 }

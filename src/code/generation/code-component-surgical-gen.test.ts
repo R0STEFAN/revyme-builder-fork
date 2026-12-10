@@ -134,4 +134,43 @@ describe('code-component-surgical-gen', () => {
     expect(next).toContain('.card {');
     expect(next).toContain('padding: 20px;');
   });
+
+  it('updateCodeComponentBreakpointStyleSurgical inserts, updates, and clears @media [data-id] rules while preserving keyframes and classes', async () => {
+    const { updateCodeComponentBreakpointStyleSurgical } = await import('./code-component-surgical-gen');
+    const comp = `export default function CardGrid() {
+  return (
+    <section>
+      <style>{\`
+        @keyframes fadeUp { from { opacity: 0; } to { opacity: 1; } }
+        .card-pill { border-radius: 999px; }
+      \`}</style>
+      <div style={{ padding: '24px' }}>Card</div>
+    </section>
+  );
+}
+`;
+    const added = updateCodeComponentBreakpointStyleSurgical(comp, '__cc_1', 680, {
+      padding: '12px',
+      fontSize: '14px',
+    });
+    expect(added.mintedDataId).toBe(true);
+    expect(added.code).toContain(`data-id="${added.resolvedNodeId}"`);
+    expect(added.code).toContain('@keyframes fadeUp');
+    expect(added.code).toContain('.card-pill { border-radius: 999px; }');
+    expect(added.code).toContain(`@media (max-width: 680px) {\n  [data-id="${added.resolvedNodeId}"] { padding: 12px !important; font-size: 14px !important; }\n}`);
+
+    const updated = updateCodeComponentBreakpointStyleSurgical(added.code, added.resolvedNodeId, 680, {
+      padding: '8px',
+      fontSize: '',
+    });
+    expect(updated.mintedDataId).toBe(false);
+    expect(updated.code).toContain(`[data-id="${added.resolvedNodeId}"] { padding: 8px !important; }`);
+    expect(updated.code).not.toContain('font-size:');
+
+    const cleared = updateCodeComponentBreakpointStyleSurgical(updated.code, added.resolvedNodeId, 680, {
+      padding: '',
+    });
+    expect(cleared.code).not.toContain('@media (max-width: 680px)');
+    expect(cleared.code).toContain('@keyframes fadeUp');
+  });
 });

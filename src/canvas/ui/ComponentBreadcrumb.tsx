@@ -7,8 +7,14 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { nextFrames } from '@/shared/dom-utils';
 import { createPortal } from 'react-dom';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
-import { activeFilePathAtom, componentBreadcrumbAtom, healBreadcrumbTrail, getFileDisplayName, isMasterFilePath, isComponentLikeFilePath, isTemplateFilePath, getRouteGroup, getHomePageFilePath, getSlugPageParentFile, syncUrlToPage } from '@/code/project/active-file-store';
-import { selectedIdsAtom } from '@/code/stores/store';
+import { activeFilePathAtom, activeCodeAtom, componentBreadcrumbAtom, healBreadcrumbTrail, getFileDisplayName, isMasterFilePath, isComponentLikeFilePath, isTemplateFilePath, getRouteGroup, getHomePageFilePath, getSlugPageParentFile, syncUrlToPage } from '@/code/project/active-file-store';
+import { selectedIdsAtom, nodesAtom } from '@/code/stores/store';
+import { cssRulesIndexAtom } from '@/code/stores/css-rules-store';
+import {
+  detectCodeComponentBreakpoints,
+  isStandardCodeComponentPresetWidth,
+  type CodeComponentBreakpoint,
+} from '@/code/components/code-component-breakpoints';
 import {
   isVisualCodeComponentModeAtom,
   codeComponentInspectContextAtom,
@@ -59,9 +65,12 @@ export default function ComponentBreadcrumb() {
   const [variablesOpen, setVariablesOpen] = useState(false);
   const isVisualCodeComponentMode = useAtomValue(isVisualCodeComponentModeAtom);
   const [inspectContext, setInspectContext] = useAtom(codeComponentInspectContextAtom);
+  const activeCode = useAtomValue(activeCodeAtom);
+  const cssRulesIndex = useAtomValue(cssRulesIndexAtom);
+  const nodes = useAtomValue(nodesAtom);
   const setComponentEditorFile = useSetAtom(componentEditorFileAtom);
   const initialInstanceWidthRef = useRef<{ filePath: string; width: number } | null>(null);
-  const [widthPreset, setWidthPreset] = useState<'instance' | '1280' | '810' | '390'>('instance');
+  const [widthPreset, setWidthPreset] = useState<string>('instance');
 
   if (!inspectContext) {
     initialInstanceWidthRef.current = null;
@@ -79,6 +88,24 @@ export default function ComponentBreadcrumb() {
   useEffect(() => {
     setWidthPreset('instance');
   }, [inspectFilePath]);
+
+  const detectedBreakpoints = useMemo<CodeComponentBreakpoint[]>(() => {
+    if (!isVisualCodeComponentMode || !activeCode) return [];
+    return detectCodeComponentBreakpoints(activeCode, cssRulesIndex, {
+      filePath: activeFile,
+      nodes,
+    });
+  }, [isVisualCodeComponentMode, activeCode, cssRulesIndex, activeFile, nodes]);
+
+  const extraBreakpoints = useMemo(
+    () =>
+      detectedBreakpoints.filter(
+        (bp) => bp.queryType !== 'max-width' || !isStandardCodeComponentPresetWidth(bp.width),
+      ),
+    [detectedBreakpoints],
+  );
+  const detectedAt810 = detectedBreakpoints.some((b) => b.queryType === 'max-width' && b.width === 810);
+  const detectedAt390 = detectedBreakpoints.some((b) => b.queryType === 'max-width' && b.width === 390);
   // Overlay-edit mode: this top bar (the only top chrome on a component master,
   // which has no per-viewport headers) becomes the standard "Editing Overlay"
   // + Exit affordance, REPLACING the breadcrumb so it isn't hidden behind it.
@@ -419,22 +446,77 @@ export default function ComponentBreadcrumb() {
                 data-testid="visual-code-width-select"
                 value={widthPreset}
                 onChange={(e) => {
-                  const preset = e.target.value as 'instance' | '1280' | '810' | '390';
+                  const preset = e.target.value;
                   const instanceWidth = initialInstanceWidthRef.current?.width ?? inspectContext.artboardWidth;
-                  const nextWidth = preset === 'instance' ? instanceWidth : Number(preset);
+                  let nextWidth = instanceWidth;
+                  let nextBp: number | null = null;
+                  if (preset === 'instance') {
+                    nextWidth = instanceWidth;
+                    nextBp = null;
+                  } else if (preset === '1280') {
+                    nextWidth = 1280;
+                    nextBp = null;
+                  } else if (preset === '810' || preset === '390') {
+                    nextWidth = Number(preset);
+                    nextBp = nextWidth;
+                  } else if (preset.startsWith('bp:')) {
+                    const parsed = Number(preset.slice(3));
+                    if (Number.isFinite(parsed) && parsed > 0) {
+                      nextWidth = parsed;
+                      nextBp = parsed;
+                    }
+                  } else if (preset.startsWith('bp-min:')) {
+                    const parsed = Number(preset.slice(7));
+                    if (Number.isFinite(parsed) && parsed > 0) {
+                      nextWidth = parsed;
+                      nextBp = null;
+                    }
+                  }
                   setWidthPreset(preset);
-                  trace.action('breadcrumb:code-component-width', { preset, width: nextWidth });
-                  setInspectContext((prev) => (prev ? { ...prev, artboardWidth: nextWidth } : prev));
+                  trace.action('breadcrumb:code-component-width', {
+                    preset,
+                    width: nextWidth,
+                    activeBreakpointWidth: nextBp,
+                  });
+                  setInspectContext((prev) =>
+                    prev
+                      ? { ...prev, artboardWidth: nextWidth, activeBreakpointWidth: nextBp }
+                      : prev,
+                  );
                 }}
                 className="h-[30px] px-2 text-xs font-medium bg-[var(--grid-line)] text-[var(--text-primary)] border border-[var(--control-border)] hover:border-[var(--border-focus)] cut-corners cut-border [--cut-border-color:var(--control-border)] outline-none cursor-pointer"
               >
                 <option value="instance">
                   Instance ({initialInstanceWidthRef.current?.width ?? inspectContext.artboardWidth}px)
                 </option>
+                {extraBreakpoints.map((bp) => {
+                  const isMin = bp.queryType === 'min-width';
+                  const optVal = isMin ? `bp-min:${bp.width}` : `bp:${bp.width}`;
+                  const hint = bp.selectors.length > 0
+                    ? bp.selectors[0]
+                    : bp.source === 'globals-class'
+                      ? 'globals.css'
+                      : '<style>';
+                  return (
+                    <option key={optVal} value={optVal}>
+                      {isMin ? `≥ ${bp.width}px (preview · ${hint})` : `≤ ${bp.width}px (${hint})`}
+                    </option>
+                  );
+                })}
                 <option value="1280">Desktop 1280</option>
-                <option value="810">Tablet 810</option>
-                <option value="390">Mobile 390</option>
+                <option value="810">{detectedAt810 ? 'Tablet 810 (detected)' : 'Tablet 810'}</option>
+                <option value="390">{detectedAt390 ? 'Mobile 390 (detected)' : 'Mobile 390'}</option>
               </select>
+
+              {inspectContext.activeBreakpointWidth ? (
+                <span
+                  data-testid="visual-code-bp-scope"
+                  title="Style edits apply to @media (max-width) overrides for this breakpoint"
+                  className="px-2 h-[24px] flex items-center text-[11px] font-medium text-[var(--accent-text)] bg-[var(--accent-subtle,rgba(99,102,241,0.12))] border border-[var(--accent-border,var(--control-border))] cut-corners whitespace-nowrap select-none"
+                >
+                  @media ≤{inspectContext.activeBreakpointWidth}px
+                </span>
+              ) : null}
 
               <button
                 type="button"

@@ -274,8 +274,8 @@ export function removeClassRuleInCode(
   return next;
 }
 
-/** Insert a `<style>{`...`}</style>` block inside the root `data-id` element of a page TSX file. */
-function createPageStyleBlockInCode(code: string, css: string): string {
+/** Insert a `<style>{`...`}</style>` block inside the root `data-id` element of a page or component TSX file. */
+export function createPageStyleBlockInCode(code: string, css: string): string {
   const retIdx = code.search(/\breturn\s*[(<]/);
   const idIdx = code.indexOf('data-id="', retIdx === -1 ? 0 : retIdx);
   if (idIdx !== -1) {

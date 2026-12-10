@@ -415,4 +415,114 @@ export default function Gallery({ title = 'Works' }) {
       newFieldId: 'bg',
     });
   });
+
+  it('auto-targets responsive CSS class rules and routes inline breakpoint overrides when activeBreakpointWidth is set', async () => {
+    const actual = await vi.importActual<typeof import('./ControlProvider')>('./ControlProvider');
+    const { cssRulesVersionAtom } = await import('@/code/stores/css-rules-store');
+    const store = getDefaultStore();
+
+    const codeCompSource = `/** @controls { "title": { "type": "text", "default": "Works" } } */
+import React from 'react';
+export default function InteractiveArchive() {
+  return (
+    <section data-id="root" style={{ padding: '48px' }}>
+      <div className="archive-lightbox-card">Modal</div>
+    </section>
+  );
+}
+`;
+    const globalsCss = `
+.archive-lightbox-card { grid-template-columns: 1fr 1fr; }
+@media (max-width: 680px) {
+  .archive-lightbox-card { grid-template-columns: 1fr; }
+}
+`;
+    const bridgeStub: Partial<CanvasBridge> = {
+      patchCodeComponentLiveStyles: vi.fn(),
+      clearCodeComponentLiveStyles: vi.fn(),
+      patchStyles: vi.fn(),
+      setAttribute: vi.fn(),
+      setLiveSelectorCSS: vi.fn(),
+    };
+    setActiveBridge(bridgeStub as CanvasBridge);
+
+    vi.spyOn(projectFS, 'listFiles').mockImplementation(() => ['app/globals.css', 'components/InteractiveArchive.tsx']);
+    vi.spyOn(projectFS, 'readFile').mockImplementation((path: string) => {
+      if (path === 'components/InteractiveArchive.tsx') return codeCompSource;
+      if (path === 'app/globals.css') return globalsCss;
+      return '';
+    });
+
+    store.set(activeFilePathAtom as unknown as WritableAtom<string, [string], unknown>, 'components/InteractiveArchive.tsx');
+    store.set(codeComponentInspectContextAtom, {
+      filePath: 'components/InteractiveArchive.tsx',
+      editability: {
+        level: 2,
+        reason: 'ok',
+        editableElementCount: 2,
+        hasCssClasses: true,
+        hasCmsBindings: false,
+        supportsStructuralReorder: true,
+      },
+      previewProps: {},
+      artboardWidth: 680,
+      activeBreakpointWidth: 680,
+      artboardHeight: 'auto',
+      interactionMode: 'select',
+      activeCloneIndex: 0,
+      remountNonce: 0,
+    });
+    store.set(styleTargetAtom, { kind: 'inline' });
+    store.set(projectVersionAtom as unknown as WritableAtom<number, [number], unknown>, 3);
+    store.set(cssRulesVersionAtom as unknown as WritableAtom<number, [number], unknown>, 3);
+    store.set(stableCodeAtom, codeCompSource);
+    store.get(nodesAtom);
+
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <Provider store={store}>
+        <actual.ControlProvider>{children}</actual.ControlProvider>
+      </Provider>
+    );
+
+    const { result } = renderHook(() => actual.useControl(), { wrapper });
+
+    // Selecting inline root node at bp 680 routes updateStyle to updateContainerStyle(680)
+    act(() => {
+      store.set(selectedIdsAtom, ['root']);
+    });
+    vi.mocked(queueMutation).mockClear();
+    act(() => {
+      result.current.updateStyle('padding', '16px');
+    });
+    expect(queueMutation).toHaveBeenCalledWith({
+      type: 'updateContainerStyle',
+      nodeId: 'root',
+      maxWidth: 680,
+      styles: { padding: '16px' },
+    });
+
+    // Selecting node with .archive-lightbox-card auto-targets that class and edits @media (max-width: 680px)
+    act(() => {
+      store.set(selectedIdsAtom, ['__cc_1']);
+    });
+    expect(result.current.styleTarget).toEqual({
+      kind: 'class',
+      classes: ['archive-lightbox-card'],
+      filePath: 'app/globals.css',
+    });
+    expect(result.current.styles.gridTemplateColumns).toBe('1fr');
+    expect(result.current.hasOverride('gridTemplateColumns')).toBe(true);
+
+    vi.mocked(queueMutation).mockClear();
+    act(() => {
+      result.current.updateStyle('gap', '12px');
+    });
+    expect(queueMutation).toHaveBeenCalledWith({
+      type: 'updateClassRule',
+      filePath: 'app/globals.css',
+      selector: '.archive-lightbox-card',
+      vpWidth: 680,
+      styles: { gap: '12px' },
+    });
+  });
 });

@@ -17,6 +17,8 @@ export interface CodeComponentInspectContext {
   remountNonce: number;
   /** Optional propName -> cmsSlug map inferred from the clicked page instance */
   propCmsMap?: Record<string, string>;
+  /** When set in Visual Code Component Mode, panel edits target `@media (max-width: Npx)` instead of base styles. */
+  activeBreakpointWidth?: number | null;
 }
 
 /** Active Visual Code Component inspection session, or null when inactive. */
@@ -48,6 +50,12 @@ export const codeComponentInteractionModeAtom: WritableAtom<
     set(codeComponentInspectContextAtom, { ...ctx, interactionMode: mode });
   },
 );
+
+export const codeComponentActiveBreakpointAtom: Atom<number | null> = atom((get) => {
+  if (!get(isVisualCodeComponentModeAtom)) return null;
+  const w = get(codeComponentInspectContextAtom)?.activeBreakpointWidth;
+  return typeof w === 'number' && Number.isFinite(w) && w > 0 ? w : null;
+});
 
 /** Map of element ID -> clone bounding rects for repeated `.map()` elements in inspect mode. */
 export const codeComponentLinkedCloneRectsAtom: PrimitiveAtom<Map<string, DOMRect[]>> =

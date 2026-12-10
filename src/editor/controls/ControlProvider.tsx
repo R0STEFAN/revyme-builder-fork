@@ -53,7 +53,10 @@ import { toKebab } from '@/shared/css-utils';
 import { getCanvasBridge } from '@/canvas/canvas-bridge';
 import { detectValueSource, BORDER_LONGHANDS, type ValueSource } from '@/code/features/variable-ops';
 import { isComponentFileAtom } from '@/code/stores/store';
-import { isVisualCodeComponentModeAtom } from '@/code/stores/code-component-inspect-store';
+import {
+  isVisualCodeComponentModeAtom,
+  codeComponentActiveBreakpointAtom,
+} from '@/code/stores/code-component-inspect-store';
 import type { CmsRebindTarget } from '@/code/generation/code-component-cms-rebind';
 import { activeFilePathAtom } from '@/code/project/active-file-store';
 import { isIconSetFilePath } from '@/code/project/file-path-kind';
@@ -215,11 +218,11 @@ export function ControlProvider({ children }: { children: ReactNode }) {
   const selectedId = useAtomValue(selectedNodeAtom);
   const selectedIds = useAtomValue(selectedIdsAtom);
   const vpId = useAtomValue(interactingViewportIdAtom);
-  const isReplica = useAtomValue(isReplicaViewportAtom);
-  const vpWidth = useAtomValue(interactingViewportWidthAtom);
+  const isReplicaRaw = useAtomValue(isReplicaViewportAtom);
+  const vpWidthRaw = useAtomValue(interactingViewportWidthAtom);
   // Per-breakpoint VALUE ranges are judged at the width the tile is DRAWN at (a start-model
   // breakpoint's start); `vpWidth` stays the KEY its overrides are stored under.
-  const drawnWidth = useAtomValue(interactingViewportRenderWidthAtom);
+  const drawnWidthRaw = useAtomValue(interactingViewportRenderWidthAtom);
   const overrides = useAtomValue(containerOverridesAtom);
   // Component master variants: parallel to `isReplica`/`overrides` for
   // pages but sourced from `motionVariants[variantName]` instead of
@@ -244,6 +247,10 @@ export function ControlProvider({ children }: { children: ReactNode }) {
 
   const isComponentFile = useAtomValue(isComponentFileAtom);
   const isVisualCodeComponentMode = useAtomValue(isVisualCodeComponentModeAtom);
+  const codeComponentBpWidth = useAtomValue(codeComponentActiveBreakpointAtom);
+  const isReplica = isVisualCodeComponentMode ? (codeComponentBpWidth != null && codeComponentBpWidth > 0) : isReplicaRaw;
+  const vpWidth = isVisualCodeComponentMode && codeComponentBpWidth != null ? codeComponentBpWidth : vpWidthRaw;
+  const drawnWidth = isVisualCodeComponentMode && codeComponentBpWidth != null ? codeComponentBpWidth : drawnWidthRaw;
   const isIconSetFile = isIconSetFilePath(useAtomValue(activeFilePathAtom) ?? '');
   const pageVariables = useAtomValue(pageVariablesAtom);
 
@@ -407,37 +414,84 @@ export function ControlProvider({ children }: { children: ReactNode }) {
     return result;
   }, [baseStyles, isDefaultLocale, selectedId, localeOverrides, isReplica, vpWidth, drawnWidth, overrides, isComponentVariantViewport, activeComponentVariant, isComponentFile, node]);
 
-  // Reset pseudo on node?.id change; keep class target if all classes still exist on node.classList, else fall back to inline.
+  const findMatchingBpClassTarget = useCallback(
+    (bpWidth: number): StyleTarget | null => {
+      if (!isVisualCodeComponentMode || !node) return null;
+      const nodeClasses = new Set([...(node.classList ?? []), ...(node.detectedDynamicClasses ?? [])]);
+      const hasDataIdOverride = selectedId ? overrides.get(selectedId)?.has(bpWidth) : false;
+      if (nodeClasses.size === 0 || hasDataIdOverride) return null;
+      const matched =
+        cssRulesIndex.find(
+          (r) =>
+            !r.pseudo &&
+            !r.descendant &&
+            r.mediaMaxWidth === bpWidth &&
+            r.baseClasses.length > 0 &&
+            r.baseClasses.every((c) => nodeClasses.has(c)),
+        ) ??
+        cssRulesIndex.find(
+          (r) =>
+            !r.pseudo &&
+            !r.descendant &&
+            r.mediaMaxWidth !== undefined &&
+            bpWidth <= r.mediaMaxWidth &&
+            r.baseClasses.length > 0 &&
+            r.baseClasses.every((c) => nodeClasses.has(c)),
+        );
+      return matched
+        ? { kind: 'class', classes: matched.baseClasses, filePath: matched.filePath }
+        : null;
+    },
+    [isVisualCodeComponentMode, node, selectedId, overrides, cssRulesIndex],
+  );
+
+  // Reset pseudo on node?.id change; keep class target if all classes still exist on node.classList, else fall back to inline (or auto-focus responsive class at active breakpoint).
   const prevNodeIdRef = useRef<string | null>(selectedId);
   useEffect(() => {
     if (prevNodeIdRef.current === selectedId) return;
     prevNodeIdRef.current = selectedId;
     clearLiveSelectorCSS();
     setStyleTargetRaw((prev) => {
+      if (prev.kind === 'class') {
+        const nextClassList = node?.classList;
+        const nextDynamicClasses = node?.detectedDynamicClasses;
+        if (
+          node &&
+          (nextClassList || nextDynamicClasses) &&
+          prev.classes.length > 0 &&
+          prev.classes.every((c) => Boolean(nextClassList?.includes(c) || nextDynamicClasses?.includes(c)))
+        ) {
+          if (prev.pseudo === undefined) return prev;
+          return {
+            kind: 'class',
+            classes: prev.classes,
+            filePath: prev.filePath,
+            ...(prev.descendant ? { descendant: prev.descendant } : {}),
+            ...(prev.langScoped ? { langScoped: prev.langScoped } : {}),
+          };
+        }
+      }
+      if (codeComponentBpWidth != null) {
+        const autoClass = findMatchingBpClassTarget(codeComponentBpWidth);
+        if (autoClass) return autoClass;
+      }
       if (prev.kind === 'inline') {
         return prev.pseudo !== undefined ? DEFAULT_STYLE_TARGET : prev;
       }
-      const nextClassList = node?.classList;
-      const nextDynamicClasses = node?.detectedDynamicClasses;
-      if (
-        node &&
-        (nextClassList || nextDynamicClasses) &&
-        prev.classes.length > 0 &&
-        prev.classes.every((c) => Boolean(nextClassList?.includes(c) || nextDynamicClasses?.includes(c)))
-      ) {
-        if (prev.pseudo === undefined) return prev;
-        const nextTarget: StyleTarget = {
-          kind: 'class',
-          classes: prev.classes,
-          filePath: prev.filePath,
-          ...(prev.descendant ? { descendant: prev.descendant } : {}),
-          ...(prev.langScoped ? { langScoped: prev.langScoped } : {}),
-        };
-        return nextTarget;
-      }
       return DEFAULT_STYLE_TARGET;
     });
-  }, [selectedId, node, setStyleTargetRaw]);
+  }, [selectedId, node, setStyleTargetRaw, codeComponentBpWidth, findMatchingBpClassTarget]);
+
+  // When toggling into a component breakpoint while a class-styled node is already selected,
+  // auto-focus a matching @media class target unless node already carries inline [data-id] overrides.
+  const prevCodeBpRef = useRef<number | null>(codeComponentBpWidth);
+  useEffect(() => {
+    if (prevCodeBpRef.current === codeComponentBpWidth) return;
+    prevCodeBpRef.current = codeComponentBpWidth;
+    if (codeComponentBpWidth == null || styleTarget.kind !== 'inline') return;
+    const autoClass = findMatchingBpClassTarget(codeComponentBpWidth);
+    if (autoClass) setStyleTargetRaw(autoClass);
+  }, [codeComponentBpWidth, styleTarget.kind, findMatchingBpClassTarget, setStyleTargetRaw]);
 
   const baseClassSelector = useMemo(
     () => (styleTarget.kind === 'class'
@@ -773,7 +827,19 @@ export function ControlProvider({ children }: { children: ReactNode }) {
         }
         if (Object.keys(cssStyles).length === 0) return;
       }
+      clearLiveSelectorCSS();
       getCanvasBridge().clearCodeComponentLiveStyles?.();
+      if (isReplica && vpWidth > 0) {
+        trace.action('control:update-code-component-breakpoint-style', {
+          nodeIds: selectedIds,
+          maxWidth: vpWidth,
+          styles: cssStyles,
+        });
+        for (const id of selectedIds) {
+          queueMutation({ type: 'updateContainerStyle', nodeId: id, maxWidth: vpWidth, styles: cssStyles });
+        }
+        return;
+      }
     }
 
     const contentEl = getContentRoot();
@@ -832,6 +898,12 @@ export function ControlProvider({ children }: { children: ReactNode }) {
       ? getViewportPrefix(activeComponentVariant)
       : undefined;
     trace.action('control:clear-inline-override', { nodeIds: selectedIds, property, clearMap });
+    if (isVisualCodeComponentMode && isReplica && vpWidth > 0) {
+      for (const id of selectedIds) {
+        queueMutation({ type: 'updateContainerStyle', nodeId: id, maxWidth: vpWidth, styles: clearMap });
+      }
+      return;
+    }
     if (contentEl && !isReplica) {
       for (const id of selectedIds) {
         updateNodeStyles({ id, styles: clearMap, contentEl, viewportPrefix: vpPrefix });
@@ -841,7 +913,7 @@ export function ControlProvider({ children }: { children: ReactNode }) {
     for (const id of selectedIds) {
       queueMutation({ type: 'updateStyles', nodeId: id, styles: clearMap });
     }
-  }, [selectedIds, node, isComponentVariantViewport, activeComponentVariant, isReplica]);
+  }, [selectedIds, node, isComponentVariantViewport, activeComponentVariant, isReplica, isVisualCodeComponentMode, vpWidth]);
 
   // DOM-only live patch — bypasses the mutation queue + code generator
   // entirely. Used by sliders during continuous input so the canvas
@@ -882,6 +954,18 @@ export function ControlProvider({ children }: { children: ReactNode }) {
 
     if (isVisualCodeComponentMode && styleTarget.kind === 'inline') {
       if (node?.dynamicStyleKeys && key in node.dynamicStyleKeys) return;
+      if (isReplica && vpWidth > 0) {
+        if (value === '') {
+          clearLiveSelectorCSS();
+          return;
+        }
+        const kebabKey = key.startsWith('--') ? key : toKebab(key);
+        const rules = selectedIds
+          .map((id) => `[data-cc-id="${id.replace(/"/g, '\\"')}"] { ${kebabKey}: ${value} !important; }`)
+          .join(' ');
+        setLiveSelectorCSS(`@scope ([data-content-root]) { @container (max-width: ${vpWidth}px) { ${rules} } }`);
+        return;
+      }
       for (const id of selectedIds) {
         bridge.patchCodeComponentLiveStyles?.(id, liveStyles);
       }

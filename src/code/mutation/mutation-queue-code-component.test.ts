@@ -162,16 +162,24 @@ describe('mutation-queue Code Component surgical routing & guards', () => {
       nodeId: '__cc_2',
       html: '<span>Replaced</span>',
     });
-    queueMutation({
-      type: 'updateContainerStyle',
-      nodeId: '__cc_0',
-      maxWidth: 768,
-      styles: { padding: '8px' },
-    });
     flushNow();
 
     expect(getCurrentCode()).toBe(baseline);
     expect(lastFlushedCode).toBe(baseline);
+  });
+
+  it('routes updateContainerStyle to updateCodeComponentBreakpointStyleSurgical with lazy data-id', () => {
+    queueMutation({
+      type: 'updateContainerStyle',
+      nodeId: '__cc_0',
+      maxWidth: 680,
+      styles: { padding: '12px' },
+    });
+    flushNow();
+
+    expect(lastFlushedCode).toContain('data-id="');
+    expect(lastFlushedCode).toContain('@media (max-width: 680px)');
+    expect(lastFlushedCode).toContain('padding: 12px !important;');
   });
 
   it('switchActiveFile skips healMissingInstanceDataIds on Code Components', () => {

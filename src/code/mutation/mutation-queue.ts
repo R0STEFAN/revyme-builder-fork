@@ -20,7 +20,11 @@ import { liftTickers, restoreTickers, setTickerInCode, type TickerConfig } from 
 import { SCROLL_TARGET_EXPR } from '@/shared/scroll-target';
 import { getAllCachedNodes, getNodeFromCache, canvasInteractingAtom, setPreferCacheSnapshot, selectedIdsAtom } from '@/code/stores/store';
 import { isCodeComponentSource } from '../oracle/checks/shared';
-import { updateCodeComponentStyleSurgical, ensureNodeDataIdSurgical } from '../generation/code-component-surgical-gen';
+import {
+  updateCodeComponentStyleSurgical,
+  updateCodeComponentBreakpointStyleSurgical,
+  ensureNodeDataIdSurgical,
+} from '../generation/code-component-surgical-gen';
 import { reorderCodeComponentNodeSurgical } from '../generation/code-component-reorder-surgical';
 import { rebindCodeComponentCmsFieldSurgical, type CmsRebindTarget } from '../generation/code-component-cms-rebind';
 import { parseJSX, findAttribute } from '../parsing/ast-utils';
@@ -2801,8 +2805,16 @@ function applyMutationCore(code: string, mutation: Mutation): string {
 
       case 'updateContainerStyle':
         if (isCodeComp) {
-          trace.action('mutation-queue:code-component-unsupported', { type: mutation.type });
-          return code;
+          const res = updateCodeComponentBreakpointStyleSurgical(
+            code,
+            mutation.nodeId,
+            mutation.maxWidth,
+            mutation.styles,
+          );
+          if (res.mintedDataId) {
+            queueMintedCodeComponentSelection(mutation.nodeId, res.resolvedNodeId);
+          }
+          return res.code;
         }
         return updateContainerQueryStyle(code, mutation.nodeId, mutation.maxWidth, mutation.styles);
 
