@@ -97,3 +97,15 @@ export function querySelectorIdsSync() { return []; }
 
 export function patchCanvasRender() {}
 export async function findNodeRectLiveMetaAsync(_nodeId: string, _vpId: string): Promise<{ rect: DOMRect | null; culled: boolean }> { return { rect: null, culled: false }; }
+export function mountCodeComponentInspector(
+  _code: string,
+  _props: Record<string, any>,
+  _vpWidth: number,
+  _interactionMode: 'select' | 'interact',
+  _remountNonce?: number,
+  _activeCloneIndex?: number,
+): void {}
+export function unmountCodeComponentInspector(): void {}
+export function setCodeComponentInteractMode(_mode: 'select' | 'interact'): void {}
+export function patchCodeComponentLiveStyles(_ccId: string, _styles: Record<string, string>): void {}
+export function clearCodeComponentLiveStyles(): void {}

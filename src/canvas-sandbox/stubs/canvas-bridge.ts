@@ -21,6 +21,12 @@ const noopBridge = {
   getIframeDocument: () => null,
   loadFontInIframe: () => {},
   setRuntimeContext: () => {},
+  mountCodeComponentInspector: () => {},
+  unmountCodeComponentInspector: () => {},
+  setCodeComponentInteractMode: () => {},
+  patchCodeComponentLiveStyles: () => {},
+  clearCodeComponentLiveStyles: () => {},
+  onCodeComponentLinkedClones: null,
 };
 
 export function getCanvasBridge() { return noopBridge; }

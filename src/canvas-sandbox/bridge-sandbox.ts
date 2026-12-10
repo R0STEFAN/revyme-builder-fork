@@ -31,6 +31,11 @@ import {
   unmountCodeComponent as unmountCodeComponentImpl,
   updateCodeComponentProps as updateCodeComponentPropsImpl,
   refreshMountedCodeComponents as refreshMountedCodeComponentsImpl,
+  mountCodeComponentInspector as mountCodeComponentInspectorImpl,
+  unmountCodeComponentInspector as unmountCodeComponentInspectorImpl,
+  setCodeComponentInteractMode as setCodeComponentInteractModeImpl,
+  patchCodeComponentLiveStyles as patchCodeComponentLiveStylesImpl,
+  clearCodeComponentLiveStyles as clearCodeComponentLiveStylesImpl,
 } from './sandbox-code-host';
 import { setCanvasRuntimeContext } from '@/canvas/code-component-runtime';
 import { setSandboxDndTransform, setSandboxDndHovered, setSandboxDndInteracting, isSandboxDndInteracting } from './sandbox-dnd-host';
@@ -367,6 +372,7 @@ const api: SandboxApi = {
         input.distrustPatchKeys,
         input.cmsCollections,
         input.listDatasets || input.cmsCollections?.listData,
+        input.codeComponentInspect,
       );
       trace.action('canvas-sandbox:render-done', { children: contentRoot.children.length });
       // Re-cull SYNCHRONOUSLY before measuring: at high zoom this drops the
@@ -555,6 +561,42 @@ const api: SandboxApi = {
   setRuntimeContext(ctx: RuntimeContextInput): void {
     setCanvasRuntimeContext(ctx);
     refreshMountedCodeComponentsImpl();
+  },
+
+  mountCodeComponentInspector(
+    code: string,
+    props: Record<string, any>,
+    vpWidth: number,
+    interactionMode: 'select' | 'interact',
+    remountNonce?: number,
+    activeCloneIndex?: number,
+  ): void {
+    if (!contentRoot) return;
+    mountCodeComponentInspectorImpl(
+      contentRoot,
+      code,
+      props,
+      vpWidth,
+      interactionMode,
+      remountNonce,
+      activeCloneIndex,
+    );
+  },
+
+  unmountCodeComponentInspector(): void {
+    unmountCodeComponentInspectorImpl();
+  },
+
+  setCodeComponentInteractMode(mode: 'select' | 'interact'): void {
+    setCodeComponentInteractModeImpl(mode);
+  },
+
+  patchCodeComponentLiveStyles(ccId: string, styles: Record<string, string>): void {
+    patchCodeComponentLiveStylesImpl(ccId, styles);
+  },
+
+  clearCodeComponentLiveStyles(): void {
+    clearCodeComponentLiveStylesImpl();
   },
 
   // ─── Text editing — sandbox/text-shape-hosts.ts ────────────────────────

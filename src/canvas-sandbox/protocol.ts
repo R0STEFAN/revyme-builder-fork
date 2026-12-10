@@ -144,6 +144,8 @@ export type SandboxEvent =
   | { type: 'textEditCancelled' }
   // Inline [data-prop] text edit inside a mounted Code Component
   | { type: 'codeComponentPropEdit'; nodeId: string; propPath: string; value: string }
+  // Linked .map() sibling clone bounding rects for dashed selection outlines in Visual Code Component Mode
+  | { type: 'codeComponentLinkedClones'; clones: Array<[string, DOMRectInit[]]> }
   // ─── Shape editing (SvgPathEditor lives inside sandbox) ──────────────
   // No commit event — commitShapeEdit is an awaitable Comlink RPC that
   // returns the final state synchronously. Event-based commit raced

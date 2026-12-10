@@ -151,6 +151,21 @@ export interface CanvasBridge {
    *  component sources into the sandbox iframe for Code Components. */
   setRuntimeContext?(ctx: RuntimeContextInput): void;
 
+  /** Visual Code Component Mode: mount/update live React inspector inside [data-viewport="desktop"]. */
+  mountCodeComponentInspector?(
+    code: string,
+    props: Record<string, any>,
+    vpWidth: number,
+    interactionMode: 'select' | 'interact',
+    remountNonce?: number,
+    activeCloneIndex?: number,
+  ): void;
+  unmountCodeComponentInspector?(): void;
+  setCodeComponentInteractMode?(mode: 'select' | 'interact'): void;
+  patchCodeComponentLiveStyles?(ccId: string, styles: Record<string, string>): void;
+  clearCodeComponentLiveStyles?(): void;
+  onCodeComponentLinkedClones?: ((clones: Map<string, DOMRect[]>) => void) | null;
+
   /** Remove a CSS rule from the canvas style element by selector. */
   removeCSS(selector: string): void;
 
@@ -218,6 +233,12 @@ class NullBridge implements CanvasBridge {
   getIframeDocument(): Document | null { return null; }
   loadFontInIframe(): void {}
   setRuntimeContext(): void {}
+  mountCodeComponentInspector(): void {}
+  unmountCodeComponentInspector(): void {}
+  setCodeComponentInteractMode(): void {}
+  patchCodeComponentLiveStyles(): void {}
+  clearCodeComponentLiveStyles(): void {}
+  onCodeComponentLinkedClones: ((clones: Map<string, DOMRect[]>) => void) | null = null;
 }
 
 // ─── Singleton ─────────────────────────────────────────────────────────────

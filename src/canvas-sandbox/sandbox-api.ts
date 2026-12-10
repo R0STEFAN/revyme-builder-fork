@@ -119,6 +119,8 @@ export interface RenderInput {
   listDatasets?: Record<string, any[]>;
   /** Live test route parameters for dynamic routes preview (e.g. { category: 'men', place: 'noga' }). */
   previewRouteParams?: Record<string, string>;
+  /** Visual Code Component Mode: render only the [data-viewport="desktop"] shell + scoped CSS. */
+  codeComponentInspect?: boolean;
 }
 
 export interface RuntimeContextInput {
@@ -408,6 +410,18 @@ export interface SandboxApi {
    *  component sources into the sandbox iframe so compiled code components
    *  resolve useTranslations(), useLocale(), @/cms/*.json, and ./* imports. */
   setRuntimeContext(ctx: RuntimeContextInput): void | Promise<void>;
+  mountCodeComponentInspector(
+    code: string,
+    props: Record<string, any>,
+    vpWidth: number,
+    interactionMode: 'select' | 'interact',
+    remountNonce?: number,
+    activeCloneIndex?: number,
+  ): void | Promise<void>;
+  unmountCodeComponentInspector(): void | Promise<void>;
+  setCodeComponentInteractMode(mode: 'select' | 'interact'): void | Promise<void>;
+  patchCodeComponentLiveStyles(ccId: string, styles: Record<string, string>): void | Promise<void>;
+  clearCodeComponentLiveStyles(): void | Promise<void>;
 
   // ─── canvas-dnd overlay control ────────────────────────────────────────
   // The sandbox-side canvas-dnd library renders its own hover / selection

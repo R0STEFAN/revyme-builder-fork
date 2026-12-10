@@ -56,6 +56,8 @@ export interface RenderInput {
   listDatasets?: Record<string, any[]>;
   /** Live test route parameters for dynamic routes preview (e.g. { category: 'men', place: 'noga' }). */
   previewRouteParams?: Record<string, string>;
+  /** Visual Code Component Mode: render only the [data-viewport="desktop"] shell + scoped CSS. */
+  codeComponentInspect?: boolean;
 }
 
 /** Shallow ref-equality over record values (same keys, Object.is values). */
@@ -96,6 +98,7 @@ export class CanvasRenderer {
     cmsListData?: Record<string, unknown>;
     listDatasets?: Record<string, unknown>;
     previewRouteParams?: Record<string, string>;
+    codeComponentInspect?: boolean;
   } | null = null;
 
   private isDuplicateForward(input: RenderInput, viewportsJson: string): boolean {
@@ -114,7 +117,8 @@ export class CanvasRenderer {
       shallowRecordEqual(p.cmsData, input.cmsCollections?.data) &&
       shallowRecordEqual(p.cmsListData, input.cmsCollections?.listData) &&
       shallowRecordEqual(p.listDatasets, input.listDatasets) &&
-      shallowRecordEqual(p.previewRouteParams, input.previewRouteParams)
+      shallowRecordEqual(p.previewRouteParams, input.previewRouteParams) &&
+      p.codeComponentInspect === input.codeComponentInspect
     );
   }
 
@@ -133,6 +137,7 @@ export class CanvasRenderer {
       cmsListData: input.cmsCollections?.listData,
       listDatasets: input.listDatasets,
       previewRouteParams: input.previewRouteParams,
+      codeComponentInspect: input.codeComponentInspect,
     };
   }
 
@@ -324,6 +329,7 @@ export class CanvasRenderer {
       opts?.distrustPatchKeys ? true : undefined,
       input.previewRouteParams,
       input.listDatasets || input.cmsCollections?.listData,
+      input.codeComponentInspect,
     );
     this.rememberForward(input, viewportsJson);
     // The owed structural render (if any) just reached the iframe.
@@ -369,6 +375,7 @@ export class CanvasRenderer {
       undefined,
       input.previewRouteParams,
       input.listDatasets || input.cmsCollections?.listData,
+      input.codeComponentInspect,
     );
     // Forced renders bypass the duplicate check but still count as the
     // last forwarded state for subsequent regular renders.

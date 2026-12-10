@@ -875,6 +875,7 @@ export function renderNodes(
   distrustPatchKeys?: boolean,
   cmsCollections?: { data: Record<string, any[]>; schemas: Record<string, any>; listData?: Record<string, any[]> },
   listDatasets?: Record<string, any[]>,
+  codeComponentInspect?: boolean,
 ) {
   _currentInput = {
     cmsCollections,
@@ -1019,7 +1020,7 @@ export function renderNodes(
     // `app/(marketing)/` picks up `app/(marketing)/LayoutClient.tsx` —
     // not the (now-non-existent) bare root LayoutClient.
     // Rewrite selectors: [data-id="X"] → [data-id="layout::X"] to match prefixed IDs.
-    if (!code.includes('LayoutClient') && !code.includes('RootLayout')) {
+    if (!codeComponentInspect && !code.includes('LayoutClient') && !code.includes('RootLayout')) {
       // PREFER the parent-pushed layout CSS (already prefixed): in the sandbox
       // iframe projectFS is a STUB, so the fs walk below reads nothing — the
       // template's @media overrides silently never reached templated-page
@@ -1092,7 +1093,7 @@ export function renderNodes(
     // overlay visible on a fresh page load. The overlay-edit-mode show rule
     // (`[data-id="x"][data-overlay-node]`, injected by Canvas.tsx) out-specifies
     // this base rule, so the edited overlay still appears.
-    const canvasOverrides = `[data-content-root]:not([data-state-preview-active]) * { animation: none !important; transition: none !important; }\n`
+    const canvasOverrides = `[data-content-root]:not([data-state-preview-active]):not(:has([data-cc-interact="true"])) * { animation: none !important; transition: none !important; }\n`
       + `[data-overlay-node] { display: none !important; }\n`
       + TICKER_CANVAS_CSS;
     // Component-instance carried CSS (raw) — the master's <style> block, flattened away during
@@ -1334,6 +1335,57 @@ export function renderNodes(
 
   // ─── Viewports: root IS the viewport frame (no wrapper) ───────────────
   const primaryViewport = viewports.find(v => v.isPrimary) ?? viewports[0];
+
+  if (codeComponentInspect) {
+    const desktopVp = viewports.find(v => v.id === 'desktop') ?? primaryViewport;
+    Array.from(container.children).forEach((child) => {
+      if (!(child instanceof HTMLElement)) return;
+      if (child.tagName === 'STYLE') return;
+      if (child.getAttribute('data-viewport') === 'desktop' && child.hasAttribute('data-cc-inspect-shell')) return;
+      child.remove();
+    });
+
+    if (desktopVp) {
+      let desktopEl = container.querySelector(':scope > [data-viewport="desktop"][data-cc-inspect-shell]') as HTMLElement | null;
+      if (!desktopEl) {
+        desktopEl = document.createElement('div');
+        desktopEl.setAttribute('data-cc-inspect-shell', 'true');
+        desktopEl.setAttribute('data-node-id', '__cc-inspect-shell');
+        container.appendChild(desktopEl);
+      } else {
+        Array.from(desktopEl.children).forEach((child) => {
+          if (!(child instanceof HTMLElement) || !child.hasAttribute('data-cc-inspector-mount')) {
+            child.remove();
+          }
+        });
+      }
+      desktopEl.setAttribute('data-viewport', 'desktop');
+      desktopEl.setAttribute('data-viewport-id', desktopVp.id);
+      desktopEl.setAttribute('data-viewport-width', String(renderWidth(desktopVp)));
+      desktopEl.setAttribute('data-viewport-primary', 'true');
+      desktopEl.style.containerType = 'inline-size';
+      desktopEl.style.position = 'absolute';
+      desktopEl.style.left = `${desktopVp.x}px`;
+      desktopEl.style.top = `${desktopVp.y}px`;
+      if (desktopVp.width > 0) desktopEl.style.width = `${renderWidth(desktopVp)}px`;
+      desktopEl.style.height =
+        typeof desktopVp.height === 'number' && desktopVp.height > 0
+          ? `${desktopVp.height}px`
+          : 'auto';
+    }
+
+    _sigCache = null;
+    resumeDOMObserver();
+    trace.fn('renderNodes', {
+      codeComponentInspect: true,
+      duration: `${(performance.now() - t0).toFixed(1)}ms`,
+      viewportRoots: 0,
+      canvasRoots: 0,
+      totalNodes: nodes.size,
+    });
+    window.dispatchEvent(new Event('revyme:render-complete'));
+    return;
+  }
 
   for (const vp of viewports) {
     const isPrimary = vp.id === primaryViewport.id;

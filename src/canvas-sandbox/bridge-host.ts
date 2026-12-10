@@ -35,6 +35,7 @@ export class PostMessageBridge implements CanvasBridge {
   // Key: "vpPrefix:nodeId", Value: DOMRect (in iframe-space, toParentSpace translates on read)
   rectCache = new Map<string, DOMRect>();
   private containerRectCache: DOMRect | null = null;
+  private linkedClonesRawCache = new Map<string, DOMRect[]>();
 
   /** Render epoch — stamped onto every render(); allRects echoes the epoch it
    *  measured against, and older-epoch emissions are DROPPED (a pre-switch
@@ -109,6 +110,8 @@ export class PostMessageBridge implements CanvasBridge {
   onAnchorInfo: ((info: null | { shapeIndex: number; anchorIndex: number; x: number; y: number; handleMode: 'straight' | 'mirrored' | 'disconnected' }) => void) | null = null;
   // Inline [data-prop] edit commit from a mounted Code Component inside sandbox
   onCodeComponentPropEdit: ((event: { nodeId: string; propPath: string; value: string }) => void) | null = null;
+  // Linked .map() sibling clone rects for dashed selection outlines in Visual Code Component Mode
+  onCodeComponentLinkedClones: ((clones: Map<string, DOMRect[]>) => void) | null = null;
 
   constructor() {
     this.readyPromise = new Promise(resolve => { this.readyResolve = resolve; });
@@ -176,6 +179,7 @@ export class PostMessageBridge implements CanvasBridge {
     preserveCulling?: boolean,
     previewRouteParams?: Record<string, string>,
     listDatasets?: Record<string, any[]>,
+    codeComponentInspect?: boolean,
   ): void {
     if (transform) this.currentTransform = { ...transform };
     // Maps don't survive structured cloning the way objects do — Comlink
@@ -220,6 +224,7 @@ export class PostMessageBridge implements CanvasBridge {
       localeOverrides: localeOverridesObj,
       distrustPatchKeys,
       preserveCulling,
+      codeComponentInspect,
       // Viewport-drag band pin — the sandbox Renderer has its own module
       // instances, so the parent's pin state must ride every render.
       bandPin: viewportBandPinOps.get(),
@@ -335,6 +340,16 @@ export class PostMessageBridge implements CanvasBridge {
   setViewportTransform(x: number, y: number, scale: number): void {
     this.currentTransform = { x, y, scale };
     this.remote?.setViewportTransform(x, y, scale);
+    if (this.linkedClonesRawCache.size > 0 && this.onCodeComponentLinkedClones) {
+      const reprojected = new Map<string, DOMRect[]>();
+      for (const [ccId, rects] of this.linkedClonesRawCache) {
+        reprojected.set(
+          ccId,
+          rects.map((r) => this.toParentSpace(this.adjustForTransformDelta(r))),
+        );
+      }
+      this.onCodeComponentLinkedClones(reprojected);
+    }
   }
 
   /** Fire-and-forget CSS injection. Cross-origin iframe — sync access to
@@ -571,6 +586,34 @@ export class PostMessageBridge implements CanvasBridge {
 
   setRuntimeContext(ctx: RuntimeContextInput): void {
     this.remote?.setRuntimeContext(ctx);
+  }
+
+  mountCodeComponentInspector(
+    code: string,
+    props: Record<string, any>,
+    vpWidth: number,
+    interactionMode: 'select' | 'interact',
+    remountNonce?: number,
+    activeCloneIndex?: number,
+  ): void {
+    this.remote?.mountCodeComponentInspector(code, props, vpWidth, interactionMode, remountNonce, activeCloneIndex);
+  }
+
+  unmountCodeComponentInspector(): void {
+    this.linkedClonesRawCache.clear();
+    this.remote?.unmountCodeComponentInspector();
+  }
+
+  setCodeComponentInteractMode(mode: 'select' | 'interact'): void {
+    this.remote?.setCodeComponentInteractMode(mode);
+  }
+
+  patchCodeComponentLiveStyles(ccId: string, styles: Record<string, string>): void {
+    this.remote?.patchCodeComponentLiveStyles(ccId, styles);
+  }
+
+  clearCodeComponentLiveStyles(): void {
+    this.remote?.clearCodeComponentLiveStyles();
   }
 
   // ─── canvas-dnd overlay control ────────────────────────────────────────
@@ -998,6 +1041,7 @@ export class PostMessageBridge implements CanvasBridge {
    *  with the same data-id in two files would otherwise reuse the old
    *  rect until the new file's first `allRects` event arrives). */
   clearReadCaches(): void {
+    this.linkedClonesRawCache.clear();
     this.clearRectCache();
   }
 
@@ -1223,6 +1267,22 @@ export class PostMessageBridge implements CanvasBridge {
           void handleCodeComponentPropEdit(event);
         }
         break;
+      case 'codeComponentLinkedClones': {
+        this.linkedClonesRawCache.clear();
+        const clonesMap = new Map<string, DOMRect[]>();
+        for (const [ccId, rects] of event.clones) {
+          const rawList = rects.map((r) =>
+            this.toCacheBaseline(new DOMRect(r.x ?? 0, r.y ?? 0, r.width ?? 0, r.height ?? 0)),
+          );
+          this.linkedClonesRawCache.set(ccId, rawList);
+          clonesMap.set(
+            ccId,
+            rawList.map((r) => this.toParentSpace(this.adjustForTransformDelta(r))),
+          );
+        }
+        this.onCodeComponentLinkedClones?.(clonesMap);
+        break;
+      }
     }
   };
 }

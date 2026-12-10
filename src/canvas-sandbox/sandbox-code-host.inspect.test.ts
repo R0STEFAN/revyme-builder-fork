@@ -1,0 +1,171 @@
+// @vitest-environment jsdom
+import { describe, it, expect, afterEach } from 'vitest';
+import {
+  mountCodeComponentInspector,
+  unmountCodeComponentInspector,
+  setCodeComponentInteractMode,
+  patchCodeComponentLiveStyles,
+  clearCodeComponentLiveStyles,
+} from './sandbox-code-host';
+
+const GALLERY = `
+import React, { useState } from 'react';
+export default function Gallery() {
+  const [cat, setCat] = useState('all');
+  const items = cat === 'all' ? ['A', 'B'] : ['A'];
+  return (
+    <section data-id="gal-root">
+      <button data-id="btn-filter" onClick={() => setCat('one')}>Filter ({cat})</button>
+      <div data-id="grid">
+        {items.map((x) => <article key={x} data-id="card">{x}</article>)}
+      </div>
+    </section>
+  );
+}
+`;
+
+describe('sandbox-code-host visual inspector mode', () => {
+  afterEach(() => {
+    unmountCodeComponentInspector();
+    document.body.innerHTML = '';
+  });
+
+  it('mounts live component, syncs [data-cc-id] to native data-node-id / ghost attrs, and updates state on click', async () => {
+    const root = document.createElement('div');
+    root.setAttribute('data-content-root', '');
+    const vp = document.createElement('div');
+    vp.setAttribute('data-viewport', 'desktop');
+    root.appendChild(vp);
+    document.body.appendChild(root);
+
+    mountCodeComponentInspector(root, GALLERY, {}, 1200, 'select', 0);
+    await new Promise((r) => setTimeout(r, 20));
+
+    const cards = root.querySelectorAll('[data-cc-id="card"]');
+    expect(cards.length).toBe(2);
+    // Primary clone gets native data-node-id for sandbox/measure.ts + rectCache + computedCache
+    expect(cards[0].getAttribute('data-id')).toBe('card');
+    expect(cards[0].getAttribute('data-node-id')).toBe('card');
+    expect(cards[0].getAttribute('data-cms-ghost')).toBeNull();
+    // Second .map() clone gets suffixed data-node-id + ghost marker
+    expect(cards[1].getAttribute('data-id')).toBe('card');
+    expect(cards[1].getAttribute('data-node-id')).toBe('card__1');
+    expect(cards[1].getAttribute('data-cms-ghost')).toBe('true');
+
+    // Toggling interact sets data-cc-interact="true" on viewport shell (enabling CSS transitions)
+    setCodeComponentInteractMode('interact');
+    expect(vp.getAttribute('data-cc-interact')).toBe('true');
+
+    const btn = root.querySelector('[data-cc-id="btn-filter"]') as HTMLButtonElement;
+    btn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(btn.textContent).toBe('Filter (one)');
+    expect(root.querySelectorAll('[data-cc-id="card"]').length).toBe(1);
+  });
+
+  it('applies 60fps live styles across all .map() clones via [data-cc-id] style tag and clears cleanly', async () => {
+    const root = document.createElement('div');
+    root.setAttribute('data-content-root', '');
+    const vp = document.createElement('div');
+    vp.setAttribute('data-viewport', 'desktop');
+    root.appendChild(vp);
+    document.body.appendChild(root);
+
+    mountCodeComponentInspector(root, GALLERY, {}, 1200, 'select', 0);
+    await new Promise((r) => setTimeout(r, 20));
+
+    patchCodeComponentLiveStyles('card', { borderRadius: '24px', padding: '16px' });
+    const styleEl = document.querySelector('style[data-cc-live-style]') as HTMLStyleElement;
+    expect(styleEl?.textContent).toContain('[data-cc-id="card"]');
+    expect(styleEl?.textContent).toContain('border-radius: 24px !important;');
+
+    clearCodeComponentLiveStyles();
+    expect(styleEl?.textContent).toBe('');
+  });
+
+  it('deletes individual live style properties on empty string and switches activeCloneIndex cleanly', async () => {
+    const root = document.createElement('div');
+    root.setAttribute('data-content-root', '');
+    const vp = document.createElement('div');
+    vp.setAttribute('data-viewport', 'desktop');
+    root.appendChild(vp);
+    document.body.appendChild(root);
+
+    mountCodeComponentInspector(root, GALLERY, {}, 1200, 'select', 0, 0);
+    await new Promise((r) => setTimeout(r, 20));
+
+    patchCodeComponentLiveStyles('card', { borderRadius: '24px', padding: '16px' });
+    patchCodeComponentLiveStyles('card', { borderRadius: '' });
+    const styleEl = document.querySelector('style[data-cc-live-style]') as HTMLStyleElement;
+    expect(styleEl?.textContent).not.toContain('border-radius');
+    expect(styleEl?.textContent).toContain('padding: 16px !important;');
+
+    // Switch primary clone to index 1 without remounting
+    mountCodeComponentInspector(root, GALLERY, {}, 1200, 'select', 0, 1);
+    const cards = root.querySelectorAll('[data-cc-id="card"]');
+    expect(cards[0].getAttribute('data-node-id')).toBe('card__0');
+    expect(cards[0].getAttribute('data-cms-ghost')).toBe('true');
+    expect(cards[1].getAttribute('data-node-id')).toBe('card');
+    expect(cards[1].getAttribute('data-cms-ghost')).toBeNull();
+  });
+
+  it('Renderer shell mode renders only desktop shell, preserves inspector mount, and exempts interact animations', async () => {
+    const { renderNodes } = await import('@/canvas/Renderer');
+    const root = document.createElement('div');
+    root.setAttribute('data-content-root', 'true');
+    document.body.appendChild(root);
+
+    const viewports = [
+      { id: 'desktop', label: 'Desktop', order: 0, width: 1200, height: 'auto' as const, x: 0, y: 0, isPrimary: true },
+      { id: 'mobile', label: 'Mobile', order: 1, width: 390, height: 'auto' as const, x: 1300, y: 0, isPrimary: false },
+    ];
+
+    renderNodes(
+      root,
+      new Map(),
+      null,
+      () => {},
+      viewports,
+      GALLERY,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      true,
+    );
+
+    const vps = root.querySelectorAll('[data-viewport]');
+    expect(vps.length).toBe(1);
+    expect(vps[0].getAttribute('data-viewport')).toBe('desktop');
+    expect((vps[0] as HTMLElement).style.width).toBe('1200px');
+    expect((vps[0] as HTMLElement).style.height).toBe('auto');
+
+    const canvasStyles = root.querySelector('[data-canvas-styles]') as HTMLStyleElement;
+    expect(canvasStyles?.textContent).toContain(':not(:has([data-cc-interact="true"]))');
+
+    mountCodeComponentInspector(root, GALLERY, {}, 1200, 'select', 0);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(root.querySelector('[data-cc-inspector-mount]')).not.toBeNull();
+
+    // Re-running shell renderNodes must preserve the live inspector mount
+    renderNodes(
+      root,
+      new Map(),
+      null,
+      () => {},
+      viewports,
+      GALLERY,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      true,
+    );
+    expect(root.querySelector('[data-cc-inspector-mount]')).not.toBeNull();
+    expect(root.querySelectorAll('[data-cc-id="card"]').length).toBe(2);
+  });
+});

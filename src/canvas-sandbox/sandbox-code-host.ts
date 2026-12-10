@@ -18,6 +18,7 @@ import { MotionConfig } from 'framer-motion';
 import { compileCodeComponent } from '@/canvas/code-component-runtime';
 import { buildSlotChildren } from '@/canvas/slot-children';
 import { emitRectAndCornersForElement, scheduleRemeasureAllRects } from './sandbox/rect-emit';
+import { emitAllMeasures } from './sandbox/measure';
 import { emit } from './sandbox/sandbox-state';
 import { isSandboxDragSettling } from './sandbox-dnd-host';
 import { trace } from '@/shared/debug-trace';
@@ -25,6 +26,7 @@ import { coerceScalar } from '@/code/values/value-eval';
 import { elementSvgScope } from '@/shared/svg-id-scope';
 import { isFitSize } from '@/shared/constants';
 import { parseCodeComponentLayoutMeta } from '@/code/components/controls-parser';
+import { toKebab } from '@/shared/css-utils';
 
 /**
  * Build the inner React element for a mounted code component, threading any
@@ -856,4 +858,341 @@ function coerceProps(raw: Record<string, any>): Record<string, any> {
   const result: Record<string, any> = {};
   for (const [key, val] of Object.entries(raw)) result[key] = coerceScalar(val);
   return result;
+}
+
+// ─── Visual Code Component Mode (Live React + AST Inspector) ──────────────
+
+interface InspectorState {
+  contentRoot: HTMLElement;
+  vpEl: HTMLElement;
+  mountEl: HTMLElement;
+  root: Root;
+  Component: React.ComponentType<any>;
+  code: string;
+  props: Record<string, any>;
+  propsHash: string;
+  vpWidth: number;
+  interactionMode: 'select' | 'interact';
+  remountNonce: number;
+  activeCloneIndex: number;
+  mutationObserver: MutationObserver | null;
+  resizeObserver: ResizeObserver | null;
+  rafId: number | null;
+  fallbackTimer: ReturnType<typeof setTimeout> | null;
+  microtaskPending: boolean;
+  disposed: boolean;
+}
+
+let _inspectorState: InspectorState | null = null;
+const _liveStyleRules = new Map<string, Record<string, string>>();
+
+function escapeCssAttrValue(value: string): string {
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return CSS.escape(value);
+  }
+  return value.replace(/[^a-zA-Z0-9_-]/g, (c) => `\\${c}`);
+}
+
+function getOrCreateLiveStyleEl(rootHint?: HTMLElement | null): HTMLStyleElement {
+  const existing = document.querySelector('style[data-cc-live-style]') as HTMLStyleElement | null;
+  if (existing) return existing;
+  const el = document.createElement('style');
+  el.setAttribute('data-cc-live-style', 'true');
+  const host =
+    rootHint ??
+    _inspectorState?.contentRoot ??
+    document.querySelector('[data-content-root]') ??
+    document.head;
+  host.appendChild(el);
+  return el;
+}
+
+function renderLiveStyleEl(rootHint?: HTMLElement | null): void {
+  const existing = document.querySelector('style[data-cc-live-style]') as HTMLStyleElement | null;
+  if (_liveStyleRules.size === 0) {
+    if (existing) existing.textContent = '';
+    return;
+  }
+  const el = existing ?? getOrCreateLiveStyleEl(rootHint);
+  const rules: string[] = [];
+  for (const [ccId, styles] of _liveStyleRules) {
+    const decls: string[] = [];
+    for (const [prop, val] of Object.entries(styles)) {
+      if (val === '' || val == null) continue;
+      const cssProp = prop.startsWith('--') ? prop : toKebab(prop);
+      decls.push(`${cssProp}: ${val} !important;`);
+    }
+    if (decls.length > 0) {
+      rules.push(`[data-cc-id="${escapeCssAttrValue(ccId)}"] { ${decls.join(' ')} }`);
+    }
+  }
+  el.textContent = rules.join('\n');
+}
+
+function syncInspectorDomIds(mountEl: HTMLElement, activeCloneIndex = 0): void {
+  const groups = new Map<string, HTMLElement[]>();
+  const elements = mountEl.querySelectorAll<HTMLElement>('[data-cc-id]');
+  for (const el of Array.from(elements)) {
+    const ccId = el.getAttribute('data-cc-id');
+    if (!ccId) continue;
+    let group = groups.get(ccId);
+    if (!group) {
+      group = [];
+      groups.set(ccId, group);
+    }
+    group.push(el);
+  }
+
+  const clones: Array<[string, DOMRectInit[]]> = [];
+  for (const [ccId, group] of groups) {
+    const primaryIdx = Math.max(0, Math.min(activeCloneIndex, group.length - 1));
+    const siblingRects: DOMRectInit[] = [];
+    for (let idx = 0; idx < group.length; idx++) {
+      const el = group[idx];
+      el.setAttribute('data-id', ccId);
+      if (idx === primaryIdx) {
+        el.setAttribute('data-node-id', ccId);
+        el.removeAttribute('data-cms-ghost');
+        el.removeAttribute('data-cc-clone');
+      } else {
+        el.setAttribute('data-node-id', `${ccId}__${idx}`);
+        el.setAttribute('data-cms-ghost', 'true');
+        el.setAttribute('data-cc-clone', String(idx));
+        const r = el.getBoundingClientRect();
+        siblingRects.push({ x: r.left, y: r.top, width: r.width, height: r.height });
+      }
+    }
+    if (group.length > 1 && siblingRects.length > 0) {
+      clones.push([ccId, siblingRects]);
+    }
+  }
+
+  emit({ type: 'codeComponentLinkedClones', clones });
+  emitAllMeasures();
+}
+
+function disposeInspectorState(state: InspectorState): void {
+  state.disposed = true;
+  state.mutationObserver?.disconnect();
+  state.resizeObserver?.disconnect();
+  if (state.rafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(state.rafId);
+  }
+  if (state.fallbackTimer !== null) {
+    clearTimeout(state.fallbackTimer);
+  }
+  try {
+    state.root.unmount();
+  } catch {
+    /* ignore */
+  }
+  state.vpEl.removeAttribute('data-cc-interact');
+  state.mountEl.remove();
+}
+
+export function mountCodeComponentInspector(
+  contentRoot: HTMLElement,
+  code: string,
+  props: Record<string, any>,
+  vpWidth: number,
+  interactionMode: 'select' | 'interact' = 'select',
+  remountNonce = 0,
+  activeCloneIndex = 0,
+): void {
+  const vpEl = contentRoot.querySelector('[data-viewport="desktop"]') as HTMLElement | null;
+  if (!vpEl) {
+    trace.warn('sandbox-code-host:inspector-missing-viewport', {});
+    return;
+  }
+
+  if (interactionMode === 'interact') {
+    vpEl.setAttribute('data-cc-interact', 'true');
+  } else {
+    vpEl.removeAttribute('data-cc-interact');
+  }
+
+  let mountEl = vpEl.querySelector(':scope > [data-cc-inspector-mount]') as HTMLElement | null;
+  if (!mountEl) {
+    mountEl = document.createElement('div');
+    mountEl.setAttribute('data-cc-inspector-mount', 'true');
+    mountEl.style.width = '100%';
+    vpEl.appendChild(mountEl);
+  }
+
+  const coercedProps = coerceProps(props);
+  const propsHash = hashProps(coercedProps, vpWidth);
+
+  if (
+    _inspectorState &&
+    _inspectorState.mountEl === mountEl &&
+    _inspectorState.mountEl.isConnected &&
+    _inspectorState.code === code &&
+    _inspectorState.remountNonce === remountNonce
+  ) {
+    _inspectorState.interactionMode = interactionMode;
+    if (
+      _inspectorState.propsHash === propsHash &&
+      _inspectorState.vpWidth === vpWidth
+    ) {
+      if (_inspectorState.activeCloneIndex !== activeCloneIndex) {
+        _inspectorState.activeCloneIndex = activeCloneIndex;
+        syncInspectorDomIds(mountEl, activeCloneIndex);
+      }
+      return;
+    }
+
+    _inspectorState.props = coercedProps;
+    _inspectorState.propsHash = propsHash;
+    _inspectorState.vpWidth = vpWidth;
+    _inspectorState.activeCloneIndex = activeCloneIndex;
+    _inspectorState.root.render(makeInner(_inspectorState.Component, coercedProps, vpWidth, true));
+    const current = _inspectorState;
+    if (current.fallbackTimer !== null) clearTimeout(current.fallbackTimer);
+    current.fallbackTimer = setTimeout(() => {
+      current.fallbackTimer = null;
+      if (!current.disposed) syncInspectorDomIds(current.mountEl, current.activeCloneIndex);
+    }, 0);
+    return;
+  }
+
+  if (_inspectorState) {
+    disposeInspectorState(_inspectorState);
+    _inspectorState = null;
+    // Recreate mount container cleanly after dispose removed the old one.
+    mountEl = document.createElement('div');
+    mountEl.setAttribute('data-cc-inspector-mount', 'true');
+    mountEl.style.width = '100%';
+    vpEl.appendChild(mountEl);
+  }
+
+  const Component = compileCodeComponent(code, 'InspectorComponent', {
+    inspectMode: true,
+    previewMode: true,
+  });
+  if (!Component) {
+    trace.error('sandbox-code-host:inspector-compile-null', {});
+    mountEl.remove();
+    return;
+  }
+
+  const root = createRoot(mountEl, { identifierPrefix: elementSvgScope(mountEl) });
+  const state: InspectorState = {
+    contentRoot,
+    vpEl,
+    mountEl,
+    root,
+    Component,
+    code,
+    props: coercedProps,
+    propsHash,
+    vpWidth,
+    interactionMode,
+    remountNonce,
+    activeCloneIndex,
+    mutationObserver: null,
+    resizeObserver: null,
+    rafId: null,
+    fallbackTimer: null,
+    microtaskPending: false,
+    disposed: false,
+  };
+
+  const scheduleMicrotaskSync = () => {
+    if (state.disposed || state.microtaskPending) return;
+    state.microtaskPending = true;
+    queueMicrotask(() => {
+      state.microtaskPending = false;
+      if (state.disposed || !state.mountEl.isConnected) return;
+      syncInspectorDomIds(state.mountEl, state.activeCloneIndex);
+    });
+  };
+
+  const scheduleRafSync = () => {
+    if (state.disposed || state.rafId !== null) return;
+    if (typeof requestAnimationFrame === 'function') {
+      state.rafId = requestAnimationFrame(() => {
+        state.rafId = null;
+        if (state.disposed || !state.mountEl.isConnected) return;
+        syncInspectorDomIds(state.mountEl, state.activeCloneIndex);
+      });
+    } else {
+      scheduleMicrotaskSync();
+    }
+  };
+
+  if (typeof MutationObserver !== 'undefined') {
+    const mo = new MutationObserver(() => {
+      scheduleMicrotaskSync();
+    });
+    mo.observe(mountEl, { childList: true, subtree: true });
+    state.mutationObserver = mo;
+  }
+
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => {
+      scheduleRafSync();
+    });
+    ro.observe(mountEl);
+    state.resizeObserver = ro;
+  }
+
+  _inspectorState = state;
+  root.render(makeInner(Component, coercedProps, vpWidth, true));
+  state.fallbackTimer = setTimeout(() => {
+    state.fallbackTimer = null;
+    if (!state.disposed && state.mountEl.isConnected) {
+      syncInspectorDomIds(state.mountEl, state.activeCloneIndex);
+    }
+  }, 0);
+
+  trace.action('sandbox-code-host:inspector-mounted', { vpWidth, interactionMode, remountNonce });
+}
+
+export function unmountCodeComponentInspector(): void {
+  if (_inspectorState) {
+    disposeInspectorState(_inspectorState);
+    _inspectorState = null;
+  }
+  clearCodeComponentLiveStyles();
+  emit({ type: 'codeComponentLinkedClones', clones: [] });
+  trace.action('sandbox-code-host:inspector-unmounted', {});
+}
+
+export function setCodeComponentInteractMode(mode: 'select' | 'interact'): void {
+  const vpEl =
+    _inspectorState?.vpEl ??
+    (document.querySelector('[data-viewport="desktop"]') as HTMLElement | null);
+  if (vpEl) {
+    if (mode === 'interact') {
+      vpEl.setAttribute('data-cc-interact', 'true');
+    } else {
+      vpEl.removeAttribute('data-cc-interact');
+    }
+  }
+  if (_inspectorState) {
+    _inspectorState.interactionMode = mode;
+  }
+  trace.action('sandbox-code-host:inspector-interact-mode', { mode });
+}
+
+export function patchCodeComponentLiveStyles(ccId: string, styles: Record<string, string>): void {
+  const next = { ...(_liveStyleRules.get(ccId) ?? {}) };
+  for (const [prop, val] of Object.entries(styles)) {
+    if (val === '' || val == null) {
+      delete next[prop];
+    } else {
+      next[prop] = val;
+    }
+  }
+  if (Object.keys(next).length === 0) {
+    _liveStyleRules.delete(ccId);
+  } else {
+    _liveStyleRules.set(ccId, next);
+  }
+  renderLiveStyleEl();
+}
+
+export function clearCodeComponentLiveStyles(): void {
+  _liveStyleRules.clear();
+  renderLiveStyleEl();
 }

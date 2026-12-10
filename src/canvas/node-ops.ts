@@ -1017,7 +1017,7 @@ export function getNodeHitsAtPoint(x: number, y: number): Array<{ id: string; vp
   };
   for (const [key] of cache) {
     const { vpPrefix, nodeId } = parseRectCacheKey(key) ?? { vpPrefix: '', nodeId: key };
-    if (!nodeId || nodeId === 'root') continue;
+    if (!nodeId || nodeId === 'root' || nodeId === '__cc-inspect-shell') continue;
     // Locked (pointer-events: none on the node or an ancestor) → not a hit.
     if (locked(nodeId)) continue;
     // Prefer the cached CORNERS (the painted/visible shape) as the hit
@@ -3315,4 +3315,36 @@ export function getRectInViewportSpace(
     width: parent.width / scale,
     height: parent.height / scale,
   };
+}
+
+/** Mount or update the live Visual Code Component Inspector inside the sandbox. */
+export function mountCodeComponentInspector(
+  code: string,
+  props: Record<string, any>,
+  vpWidth: number,
+  interactionMode: 'select' | 'interact',
+  remountNonce?: number,
+  activeCloneIndex?: number,
+): void {
+  getCanvasBridge().mountCodeComponentInspector?.(code, props, vpWidth, interactionMode, remountNonce, activeCloneIndex);
+}
+
+/** Unmount the live Visual Code Component Inspector inside the sandbox. */
+export function unmountCodeComponentInspector(): void {
+  getCanvasBridge().unmountCodeComponentInspector?.();
+}
+
+/** Toggle Select vs Interact mode for the Visual Code Component Inspector. */
+export function setCodeComponentInteractMode(mode: 'select' | 'interact'): void {
+  getCanvasBridge().setCodeComponentInteractMode?.(mode);
+}
+
+/** Apply 60fps live inline-style override rules to all [data-cc-id] clones in the inspector. */
+export function patchCodeComponentLiveStyles(ccId: string, styles: Record<string, string>): void {
+  getCanvasBridge().patchCodeComponentLiveStyles?.(ccId, styles);
+}
+
+/** Clear all 60fps live inspector style overrides. */
+export function clearCodeComponentLiveStyles(): void {
+  getCanvasBridge().clearCodeComponentLiveStyles?.();
 }
