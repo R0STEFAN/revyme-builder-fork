@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { extractCanvasGlobals, rewriteHoverPreviewSelectors } from './canvas-theme';
 import { renderNodes, patchElement } from './Renderer';
-import { refreshCanvasClasses, refreshCanvasTokens, setLiveSelectorCSS, clearLiveSelectorCSS } from './node-ops';
+import { refreshCanvasClasses, refreshCanvasTokens, setLiveSelectorCSS, clearLiveSelectorCSS, markLiveSelectorCSSCommitted } from './node-ops';
 import { setActiveBridge, type CanvasBridge } from './canvas-bridge';
 import { resetProjectFS } from '@/code/project/project-fs';
 import { parseJSXToNodes } from '@/code/parsing/parser';
@@ -284,6 +284,26 @@ describe('node-ops refreshCanvasClasses, live selector CSS, and sandbox style-ha
     expect(bridgeStub.setLiveSelectorCSS).toHaveBeenCalledWith('@scope ([data-content-root]) { .card { opacity: 0.5; } }');
 
     clearLiveSelectorCSS();
+    expect(liveEl.textContent).toBe('');
+    expect(bridgeStub.setLiveSelectorCSS).toHaveBeenCalledWith('');
+  });
+
+  it('markLiveSelectorCSSCommitted keeps the preview painted until the classes refresh lands, then clears it', async () => {
+    resetProjectFS(new Map([
+      ['app/globals.css', '.card { opacity: 0.9; }'],
+    ]));
+    setLiveSelectorCSS('@scope ([data-content-root]) { .card { opacity: 0.5; } }');
+    const liveEl = contentRoot.querySelector('[data-canvas-live-selector]') as HTMLStyleElement;
+    expect(liveEl.textContent).toContain('opacity: 0.5');
+
+    // Commit marks instead of clearing: the preview stays up across the
+    // queue-flush → refresh gap so the canvas never flashes the old value.
+    markLiveSelectorCSSCommitted();
+    expect(liveEl.textContent).toContain('opacity: 0.5');
+    expect(bridgeStub.setLiveSelectorCSS).not.toHaveBeenCalledWith('');
+
+    refreshCanvasClasses();
+    await new Promise((r) => requestAnimationFrame(() => r(null)));
     expect(liveEl.textContent).toBe('');
     expect(bridgeStub.setLiveSelectorCSS).toHaveBeenCalledWith('');
   });

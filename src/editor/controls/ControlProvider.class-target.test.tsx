@@ -92,7 +92,7 @@ describe('ControlProvider styleTarget routing & provenance', () => {
     return store;
   }
 
-  it('routes updateStyle to updateClassRule when styleTarget is a class + hover state', () => {
+  it('routes updateStyle to updateClassRule when styleTarget is a class + hover state', async () => {
     const store = setupStore();
     store.set(styleTargetAtom, {
       kind: 'class',
@@ -120,6 +120,15 @@ describe('ControlProvider styleTarget routing & provenance', () => {
         styles: { borderRadius: '20px' },
       }),
     );
+    // The live preview must NOT be cleared synchronously at commit — the
+    // committed rule reaches the canvas only after the mutation flush +
+    // classes refresh, and clearing early flashed the old value for a few
+    // frames ("canvas jumps/blinks on commit"). It is cleared by
+    // refreshCanvasClassesImmediate right after injecting the new classes.
+    expect(bridgeStub.setLiveSelectorCSS).not.toHaveBeenCalledWith('');
+    const { refreshCanvasClasses } = await import('@/canvas/node-ops');
+    refreshCanvasClasses();
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     expect(bridgeStub.setLiveSelectorCSS).toHaveBeenCalledWith('');
   });
 

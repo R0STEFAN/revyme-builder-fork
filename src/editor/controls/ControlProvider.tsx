@@ -42,7 +42,7 @@ import { renderCodeComponentStyleLive } from '@/canvas/CodeComponentHost';
 import { isDefaultLocaleAtom, activeLocaleAtom, localeOverridesAtom } from '@/code/stores/locale-store';
 import { queueMutation, flushNow } from '@/code/mutation/mutation-queue';
 import { removeComponentPropProjectWide } from '@/code/features/remove-component-prop';
-import { updateNodeStyles, getContentRoot, getViewportPrefix, forceCanvasRender, parseRectCacheKey, vpIdFromPrefix, setLiveSelectorCSS, clearLiveSelectorCSS } from '@/canvas/node-ops';
+import { updateNodeStyles, getContentRoot, getViewportPrefix, forceCanvasRender, parseRectCacheKey, vpIdFromPrefix, setLiveSelectorCSS, clearLiveSelectorCSS, markLiveSelectorCSSCommitted } from '@/canvas/node-ops';
 import { rewriteHoverPreviewSelectors } from '@/canvas/canvas-theme';
 import { styleTargetAtom, DEFAULT_STYLE_TARGET, type StyleTarget } from '@/code/stores/style-target-store';
 import { cssRulesIndexAtom } from '@/code/stores/css-rules-store';
@@ -806,7 +806,13 @@ export function ControlProvider({ children }: { children: ReactNode }) {
 
     // 1. CSS Class target routing (does not require a selected node or mounted canvas DOM)
     if (styleTarget.kind === 'class' && activeSelector) {
-      clearLiveSelectorCSS();
+      // Do NOT clear the live preview synchronously: the committed rule only
+      // reaches the canvas after the mutation queue flushes and the classes
+      // CSS refreshes (RAF + bridge hop), so clearing now flashes the old
+      // value for a few frames ("canvas jumps and blinks on commit"). Mark
+      // committed instead — refreshCanvasClassesImmediate clears the overlay
+      // right after injecting the new rule, in the same beat.
+      markLiveSelectorCSSCommitted();
       trace.action('control:update-class-rule', {
         filePath: styleTarget.filePath,
         selector: activeSelector,

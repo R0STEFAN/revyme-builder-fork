@@ -21,6 +21,7 @@ export function refreshCanvasTokens(): void {}
 export function refreshCanvasClasses(): void {}
 export function setLiveSelectorCSS(_css: string): void {}
 export function clearLiveSelectorCSS(): void {}
+export function markLiveSelectorCSSCommitted(): void {}
 export function getActiveFilePath(): string { return 'app/page.tsx'; }
 let _previewRouteParams: Record<string, string> = {};
 export function setPreviewRouteParams(params: Record<string, string>): void { _previewRouteParams = { ...params }; }

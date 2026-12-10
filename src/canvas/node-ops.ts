@@ -540,6 +540,22 @@ function refreshCanvasClassesImmediate(): void {
     classesCSSLength: classesCSS.length,
     tailwindDetected,
   });
+
+  // A class-rule commit marked its live preview as committed (see
+  // markLiveSelectorCSSCommitted): the freshly injected classes CSS now
+  // carries the same values, so the live overlay can drop WITHOUT a paint in
+  // between showing the old value. Clearing it synchronously at commit time
+  // left a multi-frame gap (queue RAF → this refresh RAF → bridge hop) where
+  // the canvas flashed back to the pre-edit value.
+  if (_liveSelectorClearPending) {
+    _liveSelectorClearPending = false;
+    if (_liveSelectorClearTimer !== null) {
+      clearTimeout(_liveSelectorClearTimer);
+      _liveSelectorClearTimer = null;
+    }
+    setLiveSelectorCSS('');
+    trace.action('node-ops:live-selector-clear-after-classes-refresh', {});
+  }
 }
 
 function refreshCanvasTokensImmediate(): void {
@@ -599,7 +615,40 @@ function refreshCanvasTokensImmediate(): void {
  * element appended after `[data-canvas-styles]` (never overwritten by `renderNodes()`),
  * and forward across the sandbox bridge.
  */
+let _liveSelectorClearPending = false;
+let _liveSelectorClearTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Mark the current live selector preview as COMMITTED: keep it painted until
+ * the committed CSS lands via refreshCanvasClassesImmediate (which clears it
+ * right after injecting the new classes block), so the canvas never flashes
+ * back to the pre-edit value between the live preview and the real rule.
+ * A class-rule commit calls this INSTEAD of clearing the live CSS outright.
+ * Safety net: if no classes refresh arrives (non-globals class target, failed
+ * mutation), the live overlay is force-cleared after a short grace period.
+ * Starting a NEW live drag (setLiveSelectorCSS with CSS) cancels the mark.
+ */
+export function markLiveSelectorCSSCommitted(): void {
+  _liveSelectorClearPending = true;
+  if (_liveSelectorClearTimer !== null) clearTimeout(_liveSelectorClearTimer);
+  _liveSelectorClearTimer = setTimeout(() => {
+    _liveSelectorClearTimer = null;
+    if (!_liveSelectorClearPending) return;
+    _liveSelectorClearPending = false;
+    clearLiveSelectorCSS();
+    trace.action('node-ops:live-selector-clear-fallback', {});
+  }, 800);
+}
+
 export function setLiveSelectorCSS(css: string): void {
+  if (css) {
+    // A fresh live drag supersedes a committed-but-not-yet-cleared preview.
+    _liveSelectorClearPending = false;
+    if (_liveSelectorClearTimer !== null) {
+      clearTimeout(_liveSelectorClearTimer);
+      _liveSelectorClearTimer = null;
+    }
+  }
   const root = getContentRoot();
   if (root) {
     let liveEl = root.querySelector('[data-canvas-live-selector]') as HTMLStyleElement | null;
