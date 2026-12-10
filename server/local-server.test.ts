@@ -624,6 +624,38 @@ describe('LocalServerManager', () => {
       expect(status.lastError).toContain('SyntaxError');
     });
 
+    it('retries with --webpack when Turbopack fails on next/font/google import map query', async () => {
+      let attempt = 0;
+      mockSpawn.mockImplementation(() => {
+        attempt++;
+        const child = createMockChild(3000 + attempt);
+        setTimeout(() => {
+          if (attempt === 1) {
+            child.stderr.emit(
+              'data',
+              Buffer.from(
+                "Module not found: Can't resolve '@vercel/turbopack-next/internal/font/google/font'\nnext/font/google queries have exactly one entry",
+              ),
+            );
+            child.emit('close', 1);
+          } else {
+            child.stdout.emit('data', Buffer.from('Compiled successfully'));
+            child.emit('close', 0);
+          }
+        }, 10);
+        return child;
+      });
+
+      const result = await manager.build('build-font-fallback', {
+        'app/page.tsx': 'export default () => <main>Hi</main>;',
+      });
+
+      expect(result.success).toBe(true);
+      expect(mockSpawn).toHaveBeenCalledTimes(2);
+      expect(mockSpawn.mock.calls[0][1]).toEqual([expect.any(String), 'build']);
+      expect(mockSpawn.mock.calls[1][1]).toEqual([expect.any(String), 'build', '--webpack']);
+    });
+
     it('builds from storage if files argument is not provided', async () => {
       saveProject('proj-stored', {
         files: { 'app/page.tsx': 'export default () => <p>Stored</p>;' }

@@ -168,6 +168,7 @@ const CATALOG_BY_PROP = new Map<string, CssPropertySpec>(
 );
 
 const MAX_SUGGESTIONS = 12;
+const MAX_VAR_SUGGESTIONS = 24;
 
 /** Find the start of the active CSS declaration before `cursorPos`. */
 function findDeclarationStart(text: string, cursorPos: number): number {
@@ -208,10 +209,11 @@ function rankMatch(candidate: string, queryLower: string): number {
   if (!queryLower) return 0;
   if (c === queryLower) return 100;
   if (c.startsWith(queryLower)) return 80;
-  // Segment start match (e.g. `cols` or `items` in `align-items`)
-  const parts = c.split('-');
-  if (parts.some((p) => p.startsWith(queryLower))) return 60;
-  if (c.includes(queryLower)) return 40;
+  // Segment start match (e.g. `cols` or `font` in `typo-h1-font` or `display_font`)
+  const parts = c.split(/[-_]/);
+  if (parts.some((p) => p.startsWith(queryLower))) return 65;
+  // Mid-word / camelCase match anywhere inside variable or property name
+  if (c.includes(queryLower)) return 50;
   return -1;
 }
 
@@ -236,13 +238,28 @@ interface AvailableCssVar {
   colorSwatch?: string;
 }
 
-/** Collect all deduplicated CSS custom properties (`--*`) from design tokens, stylesheet rules, and active rule styles. */
+export interface ExtraCssVarSources {
+  extraStyles?: Record<string, string>;
+  globalsCss?: string | null;
+  layoutCode?: string | null;
+}
+
+function isExtraCssVarSources(
+  v: Record<string, string> | ExtraCssVarSources | undefined,
+): v is ExtraCssVarSources {
+  return !!v && ('extraStyles' in v || 'globalsCss' in v || 'layoutCode' in v);
+}
+
+/** Collect all deduplicated CSS custom properties (`--*`) from design tokens, stylesheet rules, globals CSS, layout fonts, and active rule styles. */
 export function collectAvailableCssVars(
   presetTokens: PresetToken[] = [],
   cssRulesIndex: CssRuleEntry[] = [],
-  extraStyles?: Record<string, string>,
+  sources?: Record<string, string> | ExtraCssVarSources,
 ): AvailableCssVar[] {
   const map = new Map<string, AvailableCssVar>();
+  const normalized: ExtraCssVarSources = isExtraCssVarSources(sources)
+    ? sources
+    : { extraStyles: sources };
 
   for (const token of presetTokens) {
     const cssVar = `--${token.name.replace(/^--+/, '')}`;
@@ -253,6 +270,38 @@ export function collectAvailableCssVars(
       category: token.category,
       colorSwatch: token.category === 'color' || looksLikeColor(token.value) ? token.value : undefined,
     });
+  }
+
+  // Parse ALL `--name: value;` declarations in globals.css (multi-block :root, @theme, .dark, etc.)
+  if (normalized.globalsCss) {
+    const varDeclRe = /(--[a-zA-Z0-9_-]+)\s*:\s*([^;{}\n]+)\s*;/g;
+    let m: RegExpExecArray | null;
+    while ((m = varDeclRe.exec(normalized.globalsCss)) !== null) {
+      const cssVar = m[1].trim();
+      const val = m[2].trim();
+      if (!val || map.has(cssVar)) continue;
+      map.set(cssVar, {
+        cssVar,
+        value: val,
+        category: cssVar.includes('font') ? 'font' : 'css var',
+        colorSwatch: looksLikeColor(val) ? val : undefined,
+      });
+    }
+  }
+
+  // Parse `variable: '--font-...'` font loaders in app/layout.tsx
+  if (normalized.layoutCode) {
+    const layoutVarRe = /\bvariable\s*:\s*['"](--[a-zA-Z0-9_-]+)['"]/g;
+    let m: RegExpExecArray | null;
+    while ((m = layoutVarRe.exec(normalized.layoutCode)) !== null) {
+      const cssVar = m[1].trim();
+      if (map.has(cssVar)) continue;
+      map.set(cssVar, {
+        cssVar,
+        value: 'next/font',
+        category: 'font var',
+      });
+    }
   }
 
   for (const rule of cssRulesIndex) {
@@ -268,8 +317,8 @@ export function collectAvailableCssVars(
     }
   }
 
-  if (extraStyles) {
-    for (const [k, v] of Object.entries(extraStyles)) {
+  if (normalized.extraStyles) {
+    for (const [k, v] of Object.entries(normalized.extraStyles)) {
       if (!k.startsWith('--') || !v) continue;
       if (map.has(k)) continue;
       map.set(k, {
@@ -284,6 +333,36 @@ export function collectAvailableCssVars(
   return Array.from(map.values());
 }
 
+/** Rank and format CSS variable suggestions for `--` or `var(--` queries, matching anywhere inside the variable name. */
+function buildCssVarValueSuggestions(
+  availableVars: AvailableCssVar[],
+  varQuery: string,
+  replaceFrom: number,
+  replaceTo: number,
+  formatInsertText: (cssVar: string) => string,
+): CssAutocompleteSuggestion[] {
+  const ranked: Array<{ score: number; suggestion: CssAutocompleteSuggestion }> = [];
+  for (const item of availableVars) {
+    const cleanName = item.cssVar.slice(2);
+    const score = varQuery ? rankMatch(cleanName, varQuery) : 60;
+    if (score < 0) continue;
+    ranked.push({
+      score,
+      suggestion: {
+        kind: 'value',
+        label: item.cssVar,
+        hint: item.value || item.category,
+        colorSwatch: item.colorSwatch,
+        insertText: formatInsertText(item.cssVar),
+        replaceFrom,
+        replaceTo,
+      },
+    });
+  }
+  ranked.sort((a, b) => b.score - a.score || a.suggestion.label.localeCompare(b.suggestion.label));
+  return ranked.slice(0, MAX_VAR_SUGGESTIONS).map((r) => r.suggestion);
+}
+
 /**
  * Compute property or keyword/variable-value autocomplete suggestions for `cursorPos`.
  * Returns `[]` when no contextually relevant suggestions apply or when the active
@@ -294,12 +373,12 @@ export function getCssAutocompleteSuggestions(
   cursorPos: number,
   presetTokens: PresetToken[] = [],
   cssRulesIndex: CssRuleEntry[] = [],
-  extraStyles?: Record<string, string>,
+  sources?: Record<string, string> | ExtraCssVarSources,
 ): CssAutocompleteSuggestion[] {
   if (cursorPos < 0 || cursorPos > text.length) return [];
   if (isInsideCssComment(text, cursorPos)) return [];
 
-  const availableVars = collectAvailableCssVars(presetTokens, cssRulesIndex, extraStyles);
+  const availableVars = collectAvailableCssVars(presetTokens, cssRulesIndex, sources);
 
   const declStart = findDeclarationStart(text, cursorPos);
   const beforeCursor = text.slice(declStart, cursorPos);
@@ -390,32 +469,17 @@ export function getCssAutocompleteSuggestions(
     const varQuery = varCallMatch[1].replace(/^--+/, '').toLowerCase();
     const replaceFrom = cursorPos - varCallMatch[1].length;
     const afterParenClose = /^\)/.test(afterCursorOnLine);
-    const rankedVars: Array<{ score: number; suggestion: CssAutocompleteSuggestion }> = [];
-
-    for (const item of availableVars) {
-      const cleanName = item.cssVar.slice(2);
-      const score = varQuery ? rankMatch(cleanName, varQuery) : 50;
-      if (score < 0) continue;
-      rankedVars.push({
-        score,
-        suggestion: {
-          kind: 'value',
-          label: item.cssVar,
-          hint: item.value || item.category,
-          colorSwatch: item.colorSwatch,
-          insertText: afterParenClose ? item.cssVar : `${item.cssVar})`,
-          replaceFrom,
-          replaceTo: cursorPos,
-        },
-      });
-    }
-
-    rankedVars.sort((a, b) => b.score - a.score || a.suggestion.label.localeCompare(b.suggestion.label));
-    return rankedVars.slice(0, MAX_SUGGESTIONS).map((r) => r.suggestion);
+    return buildCssVarValueSuggestions(
+      availableVars,
+      varQuery,
+      replaceFrom,
+      cursorPos,
+      (cssVar) => (afterParenClose ? cssVar : `${cssVar})`),
+    );
   }
 
-  // 2) Typing `--...` directly in value position (e.g. `font-size: --size`, `gap: --`, `border: 1px solid --br`):
-  // suggest ALL matching variables across all categories and wrap as `var(--...)` on accept.
+  // 2) Typing `--...` directly in value position (e.g. `font-size: --size`, `font-family: --font`, `gap: --`):
+  // suggest ALL matching variables across all categories (substring included) and wrap as `var(--...)` on accept.
   const standaloneDashMatch = valueBeforeCursor.match(/(?:^|[\s,])(--[a-zA-Z0-9_-]*)$/);
   if (standaloneDashMatch) {
     const typedVar = standaloneDashMatch[1];
@@ -426,28 +490,13 @@ export function getCssAutocompleteSuggestions(
     const restAfterToken = text.slice(replaceToToken, lineOrSemiEnd).trim();
     const isWholeValue = valueBeforeCursor.slice(0, valueBeforeCursor.length - typedVar.length).trim() === '' && restAfterToken === '';
     const suffix = isWholeValue && !hasSemicolonAfter ? ';' : '';
-    const rankedVars: Array<{ score: number; suggestion: CssAutocompleteSuggestion }> = [];
-
-    for (const item of availableVars) {
-      const cleanName = item.cssVar.slice(2);
-      const score = varQuery ? rankMatch(cleanName, varQuery) : 60;
-      if (score < 0) continue;
-      rankedVars.push({
-        score,
-        suggestion: {
-          kind: 'value',
-          label: item.cssVar,
-          hint: item.value || item.category,
-          colorSwatch: item.colorSwatch,
-          insertText: `var(${item.cssVar})${suffix}`,
-          replaceFrom,
-          replaceTo: replaceToToken,
-        },
-      });
-    }
-
-    rankedVars.sort((a, b) => b.score - a.score || a.suggestion.label.localeCompare(b.suggestion.label));
-    return rankedVars.slice(0, MAX_SUGGESTIONS).map((r) => r.suggestion);
+    return buildCssVarValueSuggestions(
+      availableVars,
+      varQuery,
+      replaceFrom,
+      replaceToToken,
+      (cssVar) => `var(${cssVar})${suffix}`,
+    );
   }
 
   // Only suggest values when editing at end of value or typing non-numeric keyword/token

@@ -1268,106 +1268,131 @@ export class LocalServerManager {
 
       const nextBin = resolveNextBin();
 
-      const buildResult = await new Promise<{ success: boolean; log: string }>((resolve) => {
-        let output = '';
-        const MAX_LAST_ERROR_CHARS = 8000;
+      const runNextBuild = (extraArgs: string[]): Promise<{ success: boolean; log: string; rawError?: string }> =>
+        new Promise((resolve) => {
+          let output = '';
+          const MAX_LAST_ERROR_CHARS = 8000;
 
-        const child = this.spawnFn(process.execPath, [nextBin, 'build'], {
-          cwd: targetDir,
-          env: cleanProcessEnv({
-            NODE_ENV: 'production',
-          }),
-        });
+          const child = this.spawnFn(process.execPath, [nextBin, 'build', ...extraArgs], {
+            cwd: targetDir,
+            env: cleanProcessEnv({
+              NODE_ENV: 'production',
+            }),
+          });
 
-        this.activeBuildProcesses.set(safeId, child);
+          this.activeBuildProcesses.set(safeId, child);
 
-        child.stdout?.on('data', (data) => {
-          const text = data.toString();
-          output += text;
-          this.appendLiveLog(record, text);
-          record.buildProgress = parseBuildProgress(output, record.buildProgress);
-        });
+          child.stdout?.on('data', (data) => {
+            const text = data.toString();
+            output += text;
+            this.appendLiveLog(record, text);
+            record.buildProgress = parseBuildProgress(output, record.buildProgress);
+          });
 
-        child.stderr?.on('data', (data) => {
-          const text = data.toString();
-          output += text;
-          this.appendLiveLog(record, text);
-          const cleaned = stripAnsi(text).trim();
-          if (cleaned) {
-            const lines = cleaned.split('\n').map((l) => l.trim()).filter(Boolean);
-            const isOnlyWarning = lines.length > 0 && lines.every((l) =>
-              l.startsWith('⚠') || l.toLowerCase().startsWith('warn') || l.toLowerCase().startsWith('info')
-            );
-            if (!isOnlyWarning) {
-              const combined = record.lastError ? `${record.lastError}\n${cleaned}` : cleaned;
-              record.lastError = combined.length > MAX_LAST_ERROR_CHARS
-                ? '...' + combined.slice(combined.length - MAX_LAST_ERROR_CHARS)
-                : combined;
+          child.stderr?.on('data', (data) => {
+            const text = data.toString();
+            output += text;
+            this.appendLiveLog(record, text);
+            const cleaned = stripAnsi(text).trim();
+            if (cleaned) {
+              const lines = cleaned.split('\n').map((l) => l.trim()).filter(Boolean);
+              const isOnlyWarning = lines.length > 0 && lines.every((l) =>
+                l.startsWith('⚠') || l.toLowerCase().startsWith('warn') || l.toLowerCase().startsWith('info')
+              );
+              if (!isOnlyWarning) {
+                const combined = record.lastError ? `${record.lastError}\n${cleaned}` : cleaned;
+                record.lastError = combined.length > MAX_LAST_ERROR_CHARS
+                  ? '...' + combined.slice(combined.length - MAX_LAST_ERROR_CHARS)
+                  : combined;
+              }
             }
-          }
+          });
+
+          child.on('error', (err) => {
+            this.activeBuildProcesses.delete(safeId);
+            output += `\n${err.message}`;
+            const cleaned = stripAnsi(output);
+            resolve({ success: false, log: cleaned, rawError: cleaned });
+          });
+
+          child.on('close', (code, signal) => {
+            this.activeBuildProcesses.delete(safeId);
+            const cleaned = stripAnsi(output);
+
+            if (record.status === 'cancelled' || signal === 'SIGTERM') {
+              resolve({ success: false, log: 'Build cancelled' });
+              return;
+            }
+
+            if (code === 0) {
+              resolve({ success: true, log: cleaned });
+            } else {
+              const rawError = cleaned || record.lastError || `Build failed with exit code ${code}`;
+              resolve({ success: false, log: cleaned, rawError });
+            }
+          });
         });
 
-        child.on('error', (err) => {
-          this.activeBuildProcesses.delete(safeId);
-          output += `\n${err.message}`;
-          const cleaned = stripAnsi(output);
-          const finishedAt = Date.now();
-          record.buildFinishedAt = finishedAt;
-          record.status = 'error';
-          record.lastError = cleaned.length > MAX_LAST_ERROR_CHARS
-            ? '...' + cleaned.slice(cleaned.length - MAX_LAST_ERROR_CHARS)
-            : cleaned;
-          record.isBuilt = false;
-          record.buildProgress = { stage: 'error', label: record.lastError, percent: record.buildProgress?.percent ?? 0, buildId, startedAt, finishedAt };
-          this.clearSuccessMarker(targetDir);
-          resolve({ success: false, log: cleaned });
-        });
-
-        child.on('close', (code, signal) => {
-          this.activeBuildProcesses.delete(safeId);
-          const cleaned = stripAnsi(output);
-          const finishedAt = Date.now();
-          record.buildFinishedAt = finishedAt;
-
-          if (record.status === 'cancelled' || signal === 'SIGTERM') {
-            record.status = 'cancelled';
-            record.isBuilt = false;
-            record.buildProgress = { stage: 'cancelled', label: 'Build cancelled', percent: 0, buildId, startedAt, finishedAt };
-            this.clearSuccessMarker(targetDir);
-            resolve({ success: false, log: 'Build cancelled' });
-            return;
+      let attempt = await runNextBuild([]);
+      // Turbopack in Next.js 16 can fail resolving @vercel/turbopack-next/internal/font/google/font
+      // ("next/font/google queries have exactly one entry"). Retry cleanly with --webpack on that error.
+      const combinedFailLog = `${attempt.log}\n${attempt.rawError ?? ''}`;
+      if (
+        !attempt.success &&
+        record.status !== 'cancelled' &&
+        !abortController.signal.aborted &&
+        /@vercel\/turbopack-next\/internal\/font|next\/font\/google queries have exactly one entry|TurbopackInternalError/i.test(combinedFailLog)
+      ) {
+        this.appendLiveLog(record, '\nRetrying build with --webpack (Turbopack font/internal fallback)...\n');
+        record.lastError = null;
+        if (fs.existsSync(nextBuildDir)) {
+          try {
+            fs.rmSync(nextBuildDir, { recursive: true, force: true });
+          } catch {
+            // ignore if locked
           }
+        }
+        attempt = await runNextBuild(['--webpack']);
+      }
 
-          if (code === 0) {
-            record.isBuilt = true;
-            record.lastBuiltAt = Date.now();
-            record.status = record.proc ? 'running' : 'idle';
-            record.lastError = null;
-            record.buildProgress = { stage: 'done', label: 'Build completed successfully', percent: 100, buildId, startedAt, finishedAt };
-            this.writeSuccessMarker(targetDir, buildId);
-            resolve({ success: true, log: cleaned });
-          } else {
-            record.status = 'error';
-            record.isBuilt = false;
-            const rawError = cleaned || record.lastError || `Build failed with exit code ${code}`;
-            record.lastError = rawError.length > MAX_LAST_ERROR_CHARS
-              ? '...' + rawError.slice(rawError.length - MAX_LAST_ERROR_CHARS)
-              : rawError;
-            record.buildProgress = {
-              stage: 'error',
-              label: record.lastError,
-              percent: record.buildProgress?.percent ?? 0,
-              buildId,
-              startedAt,
-              finishedAt,
-            };
-            this.clearSuccessMarker(targetDir);
-            resolve({ success: false, log: record.lastError });
-          }
-        });
-      });
+      const finishedAt = Date.now();
+      record.buildFinishedAt = finishedAt;
+      const MAX_LAST_ERROR_CHARS = 8000;
 
-      return buildResult;
+      if (record.status === 'cancelled' || attempt.log === 'Build cancelled') {
+        record.status = 'cancelled';
+        record.isBuilt = false;
+        record.buildProgress = { stage: 'cancelled', label: 'Build cancelled', percent: 0, buildId, startedAt, finishedAt };
+        this.clearSuccessMarker(targetDir);
+        return { success: false, log: 'Build cancelled' };
+      }
+
+      if (attempt.success) {
+        record.isBuilt = true;
+        record.lastBuiltAt = Date.now();
+        record.status = record.proc ? 'running' : 'idle';
+        record.lastError = null;
+        record.buildProgress = { stage: 'done', label: 'Build completed successfully', percent: 100, buildId, startedAt, finishedAt };
+        this.writeSuccessMarker(targetDir, buildId);
+        return { success: true, log: attempt.log };
+      }
+
+      record.status = 'error';
+      record.isBuilt = false;
+      const rawError = attempt.rawError || attempt.log || 'Build failed';
+      record.lastError = rawError.length > MAX_LAST_ERROR_CHARS
+        ? '...' + rawError.slice(rawError.length - MAX_LAST_ERROR_CHARS)
+        : rawError;
+      record.buildProgress = {
+        stage: 'error',
+        label: record.lastError,
+        percent: record.buildProgress?.percent ?? 0,
+        buildId,
+        startedAt,
+        finishedAt,
+      };
+      this.clearSuccessMarker(targetDir);
+      return { success: false, log: record.lastError };
     } catch (err: any) {
       const finishedAt = Date.now();
       record.buildFinishedAt = finishedAt;

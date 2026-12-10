@@ -451,6 +451,27 @@ describe('css-autocomplete', () => {
     // Mid-shorthand completion omits trailing semicolon so `1px solid --ac` becomes `1px solid var(--accent)`
     const midShorthand = getCssAutocompleteSuggestions('border: 1px solid --ac', 'border: 1px solid --ac'.length, mixedTokens, cssRuleVars);
     expect(midShorthand[0]?.insertText).toBe('var(--accent)');
+
+    // Typing `--font` matches prefix, trailing segment, mid-word substring, globals.css @theme vars, and app/layout.tsx font variables
+    const fontMatches = getCssAutocompleteSuggestions(
+      'font-family: --font',
+      'font-family: --font'.length,
+      [
+        { name: 'typo-h1-font', value: 'Syne', category: 'typography' },
+        { name: 'headingfont', value: 'Inter', category: 'typography' },
+      ],
+      [],
+      {
+        globalsCss: '@theme inline { --font-ui: "Space Grotesk", sans-serif; }',
+        layoutCode: "const jb = JetBrains_Mono({ subsets: ['latin'], variable: '--font-jetbrains-mono' });",
+      },
+    );
+    expect(fontMatches.map((m) => m.label)).toEqual([
+      '--font-jetbrains-mono',
+      '--font-ui',
+      '--typo-h1-font',
+      '--headingfont',
+    ]);
   });
 
   it('chains property -> value completion in StyleRuleInspectorPopup and keeps Escape scoped to dropdown', () => {

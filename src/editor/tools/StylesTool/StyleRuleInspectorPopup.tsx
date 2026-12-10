@@ -13,6 +13,7 @@ import { useControl, type PropertyProvenance } from '../../controls/ControlProvi
 import { selectedIdsAtom } from '@/code/stores/store';
 import { cssRulesIndexAtom } from '@/code/stores/css-rules-store';
 import { presetTokensAtom } from '@/code/stores/preset-store';
+import { projectFS, projectVersionAtom } from '@/code/project/project-fs';
 import { BUILTIN_PSEUDO_ELEMENTS, type PseudoKind } from '@/code/parsing/pseudo-parser';
 import { DEFAULT_STYLE_TARGET, type StyleTarget } from '@/code/stores/style-target-store';
 import { getCanvasBridge } from '@/canvas/canvas-bridge';
@@ -60,6 +61,7 @@ export function StyleRuleInspectorPopup({
   const control = useControl();
   const cssRulesIndex = useAtomValue(cssRulesIndexAtom);
   const presetTokens = useAtomValue(presetTokensAtom);
+  const projectVersion = useAtomValue(projectVersionAtom);
   const selectedIdsFromAtom = useAtomValue(selectedIdsAtom);
 
   const node = control.node ?? null;
@@ -226,8 +228,12 @@ export function StyleRuleInspectorPopup({
 
   const suggestions = useMemo(() => {
     if (!isOpen || autocompleteDismissed) return [];
-    return getCssAutocompleteSuggestions(draft, cursorPos, presetTokens, cssRulesIndex, exactStyles);
-  }, [isOpen, autocompleteDismissed, draft, cursorPos, presetTokens, cssRulesIndex, exactStyles]);
+    return getCssAutocompleteSuggestions(draft, cursorPos, presetTokens, cssRulesIndex, {
+      extraStyles: exactStyles,
+      globalsCss: projectFS.readFile('app/globals.css'),
+      layoutCode: projectFS.readFile('app/layout.tsx'),
+    });
+  }, [isOpen, autocompleteDismissed, draft, cursorPos, presetTokens, cssRulesIndex, exactStyles, projectVersion]);
 
   useEffect(() => {
     setSelectedSuggestionIdx(0);
