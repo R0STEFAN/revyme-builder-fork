@@ -22,6 +22,7 @@ import { queueMutation, setForceRender } from '@/code/mutation/mutation-queue';
 import { buildClassSelector } from '@/code/parsing/css-rules-parser';
 import { normalizePseudoKind, type PseudoKind } from '@/code/parsing/pseudo-parser';
 import { getCanvasBridge } from '@/canvas/canvas-bridge';
+import { StyleRuleInspectorPopup } from './StyleRuleInspectorPopup';
 import { getViewportPrefix, getContentRoot, clearLiveSelectorCSS } from '@/canvas/node-ops';
 import { trace } from '@/shared/debug-trace';
 
@@ -98,6 +99,8 @@ export function SelectorBar() {
   const addClassWrapperRef = useRef<HTMLDivElement>(null);
   const moreStatesRef = useRef<HTMLDivElement>(null);
   const inlineMenuRef = useRef<HTMLDivElement>(null);
+  const [cssInspectorOpen, setCssInspectorOpen] = useState(false);
+  const cssInspectorBtnRef = useRef<HTMLButtonElement>(null);
 
   const applyTarget = useCallback(
     (next: StyleTarget) => {
@@ -545,8 +548,12 @@ export function SelectorBar() {
           <button
             type="button"
             onClick={() => applyTarget(DEFAULT_STYLE_TARGET)}
+            onDoubleClick={() => {
+              applyTarget(DEFAULT_STYLE_TARGET);
+              setCssInspectorOpen(true);
+            }}
             className="inline-flex items-center gap-1 pl-2 pr-1.5 group-hover:pr-1 py-0.5 text-[11px] font-medium bg-transparent border-none text-inherit cursor-pointer"
-            title="Edit inline styles on this element"
+            title="Edit inline styles on this element (double-click to edit raw CSS)"
           >
             <span>Inline</span>
             {hasAnyInlineStyles && (
@@ -595,6 +602,20 @@ export function SelectorBar() {
             >
               {!convertMode ? (
                 <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="inline-inspect-css-menuitem"
+                    onClick={() => {
+                      setInlineMenuOpen(false);
+                      applyTarget(DEFAULT_STYLE_TARGET);
+                      setCssInspectorOpen(true);
+                    }}
+                    className="w-full px-2 py-1.5 text-left text-[11px] text-[var(--text-primary)] hover:bg-[var(--accent)] hover:text-[var(--accent-fg)] cut-corners cursor-pointer bg-transparent border-none flex items-center justify-between"
+                  >
+                    <span>Inspect / Edit CSS</span>
+                    <span className="font-mono text-[9.5px] opacity-70">{'{}'}</span>
+                  </button>
                   <button
                     type="button"
                     role="menuitem"
@@ -694,6 +715,14 @@ export function SelectorBar() {
               <button
                 type="button"
                 onClick={(e) => handleClassChipClick(cls, e)}
+                onDoubleClick={() => {
+                  applyTarget({
+                    kind: 'class',
+                    classes: [cls],
+                    filePath: preferredFileForClass(cls),
+                  });
+                  setCssInspectorOpen(true);
+                }}
                 title={tooltip}
                 className="px-1.5 py-0.5 font-mono truncate max-w-[130px] cursor-pointer bg-transparent border-none text-inherit"
               >
@@ -732,6 +761,14 @@ export function SelectorBar() {
                   type="button"
                   data-dynamic-class="true"
                   onClick={(e) => handleClassChipClick(cls, e)}
+                  onDoubleClick={() => {
+                    applyTarget({
+                      kind: 'class',
+                      classes: [cls],
+                      filePath: preferredFileForClass(cls),
+                    });
+                    setCssInspectorOpen(true);
+                  }}
                   title={tooltip}
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 font-mono truncate max-w-[150px] cursor-pointer bg-transparent border-none text-inherit"
                 >
@@ -979,18 +1016,37 @@ export function SelectorBar() {
           </div>
         </div>
 
-        {/* Eye preview toggle */}
-        <button
-          type="button"
-          aria-label="Preview state on canvas"
-          aria-pressed={statePreview}
-          title={statePreview ? 'State preview on (click to disable)' : 'State preview off (click to enable)'}
-          onClick={() => setStatePreview((prev) => !prev)}
-          className={`inline-flex items-center justify-center w-6 h-5 border cut-corners cursor-pointer shrink-0 transition-colors ${
-            statePreview
-              ? 'bg-[var(--accent)]/15 text-[var(--accent-text)] border-[var(--accent)]/50'
-              : 'bg-[var(--grid-line)] text-[var(--text-disabled)] border-[var(--control-border)] hover:text-[var(--text-primary)]'
-          }`}
+        {/* CSS Rule Inspector + Eye preview toggles */}
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            ref={cssInspectorBtnRef}
+            type="button"
+            data-testid="selector-css-inspector-btn"
+            aria-label="Inspect or edit CSS rules for active badge"
+            aria-pressed={cssInspectorOpen}
+            title="View / Edit CSS declarations for selected badge"
+            onClick={() => setCssInspectorOpen((prev) => !prev)}
+            className={`inline-flex items-center justify-center px-1.5 h-5 font-mono text-[10px] border cut-corners cursor-pointer shrink-0 transition-colors ${
+              cssInspectorOpen
+                ? 'bg-[var(--accent)]/15 text-[var(--accent-text)] border-[var(--accent)]/50'
+                : 'bg-[var(--grid-line)] text-[var(--text-disabled)] border-[var(--control-border)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            {'{ }'}
+          </button>
+
+          {/* Eye preview toggle */}
+          <button
+            type="button"
+            aria-label="Preview state on canvas"
+            aria-pressed={statePreview}
+            title={statePreview ? 'State preview on (click to disable)' : 'State preview off (click to enable)'}
+            onClick={() => setStatePreview((prev) => !prev)}
+            className={`inline-flex items-center justify-center w-6 h-5 border cut-corners cursor-pointer shrink-0 transition-colors ${
+              statePreview
+                ? 'bg-[var(--accent)]/15 text-[var(--accent-text)] border-[var(--accent)]/50'
+                : 'bg-[var(--grid-line)] text-[var(--text-disabled)] border-[var(--control-border)] hover:text-[var(--text-primary)]'
+            }`}
         >
           <svg
             width="12"
@@ -1006,7 +1062,19 @@ export function SelectorBar() {
             <circle cx="12" cy="12" r="3" />
           </svg>
         </button>
+        </div>
       </div>
+
+      {cssInspectorOpen && (
+        <StyleRuleInspectorPopup
+          isOpen={cssInspectorOpen}
+          onClose={() => setCssInspectorOpen(false)}
+          anchorRef={cssInspectorBtnRef}
+          onSelectTarget={applyTarget}
+          getClassFilePath={preferredFileForClass}
+          dynamicClasses={detectedDynamicClasses}
+        />
+      )}
     </div>
   );
 }

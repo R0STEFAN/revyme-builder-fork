@@ -88,7 +88,7 @@ const EMPTY_STYLES: Record<string, string> = {};
 const EMPTY_PROVENANCE: Record<string, PropertyProvenance> = {};
 const PSEUDO_ELEMENT_SET = new Set<string>(BUILTIN_PSEUDO_ELEMENTS);
 
-function buildInlinePseudoSelector(nodeId: string, pseudo: PseudoKind): string {
+export function buildInlinePseudoSelector(nodeId: string, pseudo: PseudoKind): string {
   if (pseudo.startsWith('custom:')) {
     return `[data-id="${nodeId}"]${pseudo.slice('custom:'.length)}`;
   }

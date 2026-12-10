@@ -126,7 +126,7 @@ function findMatchingBrace(css: string, openBraceIdx: number, limit: number): nu
 }
 
 /** Parse CSS declarations from inside `{ ... }` into a camelCase property map. */
-function parseDeclarations(body: string): Record<string, string> {
+export function parseDeclarations(body: string): Record<string, string> {
   const styles: Record<string, string> = {};
   const decls: string[] = [];
   let current = '';
