@@ -1116,7 +1116,18 @@ export function getNodeHitsAtPoint(x: number, y: number): Array<{ id: string; vp
     }
     return 0; // no common ancestor (different viewports) — fall through
   };
-  hits.sort((a, b) => paintCompare(a.id, b.id) || (depthOf(b.id) - depthOf(a.id)) || (a.area - b.area));
+  hits.sort((a, b) => {
+    const paint = paintCompare(a.id, b.id);
+    if (paint !== 0) return paint;
+    if (a.vpPrefix === b.vpPrefix) {
+      const aNode = getNodeFromCache(a.id);
+      const bNode = getNodeFromCache(b.id);
+      if (aNode?.codeEditCaps != null || bNode?.codeEditCaps != null) {
+        if (a.area !== b.area) return a.area - b.area;
+      }
+    }
+    return (depthOf(b.id) - depthOf(a.id)) || (a.area - b.area);
+  });
   return hits.map(h => ({ id: h.id, vpPrefix: h.vpPrefix }));
 }
 

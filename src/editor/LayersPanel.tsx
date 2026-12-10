@@ -508,23 +508,20 @@ export default function LayersPanel() {
 
         if (vpExpanded) {
           // Walk the variant root's CHILDREN directly — the header IS the root,
-          // so showing the root again as a child would be redundant (Card > Card > p, p)
+          // so showing the root again as a child would be redundant (Card > Card > p, p).
+          // In visual code component mode, extra disconnected render/helper roots (e.g.
+          // local `renderItem()` JSX templates) alongside `root` are kept intact via
+          // `walk(rootChildId, 1, vp.id)` instead of unwrapping their inner children loosely.
           for (const rootChildId of variantChildren) {
             const rootChild = nodes.get(rootChildId);
-            if (rootChild) {
-              // Sort per-variant: the same JSX children may have variant- or
-              // conditional-style `order` overrides that differ between
-              // variants, so a flex master with CSS-order-driven reorder reads
-              // correctly in EACH variant row.
-              // Drop re-parented overlays, exactly as `walk` does for its own
-              // descent (`realChildren`). This loop read the RAW children, so an
-              // overlay that is a direct child of the master root was emitted
-              // here AND again under its trigger — two identical rows in the
-              // layers tree (user report 2026-09-21).
-              const tileChildren = rootChild.children.filter((cid) => !reparentedOverlayIds.has(cid));
-              for (const childId of sortChildrenByVisualOrder(rootChild, tileChildren, vp.id, nodes, vpConfigs, containerOverrides, isCompMode)) {
-                walk(childId, 1, vp.id);
-              }
+            if (!rootChild) continue;
+            if (isVisualCodeComponentMode && rootChild.parentId === null && variantChildren.length > 1) {
+              walk(rootChildId, 1, vp.id);
+              continue;
+            }
+            const tileChildren = rootChild.children.filter((cid) => !reparentedOverlayIds.has(cid));
+            for (const childId of sortChildrenByVisualOrder(rootChild, tileChildren, vp.id, nodes, vpConfigs, containerOverrides, isCompMode)) {
+              walk(childId, 1, vp.id);
             }
           }
         }
