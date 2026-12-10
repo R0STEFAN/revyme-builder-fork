@@ -6,6 +6,7 @@
 import { toCamel, toKebab } from '@/shared/css-utils';
 import { trace } from '@/shared/debug-trace';
 import { parseJSX, findFirstElementByDataId, findAttribute } from '@/code/parsing/ast-utils';
+import { assignCodeComponentElementIds } from '@/code/components/code-component-element-ids';
 import { findTagClose } from '@/code/generation/generator-utils';
 import { parseCssClassRules, findMediaBlockRanges } from '@/code/parsing/css-rules-parser';
 
@@ -284,9 +285,27 @@ function createPageStyleBlockInCode(code: string, css: string): string {
     }
   }
   const rootCloseMatch = code.match(/\}\}>\s*\n/);
-  if (!rootCloseMatch || rootCloseMatch.index === undefined) return code;
-  const insertIdx = rootCloseMatch.index + rootCloseMatch[0].length;
-  return code.slice(0, insertIdx) + `  <style>{\`\n${css}\`}</style>\n` + code.slice(insertIdx);
+  if (rootCloseMatch && rootCloseMatch.index !== undefined) {
+    const insertIdx = rootCloseMatch.index + rootCloseMatch[0].length;
+    return code.slice(0, insertIdx) + `  <style>{\`\n${css}\`}</style>\n` + code.slice(insertIdx);
+  }
+  const ast = parseJSX(code);
+  const indexed = ast ? assignCodeComponentElementIds(ast) : [];
+  const mainReturnIdx = code.search(/export\s+default\b[\s\S]*?\breturn\s*[(<]/);
+  const rootEl =
+    indexed.find(
+      (el) =>
+        !el.node.openingElement.selfClosing &&
+        el.sourceRange.openEnd > 0 &&
+        (mainReturnIdx === -1 || el.sourceRange.openStart >= mainReturnIdx),
+    ) ??
+    indexed.find((el) => !el.node.openingElement.selfClosing && el.sourceRange.openEnd > 0) ??
+    null;
+  if (rootEl && !rootEl.node.openingElement.selfClosing && rootEl.sourceRange.openEnd > 0) {
+    const insertIdx = rootEl.sourceRange.openEnd;
+    return code.slice(0, insertIdx) + `\n  <style>{\`\n${css}\`}</style>` + code.slice(insertIdx);
+  }
+  return code;
 }
 
 /**
