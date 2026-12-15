@@ -1,11 +1,18 @@
 {
-  "version": 1,
+  "version": 2,
   "skills": {
+    "isometric-ops": {
+      "source": "0xDarkMatter/claude-mods",
+      "commit": "25a03abe26f6c595243a81104e831ab8c597bdbf",
+      "sourceType": "github",
+      "skillPath": "skills/isometric-ops/SKILL.md",
+      "computedHash": "b319c9801e78422313493e638a50ce089c126d34af855b8760ac1b3500fcfa4e"
+    },
     "motion-framer": {
       "source": "freshtechbro/claudedesignskills",
       "sourceType": "github",
       "skillPath": ".claude/skills/motion-framer/SKILL.md",
-      "computedHash": "b18cf4fbfd179942f73d770f3f1d4597ea512fbdf67b2aa03f01cfd726558b6e"
+      "computedHash": ""
     }
   }
 }

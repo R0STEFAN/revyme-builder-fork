@@ -11,7 +11,7 @@ const WORKSPACE_DIR_NAME = '.revyme-workspace';
 const IGNORED_DIR_NAMES = new Set(['.git', '.revyme', 'node_modules', '.next', 'out', 'dist']);
 const IGNORED_ROOT_FILES = new Set(['.gitignore', '.gitattributes', '.DS_Store', 'Thumbs.db']);
 const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.ogg']);
-const LOCAL_META_FILE_MAP: Record<string, string> = {
+export const LOCAL_META_FILE_MAP: Record<string, string> = {
   '_meta/history.json': 'history.json',
   '_meta/agent-chats.json': 'agent-chats.json',
   '_meta/page-camera.json': 'page-camera.json',

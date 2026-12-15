@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import {
   getProjectDir,
   listWorkspaceFolders,
+  LOCAL_META_FILE_MAP,
   readFolderProject,
   readFolderUploadsMeta,
   sanitizeId,
@@ -24,11 +25,6 @@ const STUB_PROJECT_NAMES = new Set([
   'test-bundle-export',
   'test-font-bundle-proj',
 ]);
-
-const LOCAL_META_MAP: Record<string, string> = {
-  '_meta/history.json': 'history.json',
-  '_meta/agent-chats.json': 'agent-chats.json',
-};
 
 const IGNORED_ROOT_FILES = new Set(['.gitignore', '.gitattributes', '.DS_Store', 'Thumbs.db']);
 
@@ -136,8 +132,8 @@ function verifyDiskParity(projectDir: string, expectedFiles: Record<string, unkn
   for (const [rawRel, content] of Object.entries(expectedFiles)) {
     if (typeof content !== 'string') continue;
     const normMeta = normalizeRelPath(rawRel);
-    if (normMeta in LOCAL_META_MAP) {
-      const localPath = path.join(projectDir, '.revyme', 'local', LOCAL_META_MAP[normMeta]);
+    if (normMeta in LOCAL_META_FILE_MAP) {
+      const localPath = path.join(projectDir, '.revyme', 'local', LOCAL_META_FILE_MAP[normMeta]);
       if (!fs.existsSync(localPath)) {
         throw new Error(`Parity check failed (${contextLabel}): missing local meta file ${normMeta}`);
       }
@@ -264,7 +260,7 @@ function migrateSingleProject(
   const sharedMetaFiles: Record<string, string> = {};
   for (const [rawRel, content] of Object.entries(rawMainFiles)) {
     const norm = normalizeRelPath(rawRel);
-    if (norm in LOCAL_META_MAP && typeof content === 'string') {
+    if (norm in LOCAL_META_FILE_MAP && typeof content === 'string') {
       sharedMetaFiles[norm] = content;
     }
   }
@@ -372,7 +368,7 @@ function migrateSingleProject(
   for (const [rawRel, content] of Object.entries(rawMainFiles)) {
     if (typeof content !== 'string') continue;
     const norm = normalizeRelPath(rawRel);
-    if (norm in LOCAL_META_MAP) continue;
+    if (norm in LOCAL_META_FILE_MAP) continue;
     const relPath = sanitizeRelativeProjectPath(rawRel);
     if (relPath === 'public/uploads' || relPath.startsWith('public/uploads/')) continue;
     if (IGNORED_ROOT_FILES.has(relPath)) continue;

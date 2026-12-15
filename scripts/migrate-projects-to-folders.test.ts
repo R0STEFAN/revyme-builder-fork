@@ -144,6 +144,7 @@ describe('migrate-projects-to-folders', () => {
     const mainPage = 'export default function MainPage() { return <img src="/api/uploads/111-hero.png" />; }\n';
     const navbarPage = 'export default function NavbarPage() { return <nav>Updated</nav>; }\n';
     const historyJson = JSON.stringify([{ id: 'h1', label: 'init' }]);
+    const cameraJson = JSON.stringify({ desktop: { x: 0, y: 0, zoom: 1 } });
 
     writeProjectJson(root, 'proj-portfolio.json', {
       id: 'proj-portfolio',
@@ -161,6 +162,7 @@ describe('migrate-projects-to-folders', () => {
         files: {
           'src/app/page.tsx': mainPage,
           '_meta/history.json': historyJson,
+          '_meta/page-camera.json': cameraJson,
         },
         branches: {
           navbar: {
@@ -228,6 +230,7 @@ describe('migrate-projects-to-folders', () => {
     expect(readActive!.data.activeBranchId).toBe('navbar');
     expect(readActive!.data.files['src/app/page.tsx']).toBe(navbarPage);
     expect(readActive!.data.files['_meta/history.json']).toBe(historyJson);
+    expect(readActive!.data.files['_meta/page-camera.json']).toBe(cameraJson);
     expect(readActive!.folderId).toBe('folder-client');
 
     // Main branch content in git matches original mainPage
