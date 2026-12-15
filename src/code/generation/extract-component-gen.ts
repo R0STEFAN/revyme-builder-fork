@@ -300,16 +300,39 @@ function dropBannedStyleProps(styleBody: string): { body: string; dropped: strin
  * root props, ensure the trailing `...style` spread. Operates on the element
  * source slice (root opening tag first).
  */
-/** The source file's import lines for the component tags a slice renders. */
+/** The source file's import lines for the component tags and runtime bindings a slice renders. */
 function nestedComponentImports(sourceCode: string, slice: string): string[] {
   const tags = new Set<string>();
   for (const m of slice.matchAll(/<([A-Z][A-Za-z0-9]*)\b/g)) tags.add(m[1]);
-  const out: string[] = [];
-  for (const tag of tags) {
-    const line = sourceCode.match(new RegExp(`^import\\s+(?:\\{\\s*${tag}\\s*\\}|${tag})\\s+from\\s+['"][^'"]+['"];?`, 'm'))?.[0];
-    if (line && !/from ['"](framer-motion|react|next\/link)['"]/.test(line)) out.push(line);
+  const out = new Set<string>();
+
+  if (/<motion\.[a-zA-Z0-9]+\b/.test(slice)) {
+    out.add("import { motion } from 'framer-motion';");
   }
-  return out;
+
+  for (const tag of tags) {
+    if (tag === 'Link') {
+      out.add("import Link from 'next/link';");
+      continue;
+    }
+    const singleLine = sourceCode.match(
+      new RegExp(`^import\\s+(?:\\{\\s*${tag}\\s*\\}|${tag})\\s+from\\s+['"][^'"]+['"];?`, 'm'),
+    )?.[0];
+    if (singleLine && !/from ['"]react['"]/.test(singleLine)) {
+      out.add(singleLine);
+      continue;
+    }
+    // Multi-specifier named import: e.g. `import { ArrowUpRight, Menu } from 'lucide-react';`
+    const namedImportRe = new RegExp(
+      `^import\\s+\\{[^}]*\\b${tag}\\b[^}]*\\}\\s+from\\s+(['"][^'"]+['"]);?`,
+      'm',
+    );
+    const namedMatch = sourceCode.match(namedImportRe);
+    if (namedMatch && namedMatch[1] !== "'react'" && namedMatch[1] !== '"react"') {
+      out.add(`import { ${tag} } from ${namedMatch[1]};`);
+    }
+  }
+  return Array.from(out);
 }
 
 export function convertRootStyleForMaster(elementSource: string, rootSize: Record<string, string> = {}): string {

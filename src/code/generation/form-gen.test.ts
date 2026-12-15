@@ -95,6 +95,7 @@ describe('form-gen: relay route file', () => {
     expect(FORM_ROUTE_CONTENT).not.toMatch(/re_[A-Za-z0-9]{8}/); // a Resend key
     expect(FORM_ROUTE_CONTENT).not.toContain('workers.dev'); // no baked worker URL
     expect(FORM_ROUTE_CONTENT).not.toMatch(/Bearer\s+[A-Za-z0-9]{8}/); // no literal token
+    expect(FORM_ROUTE_CONTENT).not.toContain('import("cloudflare:workers")'); // must not fail static Webpack/Turbopack builds
   });
 });
 

@@ -158,4 +158,31 @@ describe('buildExtractedMaster — fluid sections with nested instances (agent e
     expect(r.masterCode).toContain("import PrimaryButton from '@/components/PrimaryButton';");
     expect(checkFile(r.masterCode, { kind: 'component', path: 'components/HeroSection.tsx' })).toEqual([]);
   });
+
+  it('preserves next/link, framer-motion, and multi-specifier icon imports when extracting subtrees', () => {
+    const navPage = `'use client';
+import Link from 'next/link';
+import { motion } from 'framer-motion';
+import { ArrowUpRight, Menu } from 'lucide-react';
+
+export default function Page() {
+  return (
+    <div data-id="root">
+      <header data-id="site-header" style={{ position: 'relative', display: 'flex', flexDirection: 'row', width: '100%', height: 'auto' }}>
+        <Link data-id="nav-home" href="/" style={{ position: 'relative', flex: '0 0 auto', order: '0' }}><Menu data-id="nav-menu-icon" size={16} /></Link>
+        <motion.div data-id="nav-pill" style={{ position: 'relative', flex: '0 0 auto', order: '1' }}><ArrowUpRight data-id="nav-arrow-icon" size={14} /></motion.div>
+      </header>
+    </div>
+  );
+}
+`;
+    const r = buildExtractedMaster(navPage, 'site-header', 'SiteHeader', { rootSize: { width: '1200px', height: 'auto' } });
+    expect('error' in r).toBe(false);
+    if ('error' in r) return;
+    expect(r.masterCode).toContain("import Link from 'next/link';");
+    expect(r.masterCode).toContain("import { motion } from 'framer-motion';");
+    expect(r.masterCode).toContain("import { Menu } from 'lucide-react';");
+    const violations = checkFile(r.masterCode, { kind: 'component', path: 'components/SiteHeader.tsx' });
+    expect(violations.filter((v) => v.code === 'WOULD_CRASH')).toEqual([]);
+  });
 });
