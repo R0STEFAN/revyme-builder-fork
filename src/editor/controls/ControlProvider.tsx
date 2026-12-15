@@ -56,6 +56,7 @@ import { isComponentFileAtom } from '@/code/stores/store';
 import {
   isVisualCodeComponentModeAtom,
   codeComponentActiveBreakpointAtom,
+  codeComponentArtboardWidthAtom,
 } from '@/code/stores/code-component-inspect-store';
 import type { CmsRebindTarget } from '@/code/generation/code-component-cms-rebind';
 import { activeFilePathAtom } from '@/code/project/active-file-store';
@@ -283,9 +284,12 @@ export function ControlProvider({ children }: { children: ReactNode }) {
   const isComponentFile = useAtomValue(isComponentFileAtom);
   const isVisualCodeComponentMode = useAtomValue(isVisualCodeComponentModeAtom);
   const codeComponentBpWidth = useAtomValue(codeComponentActiveBreakpointAtom);
+  const codeComponentArtboardWidth = useAtomValue(codeComponentArtboardWidthAtom);
   const isReplica = isVisualCodeComponentMode ? (codeComponentBpWidth != null && codeComponentBpWidth > 0) : isReplicaRaw;
   const vpWidth = isVisualCodeComponentMode && codeComponentBpWidth != null ? codeComponentBpWidth : vpWidthRaw;
-  const drawnWidth = isVisualCodeComponentMode && codeComponentBpWidth != null ? codeComponentBpWidth : drawnWidthRaw;
+  const drawnWidth = isVisualCodeComponentMode && codeComponentArtboardWidth != null
+    ? codeComponentArtboardWidth
+    : (isVisualCodeComponentMode && codeComponentBpWidth != null ? codeComponentBpWidth : drawnWidthRaw);
   const isIconSetFile = isIconSetFilePath(useAtomValue(activeFilePathAtom) ?? '');
   const pageVariables = useAtomValue(pageVariablesAtom);
 

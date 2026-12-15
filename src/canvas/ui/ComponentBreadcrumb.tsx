@@ -12,7 +12,6 @@ import { selectedIdsAtom, nodesAtom } from '@/code/stores/store';
 import { cssRulesIndexAtom } from '@/code/stores/css-rules-store';
 import {
   detectCodeComponentBreakpoints,
-  isStandardCodeComponentPresetWidth,
   type CodeComponentBreakpoint,
 } from '@/code/components/code-component-breakpoints';
 import {
@@ -29,7 +28,10 @@ import { openCmsEditorAtom } from '@/code/stores/cms-editor-store';
 import { leftPanelAtom } from '@/code/stores/left-panel-store';
 import { flushNow, syncQueueCode } from '@/code/mutation/mutation-queue';
 import { pushHistoryNavigation } from '@/code/mutation/history';
-import { projectFS } from '@/code/project/project-fs';
+import { projectFS, projectVersionAtom } from '@/code/project/project-fs';
+import { parseCanvasConfig, defaultViewports } from '@/code/project/canvas-config';
+import { startOf } from '@/code/project/breakpoint-ladder';
+import type { ViewportConfig } from '@/shared/types';
 import { zoomToFit, zoomToFitCanvasBounds, cameraStash, transformManager } from '@/canvas/transform';
 import { getContentRoot } from '@/canvas/node-ops';
 import { computeFileEntryBounds } from '@/canvas/component-navigation';
@@ -37,6 +39,13 @@ import { PageDocumentIcon, ComponentClusterIcon, TemplateIcon, CmsIcon, CmsItemI
 import Breadcrumb, { type BreadcrumbSegment } from '@/design-system/Breadcrumb';
 import VariableModal from '@/editor/ui/VariableModal';
 import { trace } from '@/shared/debug-trace';
+
+/** Short origin label shown next to a detected breakpoint option in the width dropdown. */
+function formatBreakpointHint(bp: CodeComponentBreakpoint): string {
+  if (bp.selectors.length > 1) return `${bp.selectors[0]} +${bp.selectors.length - 1}`;
+  if (bp.selectors.length === 1) return bp.selectors[0];
+  return bp.source === 'globals-class' ? 'globals.css' : '<style>';
+}
 
 export default function ComponentBreadcrumb() {
   const rawBreadcrumb = useAtomValue(componentBreadcrumbAtom);
@@ -89,6 +98,32 @@ export default function ComponentBreadcrumb() {
     setWidthPreset('instance');
   }, [inspectFilePath]);
 
+  const projectVersion = useAtomValue(projectVersionAtom);
+  const originPageCode = isVisualCodeComponentMode && projectVersion >= 0
+    ? (() => {
+        const originPath = breadcrumb.length > 0 ? breadcrumb[0] : getHomePageFilePath();
+        return originPath ? projectFS.readFile(originPath) : null;
+      })()
+    : null;
+  const pageViewports = useMemo<ViewportConfig[]>(() => {
+    if (!isVisualCodeComponentMode) return [];
+    const parsed = originPageCode ? parseCanvasConfig(originPageCode) : null;
+    if (parsed?.viewports?.length) return parsed.viewports;
+    return defaultViewports();
+  }, [isVisualCodeComponentMode, originPageCode]);
+  const primaryPageViewports = useMemo(
+    () => pageViewports.filter((vp) => vp.isPrimary),
+    [pageViewports],
+  );
+  const replicaPageViewports = useMemo(
+    () => pageViewports.filter((vp) => !vp.isPrimary),
+    [pageViewports],
+  );
+  const pageReplicaMaxWidths = useMemo(
+    () => new Set(replicaPageViewports.map((vp) => vp.width)),
+    [replicaPageViewports],
+  );
+
   const detectedBreakpoints = useMemo<CodeComponentBreakpoint[]>(() => {
     if (!isVisualCodeComponentMode || !activeCode) return [];
     return detectCodeComponentBreakpoints(activeCode, cssRulesIndex, {
@@ -100,12 +135,23 @@ export default function ComponentBreadcrumb() {
   const extraBreakpoints = useMemo(
     () =>
       detectedBreakpoints.filter(
-        (bp) => bp.queryType !== 'max-width' || !isStandardCodeComponentPresetWidth(bp.width),
+        (bp) => bp.queryType !== 'max-width' || !pageReplicaMaxWidths.has(bp.width),
       ),
-    [detectedBreakpoints],
+    [detectedBreakpoints, pageReplicaMaxWidths],
   );
-  const detectedAt810 = detectedBreakpoints.some((b) => b.queryType === 'max-width' && b.width === 810);
-  const detectedAt390 = detectedBreakpoints.some((b) => b.queryType === 'max-width' && b.width === 390);
+  const editableExtraBreakpoints = useMemo(
+    () => extraBreakpoints.filter((bp) => bp.editable),
+    [extraBreakpoints],
+  );
+  const readOnlyPreviewBreakpoints = useMemo(
+    () => extraBreakpoints.filter((bp) => !bp.editable),
+    [extraBreakpoints],
+  );
+  const activeMinWidthPreview = useMemo(() => {
+    if (!widthPreset.startsWith('bp-min:')) return null;
+    const parsed = Number(widthPreset.slice(7));
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }, [widthPreset]);
   // Overlay-edit mode: this top bar (the only top chrome on a component master,
   // which has no per-viewport headers) becomes the standard "Editing Overlay"
   // + Exit affordance, REPLACING the breadcrumb so it isn't hidden behind it.
@@ -453,12 +499,13 @@ export default function ComponentBreadcrumb() {
                   if (preset === 'instance') {
                     nextWidth = instanceWidth;
                     nextBp = null;
-                  } else if (preset === '1280') {
-                    nextWidth = 1280;
-                    nextBp = null;
-                  } else if (preset === '810' || preset === '390') {
-                    nextWidth = Number(preset);
-                    nextBp = nextWidth;
+                  } else if (preset.startsWith('vp:')) {
+                    const vpId = preset.slice(3);
+                    const vp = pageViewports.find((v) => v.id === vpId);
+                    if (vp) {
+                      nextWidth = startOf(vp);
+                      nextBp = vp.isPrimary ? null : vp.width;
+                    }
                   } else if (preset.startsWith('bp:')) {
                     const parsed = Number(preset.slice(3));
                     if (Number.isFinite(parsed) && parsed > 0) {
@@ -486,37 +533,96 @@ export default function ComponentBreadcrumb() {
                 }}
                 className="h-[30px] px-2 text-xs font-medium bg-[var(--grid-line)] text-[var(--text-primary)] border border-[var(--control-border)] hover:border-[var(--border-focus)] cut-corners cut-border [--cut-border-color:var(--control-border)] outline-none cursor-pointer"
               >
-                <option value="instance">
-                  Instance ({initialInstanceWidthRef.current?.width ?? inspectContext.artboardWidth}px)
-                </option>
-                {extraBreakpoints.map((bp) => {
-                  const isMin = bp.queryType === 'min-width';
-                  const optVal = isMin ? `bp-min:${bp.width}` : `bp:${bp.width}`;
-                  const hint = bp.selectors.length > 0
-                    ? bp.selectors[0]
-                    : bp.source === 'globals-class'
-                      ? 'globals.css'
-                      : '<style>';
-                  return (
-                    <option key={optVal} value={optVal}>
-                      {isMin ? `≥ ${bp.width}px (preview · ${hint})` : `≤ ${bp.width}px (${hint})`}
+                <optgroup label="Base styles (editable)">
+                  <option value="instance">
+                    Instance ({initialInstanceWidthRef.current?.width ?? inspectContext.artboardWidth}px) · Base
+                  </option>
+                  {primaryPageViewports.map((vp) => (
+                    <option key={`vp:${vp.id}`} value={`vp:${vp.id}`}>
+                      {vp.label} {startOf(vp)}px · Base
                     </option>
-                  );
-                })}
-                <option value="1280">Desktop 1280</option>
-                <option value="810">{detectedAt810 ? 'Tablet 810 (detected)' : 'Tablet 810'}</option>
-                <option value="390">{detectedAt390 ? 'Mobile 390 (detected)' : 'Mobile 390'}</option>
+                  ))}
+                </optgroup>
+                {replicaPageViewports.length > 0 && (
+                  <optgroup label="Page breakpoints (@media max-width · editable)">
+                    {replicaPageViewports.map((vp) => {
+                      const previewWidth = startOf(vp);
+                      const maxWidth = vp.width;
+                      const isInCode = detectedBreakpoints.some(
+                        (b) => b.queryType === 'max-width' && b.width === maxWidth,
+                      );
+                      const rangeLabel = previewWidth !== maxWidth
+                        ? `${vp.label} (${previewWidth}px) → ≤ ${maxWidth}px`
+                        : `${vp.label} ≤ ${maxWidth}px`;
+                      return (
+                        <option key={`vp:${vp.id}`} value={`vp:${vp.id}`}>
+                          {rangeLabel} · Editable ({isInCode ? 'in code' : 'new'})
+                        </option>
+                      );
+                    })}
+                  </optgroup>
+                )}
+                {editableExtraBreakpoints.length > 0 && (
+                  <optgroup label="Component CSS breakpoints (@media max-width · editable)">
+                    {editableExtraBreakpoints.map((bp) => (
+                      <option key={`bp:${bp.width}`} value={`bp:${bp.width}`}>
+                        ≤ {bp.width}px · Editable ({formatBreakpointHint(bp)})
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {readOnlyPreviewBreakpoints.length > 0 && (
+                  <optgroup label="Preview only (@media min-width · read-only)">
+                    {readOnlyPreviewBreakpoints.map((bp) => (
+                      <option key={`bp-min:${bp.width}`} value={`bp-min:${bp.width}`}>
+                        ≥ {bp.width}px · Preview only ({formatBreakpointHint(bp)})
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
               </select>
 
               {inspectContext.activeBreakpointWidth ? (
                 <span
                   data-testid="visual-code-bp-scope"
-                  title="Style edits apply to @media (max-width) overrides for this breakpoint"
-                  className="px-2 h-[24px] flex items-center text-[11px] font-medium text-[var(--accent-text)] bg-[var(--accent-subtle,rgba(99,102,241,0.12))] border border-[var(--accent-border,var(--control-border))] cut-corners whitespace-nowrap select-none"
+                  title={`Editable breakpoint: style edits write to @media (max-width: ${inspectContext.activeBreakpointWidth}px) overrides`}
+                  className="px-2 h-[24px] flex items-center gap-1 text-[11px] font-medium text-[var(--accent-text)] bg-[var(--accent-subtle,rgba(99,102,241,0.12))] border border-[var(--accent-border,var(--control-border))] cut-corners whitespace-nowrap select-none"
                 >
-                  @media ≤{inspectContext.activeBreakpointWidth}px
+                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] shrink-0" />
+                  Edits: @media ≤{inspectContext.activeBreakpointWidth}px
                 </span>
-              ) : null}
+              ) : activeMinWidthPreview != null ? (
+                <span
+                  data-testid="visual-code-preview-only-scope"
+                  title={`Preview only: @media (min-width: ${activeMinWidthPreview}px) rules cannot be edited visually. Any style edits apply to Base styles.`}
+                  className="px-2 h-[24px] flex items-center gap-1 text-[11px] font-medium bg-amber-500/15 text-amber-400 border border-amber-500/30 cut-corners whitespace-nowrap select-none"
+                >
+                  <svg
+                    width="10"
+                    height="10"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                    className="shrink-0"
+                  >
+                    <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                  </svg>
+                  Preview only (≥{activeMinWidthPreview}px) · Edits → Base
+                </span>
+              ) : (
+                <span
+                  data-testid="visual-code-base-scope"
+                  title="Editing Base styles (inline style or base CSS class). Select Tablet ≤810px, Mobile ≤390px, or a ≤Npx breakpoint to edit @media overrides."
+                  className="px-2 h-[24px] flex items-center text-[11px] font-medium text-[var(--text-secondary)] bg-[var(--button-secondary-bg,rgba(255,255,255,0.06))] border border-[var(--border-light)] cut-corners whitespace-nowrap select-none"
+                >
+                  Edits: Base
+                </span>
+              )}
 
               <button
                 type="button"

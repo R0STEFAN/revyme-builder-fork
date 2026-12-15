@@ -56,6 +56,9 @@ vi.mock('@/canvas/transform', () => ({
   isPanning: vi.fn(() => false),
   isSpacePanning: vi.fn(() => false),
   isSpaceBarDown: vi.fn(() => false),
+  transformManager: {
+    getTransform: vi.fn(() => ({ x: 0, y: 0, scale: 1 })),
+  },
 }));
 
 vi.mock('@/canvas/shortcuts', () => ({
@@ -257,15 +260,50 @@ describe('CanvasMouseController', () => {
   });
 
   // ── Test 2: Double-click enters component file ───────────────────────────────
-  // Simulate two rapid left-clicks on the same node. The second click must
-  // trigger enterComponentFile.
-  test.todo(
-    'double-click on component instance triggers enterComponentFile',
-    // This test requires enterComponentFile to be wired up with heavy deps
-    // (component-registry, projectFS, AST parse). Mocking the function is
-    // feasible but the node map setup (componentFile, isMasterFilePath) has
-    // many interacting pieces. Deferred until integration test suite.
-  );
+  // Simulate two rapid left-clicks on the same code component node while zoomed out.
+  // findNodeRect returns screen-space pixels (scaled by camera zoom), so
+  // enterComponentFile must receive the unscaled canvas pixel width.
+  test('double-click on zoomed-out code component divides screen rect width by camera scale', async () => {
+    const { enterComponentFile } = await import('@/canvas/component-navigation');
+    const { findNodeRect } = await import('@/canvas/node-ops');
+    const { transformManager } = await import('@/canvas/transform');
+
+    const { controller, store } = makeController();
+    store.set(nodesAtom, new Map([
+      ['hero-inst', {
+        id: 'hero-inst',
+        parentId: 'root',
+        type: 'TattooHeroStage',
+        children: [],
+        styles: {},
+        name: 'TattooHeroStage',
+        isCanvasNode: true,
+        isCodeComponent: true,
+        componentFile: 'components/TattooHeroStage.tsx',
+      }],
+    ]) as any);
+
+    vi.mocked(redirectLayoutNodeToViewport).mockReturnValue(null);
+    vi.mocked(redirectToComponentInstance).mockReturnValue('hero-inst');
+    vi.mocked(redirectToFitTextWrapper).mockReturnValue(null);
+    // 1200px desktop hero viewed at ~21.67% zoom has a 260px screen rect.
+    vi.mocked(findNodeRect).mockReturnValue({ width: 260, height: 180, left: 0, top: 0 } as DOMRect);
+    vi.mocked(transformManager.getTransform).mockReturnValue({ x: 0, y: 0, scale: 260 / 1200 });
+
+    vi.useFakeTimers();
+    try {
+      controller.handleNodeMouseDown('hero-inst', makeMouseEvent({ button: 0, clientX: 50, clientY: 50 }), 'desktop');
+      vi.advanceTimersByTime(100);
+      controller.handleNodeMouseDown('hero-inst', makeMouseEvent({ button: 0, clientX: 50, clientY: 50 }), 'desktop');
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(enterComponentFile).toHaveBeenCalledTimes(1);
+    const [enterOpts] = vi.mocked(enterComponentFile).mock.calls[0];
+    expect(enterOpts.componentFilePath).toBe('components/TattooHeroStage.tsx');
+    expect(enterOpts.instanceWidth).toBe(1200);
+  });
 
   // ── Test 3: Shape-edit click-outside exits shape edit and proceeds ──────────
   test('shape-edit click-outside clears shapeEditingIdAtom and selects new node', () => {

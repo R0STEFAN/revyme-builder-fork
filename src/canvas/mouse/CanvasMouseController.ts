@@ -1167,9 +1167,11 @@ export class CanvasMouseController {
         const instanceRect = isCodeComponent
           ? findNodeRect(redirectedNode2.id, clickedVpId)
           : null;
+        const rawScale = transformManager?.getTransform?.()?.scale;
+        const canvasScale = typeof rawScale === 'number' && Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1;
         const instanceWidth =
           instanceRect && Number.isFinite(instanceRect.width) && instanceRect.width > 0
-            ? Math.round(instanceRect.width)
+            ? Math.round(instanceRect.width / canvasScale)
             : undefined;
         let propCmsMap: Record<string, string> | undefined;
         if (isCodeComponent && redirectedNode2.propBindings && redirectedNode2.propBindings.length > 0) {

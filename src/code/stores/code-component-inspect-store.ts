@@ -57,6 +57,12 @@ export const codeComponentActiveBreakpointAtom: Atom<number | null> = atom((get)
   return typeof w === 'number' && Number.isFinite(w) && w > 0 ? w : null;
 });
 
+export const codeComponentArtboardWidthAtom: Atom<number | null> = atom((get) => {
+  if (!get(isVisualCodeComponentModeAtom)) return null;
+  const w = get(codeComponentInspectContextAtom)?.artboardWidth;
+  return typeof w === 'number' && Number.isFinite(w) && w > 0 ? w : null;
+});
+
 /** Map of element ID -> clone bounding rects for repeated `.map()` elements in inspect mode. */
 export const codeComponentLinkedCloneRectsAtom: PrimitiveAtom<Map<string, DOMRect[]>> =
   atom<Map<string, DOMRect[]>>(new Map());
