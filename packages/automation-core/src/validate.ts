@@ -166,17 +166,18 @@ export function validatePlan(snapshot: Snapshot, plan: Plan): { ok: boolean; iss
       const isGeneratedPageTransitionsRuntime =
         /^app\/(?:\([^)]+\)\/)?page-transitions\.tsx$/.test(filePath) &&
         /@rt-v\d+/.test(change.content);
+      const isServerPageEntry = /(^|\/)page\.(tsx|ts)$/.test(filePath) && !filePath.includes('.client.');
+      const isSpecialRouteEntry = /(^|\/)(?:not-found|error|global-error|loading)\.(tsx|ts)$/.test(filePath);
       validateSourceCode(
         filePath,
         change.content,
         projectedFiles,
         issues,
-        isCodeComp || isLayout || isProvider || isGeneratedPageTransitionsRuntime || isBuilderMaterialized || isPluginSource || isOverrideSource,
+        isCodeComp || isLayout || isProvider || isServerPageEntry || isSpecialRouteEntry || isGeneratedPageTransitionsRuntime || isBuilderMaterialized || isPluginSource || isOverrideSource,
       );
 
       // Run Oracle check for TSX/JSX authoring files (client pages, components, templates)
-      const isServerPageEntry = /(^|\/)page\.(tsx|ts)$/.test(filePath) && !filePath.includes('.client.');
-      if (/\.(tsx|jsx)$/.test(filePath) && !isLayout && !isProvider && !isServerPageEntry && !isGeneratedPageTransitionsRuntime && !isBuilderMaterialized && !isPluginSource && !isOverrideSource) {
+      if (/\.(tsx|jsx)$/.test(filePath) && !isLayout && !isProvider && !isServerPageEntry && !isSpecialRouteEntry && !isGeneratedPageTransitionsRuntime && !isBuilderMaterialized && !isPluginSource && !isOverrideSource) {
         let kind: 'page' | 'component' | 'code-component' | 'template' = 'page';
         if (filePath.startsWith('components/')) {
           kind = isCodeComp ? 'code-component' : 'component';

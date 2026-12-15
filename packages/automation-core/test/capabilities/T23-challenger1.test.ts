@@ -466,6 +466,34 @@ export default function GoodPage() {
       expect(result.files!['public/images/logo.svg']).toBeDefined();
     });
 
+    it('resolves assets stored under public/api/uploads/ and forwards finalFiles to buildPackageJson for lucide-react', async () => {
+      const snapshot = createMockSnapshot({
+        'app/layout.tsx': BASE_LAYOUT_CODE,
+        'app/page.client.tsx': `'use client';
+import { Sparkles } from 'lucide-react';
+export default function IconPage() {
+  return (
+    <div data-id="root">
+      <Sparkles data-id="sp-1" />
+      <img data-id="img-1" src="/api/uploads/hero-portrait.png" alt="Hero" />
+    </div>
+  );
+}`,
+        'public/api/uploads/hero-portrait.png': 'FAKED_PNG_BINARY_CONTENT',
+      });
+
+      const result = await exportGenerateOperation.execute(
+        snapshot,
+        { format: 'nextjs', strictAssets: true, archiveType: 'files' },
+        context,
+      );
+
+      expect(result.diagnostics.missingAssets).toEqual([]);
+      expect(result.files!['public/api/uploads/hero-portrait.png']).toBeDefined();
+      const pkg = JSON.parse(result.files!['package.json']);
+      expect(pkg.dependencies['lucide-react']).toBeDefined();
+    });
+
     it('bypasses asset verification when includeAssets: false even if strictAssets: true', async () => {
       const snapshot = createMockSnapshot({
         'app/layout.tsx': BASE_LAYOUT_CODE,

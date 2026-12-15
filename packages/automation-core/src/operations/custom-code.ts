@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { Operation, FileChange, Snapshot, OperationContext } from '../contracts';
 import { defaultRegistry } from '../registry';
 import { projectFS } from '@/code/project/project-fs';
+import { updateSiteConfigInCode } from '@/code/generation/metadata-gen';
 import { syncCodeSnapshotToProjectFS } from './code-components';
 
 export const CUSTOM_CODE_FILE = 'app/_custom-code.json';
@@ -93,6 +94,18 @@ export const customCodeSetOperation: Operation<CustomCodeSetInput, CustomCodeSet
     };
 
     projectFS.writeFile(CUSTOM_CODE_FILE, JSON.stringify(updated, null, 2));
+
+    // Keep app/layout.tsx siteConfig.customHead / siteConfig.customBody synchronized
+    // so scripts set via customCode.set render at runtime and in Next.js export.
+    const layoutCode = projectFS.readFile('app/layout.tsx');
+    if (layoutCode !== null) {
+      const customHead = [updated.headStart, updated.headEnd].filter(Boolean).join('\n');
+      const customBody = [updated.bodyStart, updated.bodyEnd].filter(Boolean).join('\n');
+      const nextLayout = updateSiteConfigInCode(layoutCode, { customHead, customBody });
+      if (nextLayout !== layoutCode) {
+        projectFS.writeFile('app/layout.tsx', nextLayout);
+      }
+    }
 
     return {
       location: input.location,

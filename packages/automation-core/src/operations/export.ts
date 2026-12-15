@@ -567,7 +567,7 @@ export const exportGenerateOperation: Operation<ExportGenerateInput, ExportGener
     // 7. Inject Scaffolds
     if (input.includeScaffold !== false) {
       if (!finalFiles['package.json']) {
-        finalFiles['package.json'] = buildPackageJson(slug, input.runtimeRange || 'latest', new Date());
+        finalFiles['package.json'] = buildPackageJson(slug, input.runtimeRange || 'latest', new Date(), finalFiles);
       }
       const existingExportNextConfig = finalFiles['next.config.mjs'] ?? finalFiles['next.config.js'];
       const isScaffoldExportNextConfig =
@@ -623,7 +623,12 @@ export const exportGenerateOperation: Operation<ExportGenerateInput, ExportGener
         }
       }
       for (const uploadName of referencedUploads) {
-        const candidatePaths = [`api/uploads/${uploadName}`, `uploads/${uploadName}`, `public/uploads/${uploadName}`];
+        const candidatePaths = [
+          `public/api/uploads/${uploadName}`,
+          `api/uploads/${uploadName}`,
+          `uploads/${uploadName}`,
+          `public/uploads/${uploadName}`,
+        ];
         let found = false;
         for (const cp of candidatePaths) {
           if (rawFiles[cp]) {

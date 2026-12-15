@@ -231,7 +231,7 @@ export const codeFilesSearchOperation: Operation<CodeFilesSearchInput, CodeFiles
 
 export function isCanvasPageOrTemplatePath(path: string): boolean {
   return (
-    /(^|\/)page(\.client)?\.tsx$/.test(path) ||
+    /(^|\/)page\.client\.tsx$/.test(path) ||
     /(^|\/)LayoutClient\.tsx$/.test(path)
   );
 }

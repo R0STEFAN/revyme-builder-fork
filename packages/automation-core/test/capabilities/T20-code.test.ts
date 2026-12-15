@@ -661,6 +661,20 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           context,
         ),
       ).rejects.toThrow(/CANVAS_PAGE_SUBMISSION_DISALLOWED/);
+
+      const serverWrapperRes = await codeFilesSubmitOperation.execute(
+        snap,
+        {
+          files: [
+            {
+              path: 'app/(main)/blog/[slug]/page.tsx',
+              code: `import PageClient from './page.client';\nexport default function Page() { return <PageClient />; }`,
+            },
+          ],
+        },
+        context,
+      );
+      expect(serverWrapperRes.changedFiles).toContain('app/(main)/blog/[slug]/page.tsx');
     });
 
     it('rejects batch submit with CAS conflict when baseHash does not match, writing zero files', async () => {

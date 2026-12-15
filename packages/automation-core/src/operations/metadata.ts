@@ -12,6 +12,11 @@ import {
   type SiteMetadata,
 } from '@/code/generation/metadata-gen';
 
+function normalizeMetadataTargetFile(targetFile?: string): string {
+  const raw = targetFile || 'app/layout.tsx';
+  return raw.endsWith('.client.tsx') ? raw.replace(/\.client\.tsx$/, '.tsx') : raw;
+}
+
 // 1. metadata.read operation
 export const metadataReadOperation: Operation<
   { targetFile?: string },
@@ -32,7 +37,7 @@ export const metadataReadOperation: Operation<
     targetFile: z.string().optional().default('app/layout.tsx'),
   }),
   async execute(snapshot, input) {
-    const targetFile = input.targetFile || 'app/layout.tsx';
+    const targetFile = normalizeMetadataTargetFile(input.targetFile);
     const code = snapshot.files.get(targetFile);
 
     if (!code) {
@@ -79,7 +84,7 @@ export const metadataUpdateOperation: Operation<
     siteConfig: z.record(z.string(), z.string()).optional(),
   }),
   async execute(snapshot, input) {
-    const targetFile = input.targetFile || 'app/layout.tsx';
+    const targetFile = normalizeMetadataTargetFile(input.targetFile);
     let code = snapshot.files.get(targetFile);
 
     if (!code) {

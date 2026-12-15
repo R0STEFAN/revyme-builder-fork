@@ -1183,6 +1183,27 @@ export default function Page() {
       expect(result.circularBindings[0]?.cycle).toContain('cn_a');
       expect(result.circularBindings[0]?.cycle).toContain('cn_b');
     });
+
+    it('resolves internal links targeting dynamic route segments and route handlers inside route groups', async () => {
+      const snapshot = createMockSnapshot({
+        'app/(main)/gallery/[category]/page.client.tsx': `'use client';\nexport default function Cat() { return <div data-id="r" />; }`,
+        'app/(main)/gallery/[category]/[placement]/page.client.tsx': `'use client';\nexport default function Place() { return <div data-id="r" />; }`,
+        'app/pricing.md/route.ts': `export async function GET() { return new Response('# Price'); }`,
+        'app/(main)/page.client.tsx': `'use client';
+import Link from 'next/link';
+export default function Home() {
+  return (
+    <div data-id="root">
+      <Link data-id="l1" href="/gallery/men">Men</Link>
+      <Link data-id="l2" href="/gallery/men/peredplichcha">Forearm</Link>
+      <Link data-id="l3" href="/pricing.md">Pricing</Link>
+    </div>
+  );
+}`,
+      });
+      const result = await diagnosticsProjectCheckOperation.execute(snapshot, {}, context);
+      expect(result.brokenLinks).toEqual([]);
+    });
   });
 
   // ───────────────────────────────────────────────────────────────────────────

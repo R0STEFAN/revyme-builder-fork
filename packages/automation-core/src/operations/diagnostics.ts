@@ -12,6 +12,28 @@ import * as t from '@babel/types';
 
 const traverse = (typeof _traverse === 'function' ? _traverse : (_traverse as any).default) as typeof _traverse;
 
+function matchesAppRoutePattern(cleanRoute: string, routePattern: string): boolean {
+  const routeSegs = cleanRoute.split('/').filter(Boolean);
+  const patternSegs = routePattern.split('/').filter(Boolean);
+
+  for (let i = 0; i < patternSegs.length; i++) {
+    const seg = patternSegs[i];
+    if (/^\[\[\.\.\.[^\]]+\]\]$/.test(seg)) {
+      return i === patternSegs.length - 1;
+    }
+    if (/^\[\.\.\.[^\]]+\]$/.test(seg)) {
+      return i === patternSegs.length - 1 && routeSegs.length > i;
+    }
+    if (i >= routeSegs.length) return false;
+    if (/^\[[^.\]][^\]]*\]$/.test(seg)) {
+      continue;
+    }
+    if (seg !== routeSegs[i]) return false;
+  }
+
+  return routeSegs.length === patternSegs.length;
+}
+
 export const diagnosticsCategorySchema = z.enum([
   'oracle',
   'imports',
@@ -405,15 +427,16 @@ export const diagnosticsProjectCheckOperation: Operation<
                       snapshot.files.has(page4);
 
                     if (!routeExists) {
-                      // Support route groups, e.g. app/(main)/blog/page.client.tsx
+                      // Support route groups (e.g. app/(main)/blog), dynamic segments ([category], [slug]), and route handlers (pricing.md/route.ts)
                       for (const file of snapshot.files.keys()) {
                         if (!file.startsWith('app/')) continue;
+                        if (!/(^|\/)(page(\.client)?|route)\.(tsx|jsx|ts|js)$/.test(file)) continue;
                         const stripped = file
                           .replace(/^app\//, '')
-                          .replace(/\/page\.(client\.)?(tsx|jsx|js|ts)$/, '')
+                          .replace(/(^|\/)(page(\.client)?|route)\.(tsx|jsx|ts|js)$/, '')
                           .replace(/\([^)]+\)\//g, '')
                           .replace(/\([^)]+\)$/, '');
-                        if (stripped === cleanRoute) {
+                        if (stripped === cleanRoute || matchesAppRoutePattern(cleanRoute, stripped)) {
                           routeExists = true;
                           break;
                         }

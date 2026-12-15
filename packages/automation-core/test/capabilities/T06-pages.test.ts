@@ -8,6 +8,7 @@ import { checkFile } from '../../../../src/code/oracle/check-file';
 import '../../src/operations/pages';
 import '../../src/operations/templates';
 import '../../src/operations/metadata';
+import '../../src/operations/seo';
 
 function createMockContext(): OperationContext {
   let counter = 0;
@@ -191,6 +192,21 @@ describe('T06: Pages, Templates, Routes, Metadata and SEO', () => {
     expect(result.ok).toBe(true);
     expect(checkFile(pageCode, { kind: 'page', path: 'app/(template)/about/page.client.tsx', projectFiles: new Set(files.keys()) })
       .map((issue) => issue.code)).toContain('TEMPLATED_PAGE_ROOT_STYLED');
+  });
+
+  it('exempts server page.tsx and not-found.tsx JSON-LD <script> tags from MISSING_DATA_ID', () => {
+    const serverPage = `import PageClient from './page.client';\n\nexport const metadata = { title: 'Test' };\n\nexport default function Page() {\n  return (\n    <>\n      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: '{}' }} />\n      <PageClient />\n    </>\n  );\n}`;
+    files.set('app/page.client.tsx', `'use client';\nexport default function PageClient() { return <div data-id="root" />; }`);
+    const plan = createPlan({
+      scope: snapshot.scope,
+      baseRevision: snapshot.revision,
+      operationId: 'server-page-script-regression',
+      changes: [{ path: 'app/page.tsx', beforeHash: null, content: serverPage }],
+    });
+
+    const result = validatePlan(snapshot, plan);
+    expect(result.issues.map((issue) => issue.code)).not.toContain('MISSING_DATA_ID');
+    expect(result.ok).toBe(true);
   });
 
   it('assigns and unassigns a page to a template', async () => {
@@ -407,5 +423,48 @@ describe('T06: Pages, Templates, Routes, Metadata and SEO', () => {
     const afterDelete = await metaReadOp.execute(snapshot, {}, context);
     expect(afterDelete.metadata.title).toBe('My Brand');
     expect(afterDelete.metadata.description).toBeUndefined();
+  });
+
+  it('seo.audit detects noindex when follow precedes index and inherits root layout metadata in route groups', async () => {
+    const seoAuditOp = defaultRegistry.get('seo.audit')!;
+    files.set(
+      'app/layout.tsx',
+      `export const metadata = {
+  title: 'Home Title',
+  description: 'A detailed description that satisfies the minimum 50 character SEO recommendation.',
+};
+export default function RootLayout({ children }: { children: React.ReactNode }) { return <html><body>{children}</body></html>; }`,
+    );
+    files.set('app/(main)/page.client.tsx', `'use client';\nexport default function Home() { return <div data-id="root" />; }`);
+    files.set('app/(main)/page.tsx', `import PageClient from './page.client';\nexport const metadata = {};\nexport default function Page() { return <PageClient />; }`);
+    files.set('app/(main)/404/page.client.tsx', `'use client';\nexport default function NotFound() { return <div data-id="root" />; }`);
+    files.set(
+      'app/(main)/404/page.tsx',
+      `import PageClient from './page.client';\nexport const metadata = {\n  title: 'Not found',\n  robots: {\n    follow: true,\n    index: false,\n  },\n};\nexport default function Page() { return <PageClient />; }`,
+    );
+    const audit = await seoAuditOp.execute(snapshot, {}, context);
+    const rootPage = audit.pages.find((p: any) => p.page === 'app/(main)/page.client.tsx');
+    const notFoundPage = audit.pages.find((p: any) => p.page === 'app/(main)/404/page.client.tsx');
+    expect(rootPage.title).toBe('Home Title');
+    expect(rootPage.description).toContain('50 character SEO recommendation');
+    expect(notFoundPage.isNoIndex).toBe(true);
+  });
+
+  it('metadata.update maps .client.tsx targetFile to server page.tsx wrapper', async () => {
+    const metaUpdateOp = defaultRegistry.get('metadata.update')!;
+    files.set('app/(main)/page.client.tsx', `'use client';\nexport default function Home() { return <div data-id="root" />; }`);
+    files.set('app/(main)/page.tsx', `import PageClient from './page.client';\nexport const metadata = {};\nexport default function Page() { return <PageClient />; }`);
+
+    const res = await metaUpdateOp.execute(
+      snapshot,
+      {
+        targetFile: 'app/(main)/page.client.tsx',
+        metadata: { title: 'Mapped Home' },
+      },
+      context,
+    );
+    expect(res.targetFile).toBe('app/(main)/page.tsx');
+    expect(res.changes[0]?.path).toBe('app/(main)/page.tsx');
+    expect(res.changes[0]?.content).toContain('Mapped Home');
   });
 });

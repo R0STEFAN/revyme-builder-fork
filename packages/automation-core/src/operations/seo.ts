@@ -105,10 +105,13 @@ export const seoAuditOperation: Operation<SeoAuditInput, any> = {
         const serverCode = files[serverPath] || '';
         const meta = serverCode ? parseMetadataFromCode(serverCode) : {};
         const defaults = serverCode ? parseCmsSeoDefaults(serverCode) : {};
-        const title = (meta.title as string) || (defaults.title as string) || '';
-        const desc = (meta.description as string) || (defaults.description as string) || '';
+        const isRootRoute =
+          path === 'app/page.client.tsx' || /^app\/(?:\([^)]+\)\/)+page\.client\.tsx$/.test(path);
+        const title = (meta.title as string) || (defaults.title as string) || (isRootRoute ? siteTitle : '') || '';
+        const desc = (meta.description as string) || (defaults.description as string) || (isRootRoute ? siteDesc : '') || '';
         const schema = serverCode ? parseCmsSchemaOrg(serverCode) : null;
-        const isNoIndex = /robots:\s*\{\s*index:\s*false/.test(serverCode) || /noindex:\s*true/.test(serverCode);
+        const isNoIndex =
+          /robots\s*:\s*\{[^}]*\bindex\s*:\s*false\b/.test(serverCode) || /\bnoindex\s*:\s*true\b/.test(serverCode);
 
         const issues: string[] = [];
         if (!title) issues.push('missing title');
