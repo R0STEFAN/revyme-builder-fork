@@ -583,8 +583,13 @@ async function handleQuery(payload: {
   } else if (provider === 'directus') {
     targetUrl.searchParams.set('meta', '*');
     targetUrl.searchParams.set('limit', String(effectiveLimit + 1));
-    if (offset !== undefined) targetUrl.searchParams.set('offset', String(offset));
-    else if (page !== undefined) targetUrl.searchParams.set('page', String(page));
+    const directusOffset = offset !== undefined
+      ? offset
+      : (page !== undefined ? Math.max(0, page - 1) * effectiveLimit : undefined);
+    if (directusOffset !== undefined) {
+      targetUrl.searchParams.set('offset', String(directusOffset));
+      targetUrl.searchParams.delete('page');
+    }
   } else {
     targetUrl.searchParams.set('limit', String(effectiveLimit + 1));
     if (offset !== undefined) targetUrl.searchParams.set('offset', String(offset));
@@ -624,23 +629,34 @@ async function handleQuery(payload: {
     if (items.length > effectiveLimit) {
       items = items.slice(0, effectiveLimit);
     }
+    let totalCount: number | undefined;
     if (json && typeof json === 'object') {
       if (typeof json.count === 'number') {
+        totalCount = json.count;
         const currentCount = (offset !== undefined ? offset : ((page ?? 1) - 1) * effectiveLimit) + items.length;
-        hasMore = currentCount < json.count;
+        hasMore = currentCount < totalCount;
       } else if (json.meta?.pagination?.total !== undefined) {
-        const total = json.meta.pagination.total;
+        totalCount = json.meta.pagination.total;
         const currentCount = (offset !== undefined ? offset : ((page ?? 1) - 1) * effectiveLimit) + items.length;
-        hasMore = currentCount < total;
+        hasMore = currentCount < totalCount!;
       } else if (json.meta?.filter_count !== undefined) {
-        const total = json.meta.filter_count;
+        totalCount = json.meta.filter_count;
         const currentCount = (offset !== undefined ? offset : ((page ?? 1) - 1) * effectiveLimit) + items.length;
-        hasMore = currentCount < total;
+        hasMore = currentCount < totalCount!;
+      } else if (typeof json.meta?.total_count === 'number') {
+        totalCount = json.meta.total_count;
+        const currentCount = (offset !== undefined ? offset : ((page ?? 1) - 1) * effectiveLimit) + items.length;
+        hasMore = currentCount < totalCount;
       }
     }
     if (items.length === 0) hasMore = false;
 
-    return NextResponse.json({ ok: true, items, hasMore });
+    return NextResponse.json({
+      ok: true,
+      items,
+      hasMore,
+      ...(totalCount !== undefined ? { total: totalCount } : {}),
+    });
   } catch (err: any) {
     return NextResponse.json({ ok: false, error: err?.message || 'Upstream fetch failed' }, { status: 500 });
   }
@@ -919,9 +935,17 @@ export function adaptComponentCmsQueries(
     updatedCode = `'use client';\n${updatedCode}`;
   }
 
-  // Ensure React is imported
+  // Ensure React is imported (keep 'use client' directive at line 1)
   if (!/\bimport\s+.*?\bReact\b.*?from\s+['"]react['"]/.test(updatedCode)) {
-    updatedCode = `import React from 'react';\n${updatedCode}`;
+    const clientDirectiveMatch = updatedCode.match(/^(\s*(['"])use client\2;?\r?\n)/);
+    if (clientDirectiveMatch) {
+      updatedCode =
+        clientDirectiveMatch[1] +
+        `import React from 'react';\n` +
+        updatedCode.slice(clientDirectiveMatch[1].length);
+    } else {
+      updatedCode = `import React from 'react';\n${updatedCode}`;
+    }
   }
 
   // Inject hooks into default export or primary component function

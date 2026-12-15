@@ -42,6 +42,7 @@ import AudioTool from './tools/AudioTool';
 import OverlayTool from './tools/OverlayTool';
 import { overlayCallsAtom } from '@/code/stores/overlay-store';
 import CollectionListTool from './tools/CollectionListTool';
+import ConnectedCmsCollectionsCard from './tools/ConnectedCmsCollectionsCard';
 import FormTool from './tools/FormTool';
 import FormStateTool from './tools/FormStateTool';
 import InputTool from './tools/InputTool';
@@ -650,6 +651,9 @@ function PropertiesPanelInner({ isMultiSelect = false }: { isMultiSelect?: boole
             <CollectionListTool />
             <ToolDivider />
           </>
+        )}
+        {(isVisualCodeComponentMode || isCodeComponentInstance) && (
+          <ConnectedCmsCollectionsCard />
         )}
 
         {/* Form (the <form> element) — Send To / Redirect / Antispam / Tracking. */}

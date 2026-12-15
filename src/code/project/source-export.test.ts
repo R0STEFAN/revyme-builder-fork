@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { buildSourceExport, localizeUrlImports, exportSlug, isBuilderMetadataPath, prepareSiteFiles, getUploadSrcSet, injectResponsiveImageSrcSets, ensureSeoAndAiDiscoveryFiles } from './source-export';
+import { buildSourceExport, buildCmsQueryRouteHandler, adaptComponentCmsQueries, localizeUrlImports, exportSlug, isBuilderMetadataPath, prepareSiteFiles, getUploadSrcSet, injectResponsiveImageSrcSets, ensureSeoAndAiDiscoveryFiles } from './source-export';
 import { createOverlayInCode } from '../generation/overlay-gen';
 import { PAGE_TRANSITIONS_SOURCE } from '../generation/page-transitions-gen';
 
@@ -503,6 +503,41 @@ export default function Gallery() { return <div className={clsx('a')}><ArrowRigh
       const updated = ensureSeoAndAiDiscoveryFiles(files);
       expect(updated['app/sitemap.ts']).toContain("import productsItems from '@/cms/products.json';");
       expect(updated['app/sitemap.ts']).toContain('${baseUrl}/catalog/');
+    });
+
+    it('emits offset-based Directus query and total count in /api/cms/query route handler', () => {
+      const route = buildCmsQueryRouteHandler({
+        tattoos: {
+          slug: 'tattoos',
+          name: 'Tattoos',
+          provider: 'directus',
+          url: 'https://api.tattoozp.com/items/tattoos',
+          method: 'GET',
+          headers: {},
+          itemsKey: 'data',
+        },
+      });
+      expect(route).toContain('const directusOffset = offset !== undefined');
+      expect(route).toContain("targetUrl.searchParams.delete('page')");
+      expect(route).toContain('totalCount = json.meta.filter_count');
+      expect(route).toContain('total: totalCount');
+    });
+
+    it('keeps use client directive on top when adaptComponentCmsQueries injects React import', () => {
+      const src = `'use client';\nimport tattoos from '@/cms/tattoos.json';\nexport default function Grid() {\n  return <div>{tattoos.length}</div>;\n}\n`;
+      const out = adaptComponentCmsQueries(src, {
+        tattoos: {
+          slug: 'tattoos',
+          name: 'Tattoos',
+          provider: 'directus',
+          url: 'https://api.tattoozp.com/items/tattoos',
+          method: 'GET',
+          headers: {},
+        },
+      }, true);
+      expect(out.trimStart().startsWith("'use client';")).toBe(true);
+      expect(out).toContain("import React from 'react';");
+      expect(out).toContain("fetch('/api/cms/query'");
     });
   });
 });

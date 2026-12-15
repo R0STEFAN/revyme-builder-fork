@@ -1344,9 +1344,98 @@ export function repairLegacyDetailBindings(code: string): string {
  * to standard string attributes `alt=""`.
  */
 export function repairBareAltAttributes(code: string): string {
-  return code.replace(/(<img\b[^>]*?)(\balt\b)(?!\s*=)([^>]*?>?)/gs, (match) => {
-    return match.replace(/\balt\b(?!\s*=)/, 'alt=""');
-  });
+  if (!code.includes('<img')) return code;
+
+  let out = '';
+  let cursor = 0;
+  const imgStartRe = /<img(?=[\s/>])/g;
+  let match: RegExpExecArray | null;
+
+  while ((match = imgStartRe.exec(code)) !== null) {
+    const tagStart = match.index;
+    if (tagStart < cursor) continue;
+
+    out += code.slice(cursor, tagStart);
+
+    // Scan the full `<img ...>` opening tag, tracking JSX brace & string nesting
+    let i = tagStart + 4;
+    let braceDepth = 0;
+    let quote: '"' | "'" | '`' | null = null;
+    let escaped = false;
+    let tagEnd = code.length;
+
+    let tagRebuilt = '<img';
+    let lastFlush = i;
+
+    while (i < code.length) {
+      const ch = code[i];
+
+      if (quote) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === quote) {
+          quote = null;
+        }
+        i++;
+        continue;
+      }
+
+      if (ch === '"' || ch === "'" || ch === '`') {
+        quote = ch;
+        i++;
+        continue;
+      }
+
+      if (ch === '{') {
+        braceDepth++;
+        i++;
+        continue;
+      }
+
+      if (ch === '}') {
+        if (braceDepth > 0) braceDepth--;
+        i++;
+        continue;
+      }
+
+      if (braceDepth === 0) {
+        if (ch === '>') {
+          tagEnd = i + 1;
+          break;
+        }
+
+        // Only match top-level JSX attribute `alt` (not preceded by `.` or identifier chars)
+        if (
+          code.startsWith('alt', i) &&
+          (i === tagStart + 4 || !/[A-Za-z0-9_$.]/.test(code[i - 1])) &&
+          (i + 3 >= code.length || !/[A-Za-z0-9_$]/.test(code[i + 3]))
+        ) {
+          let lookahead = i + 3;
+          while (lookahead < code.length && /\s/.test(code[lookahead])) {
+            lookahead++;
+          }
+          if (code[lookahead] !== '=') {
+            tagRebuilt += code.slice(lastFlush, i) + 'alt=""';
+            lastFlush = i + 3;
+            i += 3;
+            continue;
+          }
+        }
+      }
+
+      i++;
+    }
+
+    tagRebuilt += code.slice(lastFlush, tagEnd);
+    out += tagRebuilt;
+    cursor = tagEnd;
+    imgStartRe.lastIndex = tagEnd;
+  }
+
+  out += code.slice(cursor);
+  return out;
 }
 
 export function isDetailPageForCollection(

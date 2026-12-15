@@ -463,5 +463,16 @@ export default function Page() { return <div>Authors</div>; }
     expect(repairedBindings).toContain('typeof item?.categories_m2m === \'object\'');
     expect(repairedBindings).toContain('{item.title}');
   });
+
+  it('does not corrupt member access like item.alt inside JSX expressions in repairBareAltAttributes', () => {
+    const exprCode = `
+      <img src={item.image} alt={item.alt || item.title} />
+      <img src={x > 1 ? item.src : '/b.jpg'} alt />
+    `;
+    const repaired = repairBareAltAttributes(exprCode);
+    expect(repaired).toContain('alt={item.alt || item.title}');
+    expect(repaired).not.toContain('item.alt=""');
+    expect(repaired).toContain("<img src={x > 1 ? item.src : '/b.jpg'} alt=\"\" />");
+  });
 });
 
