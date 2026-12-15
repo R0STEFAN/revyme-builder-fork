@@ -118,7 +118,8 @@ export class GitCommandError extends Error {
     const cleanArgs = params.args.map(redactSecrets);
     const detail = params.message || cleanStderr.trim() || cleanStdout.trim() || 'Command failed';
     const sanitizedDetail = redactSecrets(detail);
-    const displayCmd = path.basename(params.command).replace(/\.(exe|cmd|bat)$/i, '');
+    // Split on both separators so Windows-style paths render correctly on POSIX too.
+    const displayCmd = (params.command.split(/[\\/]/).pop() ?? params.command).replace(/\.(exe|cmd|bat)$/i, '');
     const subcommand = extractSubcommand(cleanArgs);
     super(
       params.message
@@ -224,7 +225,13 @@ function getDefaultGhFallbackPaths(env: NodeJS.ProcessEnv): string[] {
     }
     return paths;
   }
-  return ['/opt/homebrew/bin/gh', '/usr/local/bin/gh', '/usr/bin/gh', '/bin/gh'];
+  return [
+    path.join(os.homedir(), '.local', 'bin', 'gh'),
+    '/opt/homebrew/bin/gh',
+    '/usr/local/bin/gh',
+    '/usr/bin/gh',
+    '/bin/gh',
+  ];
 }
 
 /**
@@ -235,13 +242,15 @@ export function resolveGhBinaryPath(opts?: ResolveGhPathOptions): string | null 
     return opts.ghPath ?? null;
   }
 
+  // Cache reads are skipped on forceRefresh (the "Re-check" path after the
+  // user installs gh), but cache writes still apply so a freshly found
+  // binary is reused by subsequent runGh calls.
   const canUseCache =
-    !opts?.forceRefresh &&
     opts?.env === undefined &&
     opts?.fallbackPaths === undefined &&
     opts?.useWhere === undefined;
 
-  if (canUseCache && cachedGhBinaryPath !== undefined) {
+  if (canUseCache && !opts?.forceRefresh && cachedGhBinaryPath !== undefined) {
     return cachedGhBinaryPath;
   }
 
@@ -302,7 +311,14 @@ export function resolveGhBinaryPath(opts?: ResolveGhPathOptions): string | null 
   }
 
   if (canUseCache) {
-    cachedGhBinaryPath = resolved;
+    // Never cache a miss: gh may be installed after the first lookup, and
+    // the UI's Re-check must be able to find it without a server restart.
+    // A forced refresh that still finds nothing clears any stale entry.
+    if (resolved) {
+      cachedGhBinaryPath = resolved;
+    } else if (opts?.forceRefresh) {
+      cachedGhBinaryPath = undefined;
+    }
   }
 
   return resolved;
@@ -566,7 +582,7 @@ export async function checkGitEnvironment(
   const ghPath =
     opts && 'ghPath' in opts
       ? opts.ghPath ?? null
-      : (opts?.resolveGhPath ?? resolveGhBinaryPath)();
+      : (opts?.resolveGhPath ?? (() => resolveGhBinaryPath({ forceRefresh: true })))();
 
   let ghInstalled = false;
   let ghVersion: string | null = null;

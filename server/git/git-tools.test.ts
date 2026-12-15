@@ -77,6 +77,38 @@ describe('resolveGhBinaryPath', () => {
     expect(resolved).toBe(fakeGh);
   });
 
+  it('re-resolves gh on forceRefresh after PATH changes (Re-check after install)', () => {
+    const makeFakeGh = (prefix: string) => {
+      const binDir = makeTempDir(prefix);
+      const exeName = process.platform === 'win32' ? 'gh.exe' : 'gh';
+      const fakeGh = path.join(binDir, exeName);
+      fs.writeFileSync(fakeGh, 'stub', 'utf8');
+      if (process.platform !== 'win32') {
+        fs.chmodSync(fakeGh, 0o755);
+      }
+      return { binDir, fakeGh };
+    };
+    const first = makeFakeGh('revyme-gh-first-');
+    const second = makeFakeGh('revyme-gh-second-');
+    const originalPath = process.env.PATH;
+    try {
+      process.env.PATH = first.binDir;
+      clearGhPathCache();
+      expect(resolveGhBinaryPath()).toBe(first.fakeGh);
+
+      // Cached: a plain lookup keeps returning the first hit...
+      process.env.PATH = second.binDir;
+      expect(resolveGhBinaryPath()).toBe(first.fakeGh);
+
+      // ...while forceRefresh (the environment Re-check) picks up the change.
+      expect(resolveGhBinaryPath({ forceRefresh: true })).toBe(second.fakeGh);
+      expect(resolveGhBinaryPath()).toBe(second.fakeGh);
+    } finally {
+      process.env.PATH = originalPath;
+      clearGhPathCache();
+    }
+  });
+
   it('returns null when gh is absent from PATH, fallback paths, and where lookup', () => {
     const emptyDir = makeTempDir('revyme-gh-empty-');
     const resolved = resolveGhBinaryPath({
