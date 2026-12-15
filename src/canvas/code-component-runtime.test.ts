@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { compileCodeComponent, clearCodeComponentCache } from './code-component-runtime';
+import { compileCodeComponent, clearCodeComponentCache, setCanvasRuntimeContext } from './code-component-runtime';
 
 describe('code-component-runtime', () => {
   beforeEach(() => clearCodeComponentCache());
@@ -395,6 +395,51 @@ export default function TestNamed() {
       expect(Comp).not.toBeNull();
       const html = renderToStaticMarkup(createElement(Comp as any));
       expect(html).toContain('Named Imports Loaded');
+    });
+
+    it('resolves shared helper modules imported from @/overrides/*', () => {
+      setCanvasRuntimeContext({
+        componentFiles: {
+          'overrides/helper-mod.ts': `export const GREETING = 'Directus Ready';\nexport function formatLabel(v: string) { return v.toUpperCase(); }`,
+        },
+      });
+      const code = `
+'use client';
+import { GREETING, formatLabel } from '@/overrides/helper-mod';
+export default function TestOverrideImport() {
+  return <div>{formatLabel(GREETING)}</div>;
+}
+`;
+      const Comp = compileCodeComponent(code, 'TestOverrideImport', { skipCache: true });
+      expect(Comp).not.toBeNull();
+      const html = renderToStaticMarkup(createElement(Comp as any));
+      expect(html).toContain('DIRECTUS READY');
+    });
+
+    it('strips TypeScript import type and inline type specifiers when compiling code components', () => {
+      setCanvasRuntimeContext({
+        componentFiles: {
+          'overrides/typed-mod.ts': `export interface ItemDto { label: string; }\nexport type ItemKind = 'a' | 'b';\nexport const PREFIX = 'TATTOO';\nexport function joinLabel(item: ItemDto) { return PREFIX + ':' + item.label; }`,
+        },
+      });
+      const code = `
+'use client';
+import type { ItemKind } from '@/overrides/typed-mod';
+import {
+  PREFIX,
+  joinLabel,
+  type ItemDto,
+} from '@/overrides/typed-mod';
+export default function TestTypedImport() {
+  const kind: ItemKind = 'a';
+  const item: ItemDto = { label: kind };
+  return <div data-prefix={PREFIX}>{joinLabel(item)}</div>;
+}
+`;
+      const Comp = compileCodeComponent(code, 'TestTypedImport', { skipCache: true });
+      expect(Comp).not.toBeNull();
+      const html = renderToStaticMarkup(createElement(Comp as any));
+      expect(html).toContain('TATTOO:a');
     });
   });
 });

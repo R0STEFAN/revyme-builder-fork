@@ -168,9 +168,11 @@ export function useRendererSync(
     } catch { /* ignore malformed messages JSON */ }
     const cmsCollections = Object.fromEntries(cmsData);
     const componentFiles: Record<string, string> = {};
-    for (const f of projectFS.listFiles('components/')) {
-      const content = projectFS.readFile(f);
-      if (content != null) componentFiles[f] = content;
+    for (const prefix of ['components/', 'overrides/', 'lib/'] as const) {
+      for (const f of projectFS.listFiles(prefix)) {
+        const content = projectFS.readFile(f);
+        if (content != null) componentFiles[f] = content;
+      }
     }
     const ctx = { locale: activeLocale, messages, cmsCollections, componentFiles };
     setCanvasRuntimeContext(ctx);

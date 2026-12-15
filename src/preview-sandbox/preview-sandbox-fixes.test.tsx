@@ -3,7 +3,7 @@ import * as React from 'react';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { LinkShim, setCurrentParams, useParams } from './next-shims';
+import { LinkShim, setCurrentParams, useParams, useSearchParams } from './next-shims';
 
 describe('preview-sandbox fixes', () => {
   let container: HTMLDivElement;
@@ -106,6 +106,27 @@ describe('preview-sandbox fixes', () => {
 
       const errorText = errorSpy.mock.calls.map((args) => args.map(String).join(' ')).join('\n');
       expect(errorText).not.toContain('Cannot update a component');
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+
+    it('returns a cached URLSearchParams snapshot across renders without infinite loop', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      function SearchConsumer() {
+        const sp = useSearchParams();
+        return <div data-q={sp.get('page') ?? ''}>ok</div>;
+      }
+
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(<SearchConsumer />);
+      });
+      expect(container.querySelector('div')?.textContent).toBe('ok');
+      const errorText = errorSpy.mock.calls.map((args) => args.map(String).join(' ')).join('\n');
+      expect(errorText).not.toContain('Maximum update depth exceeded');
+      errorSpy.mockRestore();
 
       await act(async () => {
         root.unmount();

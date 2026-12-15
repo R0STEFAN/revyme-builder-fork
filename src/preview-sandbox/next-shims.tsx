@@ -160,14 +160,27 @@ export function usePathname(): string {
   );
 }
 
+let cachedSearchKey = '';
+let cachedSearchParams = new URLSearchParams();
+const EMPTY_SERVER_SEARCH_PARAMS = new URLSearchParams();
+
+function getCachedSearchParams(): URLSearchParams {
+  const cur = typeof location !== 'undefined' ? location.search : '';
+  if (cur !== cachedSearchKey) {
+    cachedSearchKey = cur;
+    cachedSearchParams = new URLSearchParams(cur);
+  }
+  return cachedSearchParams;
+}
+
 export function useSearchParams(): URLSearchParams {
   return React.useSyncExternalStore(
     (cb) => {
       window.addEventListener('popstate', cb);
       return () => window.removeEventListener('popstate', cb);
     },
-    () => new URLSearchParams(location.search),
-    () => new URLSearchParams(),
+    getCachedSearchParams,
+    () => EMPTY_SERVER_SEARCH_PARAMS,
   );
 }
 

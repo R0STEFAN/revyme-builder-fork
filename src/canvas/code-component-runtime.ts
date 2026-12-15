@@ -289,18 +289,22 @@ const nextIntlStub = {
     React.createElement(React.Fragment, null, children),
 };
 
+const CANVAS_EMPTY_SEARCH_PARAMS = new URLSearchParams();
+const CANVAS_ROUTER_STUB = {
+  push: () => {},
+  replace: () => {},
+  prefetch: () => {},
+  back: () => {},
+  forward: () => {},
+  refresh: () => {},
+};
+const CANVAS_EMPTY_PARAMS = {};
+
 const nextNavigationStub = {
-  useRouter: () => ({
-    push: () => {},
-    replace: () => {},
-    prefetch: () => {},
-    back: () => {},
-    forward: () => {},
-    refresh: () => {},
-  }),
+  useRouter: () => CANVAS_ROUTER_STUB,
   usePathname: () => '/',
-  useSearchParams: () => new URLSearchParams(),
-  useParams: () => ({}),
+  useSearchParams: () => CANVAS_EMPTY_SEARCH_PARAMS,
+  useParams: () => CANVAS_EMPTY_PARAMS,
   notFound: () => {},
   redirect: () => {},
 };
@@ -483,23 +487,40 @@ function preserveNewlines(match: string): string {
   return nlCount > 0 ? '\n'.repeat(nlCount) : '';
 }
 
-function transformCodeComponentImports(rawCode: string): string {
-  let out = rawCode.replace(/import\s*\{([^}]+)\}\s*from/g, (_m, inner: string) =>
-    `import {${inner.replace(/([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)/g, '$1: $2')}} from`);
+function normalizeNamedImportSpecifiers(inner: string): string[] {
+  return inner
+    .split(',')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0 && !/^type\s+/.test(part))
+    .map((part) => part.replace(/^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/, '$1: $2'));
+}
 
-  return out
-    .replace(/import\s*React\s*,\s*\{([^}]+)\}\s*from\s*['"]react['"]/g,
-      'const {$1} = __require("react")')
-    .replace(/import\s+React\s*from\s*['"]react['"]/g,
+function transformCodeComponentImports(rawCode: string): string {
+  return rawCode
+    .replace(/import\s+type\s+(?:\*[^'"]+|[\s\S]*?)\s+from\s+['"][^'"]+['"]\s*;?/g, preserveNewlines)
+    .replace(/import\s*React\s*,\s*\{([^}]+)\}\s*from\s*['"]react['"]\s*;?/g, (m, inner: string) => {
+      const specs = normalizeNamedImportSpecifiers(inner);
+      return (specs.length > 0 ? `const {${specs.join(', ')}} = __require("react");` : '') + preserveNewlines(m);
+    })
+    .replace(/import\s+React\s+from\s+['"]react['"]\s*;?/g,
       (m) => '/* React provided by runtime */' + preserveNewlines(m))
     .replace(/import\s*\*\s*as\s+React\s*from\s*['"]react['"]\s*;?/g,
       (m) => '/* React provided by runtime */' + preserveNewlines(m))
-    .replace(/import\s*\*\s*as\s+(\w+)\s*from\s*['"]([^'"]+)['"]/g,
-      'const $1 = __require("$2")')
-    .replace(/import\s+(\w+)\s*,\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"]/g,
-      'const $1 = __require("$3").default || __require("$3"); const {$2} = __require("$3")')
-    .replace(/import\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"]/g, 'const {$1} = __require("$2")')
-    .replace(/import\s+(\w+)\s*from\s*['"]([^'"]+)['"]/g, 'const $1 = __require("$2").default || __require("$2")')
+    .replace(/import\s*\*\s*as\s+(\w+)\s*from\s*['"]([^'"]+)['"]\s*;?/g,
+      (m, ns: string, mod: string) => `const ${ns} = __require(${JSON.stringify(mod)});` + preserveNewlines(m))
+    .replace(/import\s+(\w+)\s*,\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"]\s*;?/g, (m, defId: string, inner: string, mod: string) => {
+      const specs = normalizeNamedImportSpecifiers(inner);
+      const defStmt = `const ${defId} = __require(${JSON.stringify(mod)}).default || __require(${JSON.stringify(mod)});`;
+      if (specs.length === 0) return defStmt + preserveNewlines(m);
+      return `${defStmt} const {${specs.join(', ')}} = __require(${JSON.stringify(mod)});` + preserveNewlines(m);
+    })
+    .replace(/import\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"]\s*;?/g, (m, inner: string, mod: string) => {
+      const specs = normalizeNamedImportSpecifiers(inner);
+      if (specs.length === 0) return preserveNewlines(m);
+      return `const {${specs.join(', ')}} = __require(${JSON.stringify(mod)});` + preserveNewlines(m);
+    })
+    .replace(/import\s+(\w+)\s+from\s*['"]([^'"]+)['"]\s*;?/g,
+      (m, defId: string, mod: string) => `const ${defId} = __require(${JSON.stringify(mod)}).default || __require(${JSON.stringify(mod)});` + preserveNewlines(m))
     .replace(/import\s*['"][^'"]+['"]\s*;?/g, preserveNewlines);
 }
 
@@ -660,13 +681,16 @@ function createModuleRequire(
     if (extraModules[shortMod]) return extraModules[shortMod];
     if (MODULE_MAP[shortMod]) return MODULE_MAP[shortMod];
 
-    // 3. Fallback local component import '@/components/Foo'
-    if (shortMod.startsWith('components/')) {
-      const resolvedPath = resolveRelativeComponentPath(shortMod.slice('components/'.length), 'components');
-      if (resolvedPath) {
-        const siblingCode = readRuntimeComponentFile(resolvedPath);
-        if (siblingCode != null) {
-          return compileSiblingModule(siblingCode, resolvedPath, opts, visited);
+    // 3. Fallback local module import '@/components/Foo', '@/overrides/Foo', '@/lib/Foo'
+    for (const prefix of ['components/', 'overrides/', 'lib/'] as const) {
+      if (shortMod.startsWith(prefix)) {
+        const dir = prefix.slice(0, -1);
+        const resolvedPath = resolveRelativeComponentPath(shortMod.slice(prefix.length), dir);
+        if (resolvedPath) {
+          const siblingCode = readRuntimeComponentFile(resolvedPath);
+          if (siblingCode != null) {
+            return compileSiblingModule(siblingCode, resolvedPath, opts, visited);
+          }
         }
       }
     }
