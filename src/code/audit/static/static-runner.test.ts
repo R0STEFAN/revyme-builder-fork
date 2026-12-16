@@ -135,6 +135,51 @@ describe('Site Audit: Phase 1 Static AST Runner', () => {
     expect(ruleIds).toContain('duplicate-page-description');
   });
 
+  it('does not flag app/layout.tsx or app/not-found.tsx as duplicate routes against pages', async () => {
+    const layout = `
+      export const metadata = {
+        title: 'Studio Home Title',
+        description: 'Unique studio home description long enough for SEO validation checks.',
+      };
+      export default function RootLayout({ children }: { children: React.ReactNode }) { return <html><body>{children}</body></html>; }
+    `;
+    const home = `
+      export const metadata = {
+        title: 'Studio Home Title',
+        description: 'Unique studio home description long enough for SEO validation checks.',
+      };
+      export default function HomePage() { return <main><h1>Home</h1></main>; }
+    `;
+    const notFound = `
+      export const metadata = {
+        title: 'Page Not Found',
+        description: 'Sorry, the page you are looking for does not exist on this studio site.',
+      };
+      export default function NotFound() { return <main><h1>404</h1></main>; }
+    `;
+    const page404 = `
+      export const metadata = {
+        title: 'Page Not Found',
+        description: 'Sorry, the page you are looking for does not exist on this studio site.',
+      };
+      export default function Page404() { return <main><h1>404</h1></main>; }
+    `;
+
+    const result = await runStaticAudit({
+      scopes: ['seo'],
+      fileMap: {
+        'app/layout.tsx': layout,
+        'app/(main)/page.tsx': home,
+        'app/not-found.tsx': notFound,
+        'app/(main)/404/page.tsx': page404,
+      },
+    });
+
+    const ruleIds = result.findings.map((f) => f.ruleId);
+    expect(ruleIds).not.toContain('duplicate-page-title');
+    expect(ruleIds).not.toContain('duplicate-page-description');
+  });
+
   it('detects security flaws (target-blank without noopener, dangerous external links)', async () => {
     const code = `
       export default function SecPage() {
@@ -189,5 +234,41 @@ describe('Site Audit: Phase 1 Static AST Runner', () => {
     expect(result.findings.filter((f) => f.severity === 'error')).toHaveLength(0);
     expect(result.summary.scores?.accessibility).toBeGreaterThanOrEqual(90);
     expect(result.summary.scores?.seo).toBeGreaterThanOrEqual(90);
+  });
+
+  it('recognizes dynamic JSX expression attributes without false missing-alt or missing-aria errors', async () => {
+    const code = `
+      export default function DynamicComponent({ item, label, isChecked }: any) {
+        return (
+          <main>
+            <h1>Dynamic Gallery</h1>
+            <img src={item.url} alt={item.altText} width={400} height={300} data-id="dyn-img" />
+            <img src={item.url} alt={\`Static template alt\`} width={400} height={300} data-id="tpl-img" />
+            <img src={item.url} alt={undefined} width={400} height={300} data-id="undef-img" />
+            <iframe src={item.videoUrl} title={item.videoTitle} data-id="dyn-frame" />
+            <button aria-label={label} data-id="dyn-btn"></button>
+            <div role="checkbox" aria-checked={isChecked} data-id="dyn-check">Option</div>
+            <input type="text" aria-label={label} data-id="dyn-input" />
+          </main>
+        );
+      }
+    `;
+
+    const result = await runStaticAudit({
+      pagePath: 'components/DynamicGallery.tsx',
+      scopes: ['accessibility'],
+      fileMap: { 'components/DynamicGallery.tsx': code },
+    });
+
+    const missingAltFindings = result.findings.filter((f) => f.ruleId === 'missing-alt');
+    expect(missingAltFindings).toHaveLength(1);
+    expect(missingAltFindings[0].location.nodeId).toBe('undef-img');
+
+    const ruleIds = result.findings.map((f) => f.ruleId);
+    expect(ruleIds).not.toContain('missing-iframe-title');
+    expect(ruleIds).not.toContain('missing-accessible-name');
+    expect(ruleIds).not.toContain('missing-required-aria-role-property');
+    expect(ruleIds).not.toContain('missing-form-label');
+    expect(result.skippedChecks.some((s) => s.ruleId === 'a11y-dynamic-attribute' && s.location.propName === 'alt')).toBe(true);
   });
 });

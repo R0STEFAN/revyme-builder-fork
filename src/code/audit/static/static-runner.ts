@@ -214,11 +214,13 @@ export async function runStaticAudit(
 
       const metaSource = companionServerCode || code;
       const parsedMeta = parseMetadataFromCode(metaSource);
-      crossPages.push({
-        pagePath: filePath,
-        title: (parsedMeta.title as string) || '',
-        description: (parsedMeta.description as string) || '',
-      });
+      if (/(?:^|\/)page(?:\.client)?\.(?:tsx|jsx)$/.test(filePath)) {
+        crossPages.push({
+          pagePath: filePath,
+          title: (parsedMeta.title as string) || '',
+          description: (parsedMeta.description as string) || '',
+        });
+      }
     }
 
     // Security

@@ -32,8 +32,17 @@ export function extractJSXAttributeValue(attr: t.JSXAttribute): string | boolean
     if (t.isStringLiteral(expr)) return expr.value;
     if (t.isNumericLiteral(expr)) return expr.value;
     if (t.isBooleanLiteral(expr)) return expr.value;
+    if (t.isTemplateLiteral(expr) && expr.expressions.length === 0) {
+      return expr.quasis.map((q) => q.value.cooked ?? q.value.raw).join('');
+    }
   }
   return null;
+}
+
+function isExplicitNullishJSXAttribute(attr: t.JSXAttribute): boolean {
+  if (!t.isJSXExpressionContainer(attr.value)) return false;
+  const expr = attr.value.expression;
+  return t.isNullLiteral(expr) || (t.isIdentifier(expr) && expr.name === 'undefined');
 }
 
 export function inspectA11yInAST(
@@ -62,6 +71,7 @@ export function inspectA11yInAST(
       }
 
       const attrs = new Map<string, string | boolean | number>();
+      const dynamicAttrs = new Set<string>();
       let nodeId: string | undefined;
       let htmlId: string | undefined;
       let role: string | undefined;
@@ -75,6 +85,10 @@ export function inspectA11yInAST(
           if (val !== null) {
             attrs.set(name, val);
           } else {
+            // Dynamic expression (non-null/non-undefined) means the attribute is declared at runtime
+            if (!isExplicitNullishJSXAttribute(attr)) {
+              dynamicAttrs.add(name);
+            }
             // Expression could not be evaluated statically
             skippedChecks.push({
               ruleId: 'a11y-dynamic-attribute',
@@ -161,9 +175,11 @@ export function inspectA11yInAST(
 
       elements.push(info);
 
+      const hasAttr = (name: string) => attrs.has(name) || dynamicAttrs.has(name);
+
       // ─── Rule 1: missing-alt ──────────────────────────────────────────────
       if (tagName === 'img' || tagName === 'Image' || tagName.endsWith('.img')) {
-        if (!attrs.has('alt')) {
+        if (!hasAttr('alt')) {
           const loc = { pagePath, nodeId, tag: tagName, line: info.line, column: info.column };
           findings.push({
             id: generateFindingId('accessibility', 'missing-alt', loc),
@@ -187,7 +203,7 @@ export function inspectA11yInAST(
 
       // ─── Rule 2: missing-image-input-alt ──────────────────────────────────
       if (tagName === 'input' && attrs.get('type') === 'image') {
-        if (!attrs.has('alt')) {
+        if (!hasAttr('alt')) {
           const loc = { pagePath, nodeId, tag: tagName, line: info.line, column: info.column };
           findings.push({
             id: generateFindingId('accessibility', 'missing-image-input-alt', loc),
@@ -211,7 +227,8 @@ export function inspectA11yInAST(
 
       // ─── Rule 3: missing-iframe-title ─────────────────────────────────────
       if (tagName === 'iframe') {
-        if (!attrs.has('title') || String(attrs.get('title')).trim().length === 0) {
+        const staticTitle = attrs.get('title');
+        if (!hasAttr('title') || (staticTitle !== undefined && String(staticTitle).trim().length === 0)) {
           const loc = { pagePath, nodeId, tag: tagName, line: info.line, column: info.column };
           findings.push({
             id: generateFindingId('accessibility', 'missing-iframe-title', loc),
@@ -244,9 +261,9 @@ export function inspectA11yInAST(
 
       if (isInteractive) {
         const hasAriaName =
-          attrs.has('aria-label') ||
-          attrs.has('aria-labelledby') ||
-          attrs.has('title');
+          hasAttr('aria-label') ||
+          hasAttr('aria-labelledby') ||
+          hasAttr('title');
         if (!hasText && !hasAriaName) {
           const loc = { pagePath, nodeId, tag: tagName, line: info.line, column: info.column };
           findings.push({
@@ -341,7 +358,7 @@ export function inspectA11yInAST(
           const requiredProps = REQUIRED_ARIA_ROLE_PROPERTIES[role];
           if (requiredProps) {
             for (const reqProp of requiredProps) {
-              if (!attrs.has(reqProp)) {
+              if (!hasAttr(reqProp)) {
                 const loc = { pagePath, nodeId, tag: tagName, propName: reqProp, line: info.line, column: info.column };
                 findings.push({
                   id: generateFindingId('accessibility', 'missing-required-aria-role-property', loc),
@@ -364,7 +381,7 @@ export function inspectA11yInAST(
       // ─── Rule 9: missing-form-label ───────────────────────────────────────
       const isFormControl = ['input', 'select', 'textarea'].includes(tagName);
       if (isFormControl && attrs.get('type') !== 'hidden' && attrs.get('type') !== 'image') {
-        const hasAria = attrs.has('aria-label') || attrs.has('aria-labelledby') || attrs.has('title');
+        const hasAria = hasAttr('aria-label') || hasAttr('aria-labelledby') || hasAttr('title');
         const hasId = attrs.has('id');
         const isReferencedByLabel = hasId && labelForReferences.some((l) => l.htmlFor === String(attrs.get('id')));
 
