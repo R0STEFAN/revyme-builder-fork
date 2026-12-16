@@ -285,7 +285,7 @@ function createPageTransitionScaffoldChanges(
     addChangedFile(snapshot, runtimePath, PAGE_EFFECTS_RUNTIME_SOURCE, changes);
   }
   const currentTransitions = snapshot.files.get(transitionsPath);
-  if (!currentTransitions || !currentTransitions.includes('@rt-v11')) {
+  if (!currentTransitions || !currentTransitions.includes('@rt-v12')) {
     addChangedFile(snapshot, transitionsPath, PAGE_TRANSITIONS_SOURCE, changes);
   }
 }

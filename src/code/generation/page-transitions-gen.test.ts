@@ -84,11 +84,14 @@ describe('page-transitions-gen: generated source files', () => {
     expect(PAGE_TRANSITIONS_SOURCE).toContain('preloadAnchorImages');
     expect(PAGE_TRANSITIONS_SOURCE).toContain('imageSrcset');
     expect(PAGE_TRANSITIONS_SOURCE).toContain('addEventListener(\'click\', onClick, true)'); // capture phase
+    expect(PAGE_TRANSITIONS_SOURCE).toContain('scheduleHashScroll');
+    expect(PAGE_TRANSITIONS_SOURCE).toContain('pendingHashRef');
+    expect(PAGE_TRANSITIONS_SOURCE).toContain('__revymeLenis');
   });
   it('the runtime helpers module is valid TS with @rt-v8 marker', () => {
     parsesTs(PAGE_EFFECTS_RUNTIME_SOURCE);
     expect(PAGE_EFFECTS_RUNTIME_SOURCE).toContain('@rt-v8');
-    expect(PAGE_TRANSITIONS_SOURCE).toContain('@rt-v11');
+    expect(PAGE_TRANSITIONS_SOURCE).toContain('@rt-v12');
   });
   it('path helpers sit next to the LayoutClient', () => {
     expect(pageEffectsDataPath('app/(Body)/LayoutClient.tsx')).toBe('app/(Body)/page-effects.ts');
@@ -123,4 +126,132 @@ describe('page-transitions-gen: deployed runtime matches the editor builder (no 
       expect(rt.buildViewTransitionCSS(exit as any, enter as any)).toBe(buildViewTransitionCSS(exit as any, enter as any));
     });
   }
+});
+
+describe('page-transitions-gen: runtime hash scroll after transition', () => {
+  it('scrolls to #id with sticky header offset via __revymeLenis after finish()', async () => {
+    const React = await import('react');
+    const { render, act, cleanup } = await import('@testing-library/react');
+    const { vi } = await import('vitest');
+
+    vi.useFakeTimers();
+    const compiled = transform(PAGE_TRANSITIONS_SOURCE, {
+      presets: ['react', 'typescript', ['env', { modules: 'commonjs' }]],
+      filename: 'page-transitions.tsx',
+    }).code!;
+
+    let currentPathname = '/about';
+    const listeners = new Set<() => void>();
+    const pushMock = vi.fn((url: string) => {
+      const parsed = new URL(url, 'https://example.com');
+      window.history.pushState({}, '', parsed.pathname + parsed.search + parsed.hash);
+      currentPathname = parsed.pathname;
+      listeners.forEach((fn) => fn());
+    });
+
+    const pageEffectsMock = {
+      PAGE_EFFECTS: {
+        pages: {
+          '/about': {
+            all: {
+              enter: { opacity: 0, transition: { kind: 'tween', duration: 0.4, delay: 0, ease: 'easeInOut' } },
+              exit: { opacity: 0, transition: { kind: 'tween', duration: 0.4, delay: 0, ease: 'easeInOut' } },
+            },
+          },
+        },
+      },
+    };
+
+    const runtimeHelpers = (() => {
+      const mod = { exports: {} as any };
+      const fn = new Function('exports', 'module', PAGE_EFFECTS_RUNTIME_SOURCE.replace(/export function /g, 'function ') + '\nmodule.exports = { resolvePageEffect, buildViewTransitionCSS, resolveTiming };');
+      fn(mod.exports, mod);
+      return mod.exports;
+    })();
+
+    const req = (id: string) => {
+      if (id === 'react') return React;
+      if (id === 'next/navigation') {
+        return {
+          usePathname: () => {
+            const [, force] = React.useState(0);
+            React.useEffect(() => {
+              const fn = () => force((x) => x + 1);
+              listeners.add(fn);
+              return () => { listeners.delete(fn); };
+            }, []);
+            return currentPathname;
+          },
+          useRouter: () => ({ push: pushMock, prefetch: vi.fn() }),
+        };
+      }
+      if (id === './page-effects') return pageEffectsMock;
+      if (id === './page-effects-runtime') return runtimeHelpers;
+      throw new Error('Unexpected import: ' + id);
+    };
+
+    const mod = { exports: {} as any };
+    new Function('require', 'exports', 'module', compiled)(req, mod.exports, mod);
+    const { PageTransitions } = mod.exports;
+
+    window.history.pushState({}, '', '/about');
+    const lenisMock = { scrollTo: vi.fn(), resize: vi.fn() };
+    (window as any).__revymeLenis = lenisMock;
+
+    const header = document.createElement('header');
+    header.style.position = 'fixed';
+    header.style.top = '0px';
+    header.getBoundingClientRect = () => ({ top: 0, bottom: 64, height: 64, left: 0, right: 1200, width: 1200, x: 0, y: 0, toJSON: () => {} });
+    document.body.appendChild(header);
+
+    const faqEl = document.createElement('section');
+    faqEl.id = 'faq';
+    faqEl.getClientRects = () => [{ top: 900, bottom: 1100, height: 200, left: 0, right: 1200, width: 1200, x: 0, y: 900, toJSON: () => {} }] as any;
+    faqEl.getBoundingClientRect = () => ({ top: 900, bottom: 1100, height: 200, left: 0, right: 1200, width: 1200, x: 0, y: 900, toJSON: () => {} });
+
+    function App() {
+      const [path, setPath] = React.useState(currentPathname);
+      React.useEffect(() => {
+        const fn = () => setPath(currentPathname);
+        listeners.add(fn);
+        return () => { listeners.delete(fn); };
+      }, []);
+      return React.createElement(
+        PageTransitions,
+        null,
+        path === '/about'
+          ? React.createElement('a', { href: '/#faq', 'data-testid': 'faq-link' }, 'FAQ')
+          : React.createElement('div', { ref: (node: HTMLDivElement | null) => { if (node && !node.contains(faqEl)) node.appendChild(faqEl); } }),
+      );
+    }
+
+    try {
+      const { getByTestId, container } = render(React.createElement(App));
+      const stage = container.querySelector('[data-revyme-pt-stage]') as HTMLElement;
+      Object.defineProperty(stage, 'offsetHeight', { value: 600, configurable: true });
+      const enterEl = container.querySelector('.revyme-pt-enter') as HTMLElement;
+      Object.defineProperty(enterEl, 'offsetHeight', { value: 600, configurable: true });
+
+      act(() => {
+        getByTestId('faq-link').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      });
+
+      expect(pushMock).toHaveBeenCalledWith('/#faq', { scroll: false });
+      expect(lenisMock.scrollTo).not.toHaveBeenCalled();
+
+      // Advance past transition duration + RAF so finish() clears stage height and schedules hash scroll
+      await act(async () => {
+        vi.advanceTimersByTime(600);
+      });
+
+      expect(stage.style.height).toBe('');
+      expect(lenisMock.resize).toHaveBeenCalled();
+      expect(lenisMock.scrollTo).toHaveBeenCalledWith(faqEl, { offset: -72, immediate: false });
+    } finally {
+      cleanup();
+      header.remove();
+      delete (window as any).__revymeLenis;
+      vi.useRealTimers();
+    }
+  });
 });
