@@ -18,17 +18,27 @@ import { isVisualCodeComponentModeAtom } from '@/code/stores/code-component-insp
 import { trace } from '@/shared/debug-trace';
 
 const CMS_JSON_IMPORT_RE = /@\/cms\/([a-zA-Z0-9_-]+)\.json/g;
+const CMS_COLLECTIONS_TAG_RE = /@cmsCollections\s+([^\n*]+)/g;
 
 function extractCmsSlugsFromSource(code: string): string[] {
   const seen = new Set<string>();
   const slugs: string[] = [];
+  const add = (slug: string) => {
+    const clean = slug.trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      slugs.push(clean);
+    }
+  };
   CMS_JSON_IMPORT_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = CMS_JSON_IMPORT_RE.exec(code)) !== null) {
-    const slug = m[1];
-    if (slug && !seen.has(slug)) {
-      seen.add(slug);
-      slugs.push(slug);
+    add(m[1]);
+  }
+  CMS_COLLECTIONS_TAG_RE.lastIndex = 0;
+  while ((m = CMS_COLLECTIONS_TAG_RE.exec(code)) !== null) {
+    for (const part of m[1].split(/[,\s]+/)) {
+      add(part);
     }
   }
   return slugs;
