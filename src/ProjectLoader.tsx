@@ -19,6 +19,7 @@ import { projectFS, syncBuiltInCodeComponents, createEmptyProject } from './code
 import { hydrateCameras } from './canvas/transform';
 import { activeFilePathAtom, getPageFromUrl, getCmsFromUrl } from './code/project/active-file-store';
 import { healMissingInstanceDataIds } from './code/parsing/heal-data-ids';
+import { isCodeComponentSource } from '@/code/oracle/checks/shared';
 import { openCmsEditorAtom } from '@/code/stores/cms-editor-store';
 import { trace } from '@/shared/debug-trace';
 // Static atom imports for the __e2e test hook. Vite's `await import(...)`
@@ -389,7 +390,7 @@ export default function ProjectLoader() {
       const bootFile = (pageFromUrl !== 'app/page.client.tsx' && pageFromUrl !== 'app/page.tsx' && projectFS.exists(pageFromUrl))
         ? pageFromUrl : 'app/page.client.tsx';
       const bootCode = projectFS.readFile(bootFile);
-      if (bootCode) {
+      if (bootCode && !isCodeComponentSource(bootCode)) {
         const healedBoot = healMissingInstanceDataIds(bootCode);
         if (healedBoot.code !== bootCode) {
           projectFS.writeFile(bootFile, healedBoot.code);

@@ -21,7 +21,7 @@ import { assignCodeComponentElementIds, type IndexedCodeElement } from '@/code/c
 const traverse = (typeof _traverse === 'function' ? _traverse : (_traverse as any).default) as typeof _traverse;
 
 // Inline tags that are part of text content, not structural children
-const INLINE_TAGS = new Set(['span', 'strong', 'em', 'br', 'a', 'u', 's', 'mark', 'sub', 'sup', 'b', 'i', 'small', 'code', 'p']);
+const INLINE_TAGS = new Set(['span', 'strong', 'em', 'br', 'u', 's', 'mark', 'sub', 'sup', 'b', 'i', 'small', 'code', 'p']);
 
 // HTML/JSX attributes the parser captures into `node.attrs` — ONE list shared
 // by BOTH element walkers (the main page-tree babel visitor AND the

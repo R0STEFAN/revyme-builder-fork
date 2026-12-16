@@ -180,4 +180,31 @@ describe('parseJSXToNodes codeComponentInspect mode', () => {
     expect(root.styles.padding).toBe('12px');
     expect(root.dynamicStyleKeys).toEqual({ color: "active ? 'red' : 'blue'" });
   });
+
+  it('keeps <a> link buttons selectable children instead of collapsing parent into hasMixedContent', () => {
+    const code = `
+      export default function HeroActions({ ctaLabel }: { ctaLabel: string }) {
+        return (
+          <div className="tz-hero-actions">
+            <a href="#consult-popup" className="tz-btn-primary">
+              <span data-prop="ctaLabel">{ctaLabel}</span>
+            </a>
+            <a href="#price" className="tz-btn-ghost">
+              <span>Price</span>
+            </a>
+          </div>
+        );
+      }
+    `;
+    const inspectNodes = parseJSXToNodes(code, undefined, { codeComponentInspect: true });
+    const actions = inspectNodes.get('__cc_0')!;
+    expect(actions.hasMixedContent).toBe(false);
+    expect(actions.children).toEqual(['__cc_1', '__cc_3']);
+    expect(inspectNodes.get('__cc_1')?.type).toBe('a');
+    expect(inspectNodes.get('__cc_3')?.type).toBe('a');
+
+    const pageNodes = parseJSXToNodes(`<div data-id="actions"><a href="#a">A</a><a href="#b">B</a></div>`);
+    expect(pageNodes.get('actions')?.hasMixedContent).toBe(false);
+    expect(pageNodes.get('actions')?.children.length).toBe(2);
+  });
 });

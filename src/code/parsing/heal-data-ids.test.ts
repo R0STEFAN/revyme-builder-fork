@@ -80,6 +80,25 @@ describe('healMissingInstanceDataIds', () => {
     expect(r.code).toBe(src);
     expect(r.strippedJunk).toBe(1);
   });
+
+  it('never corrupts TypeScript generic type arguments like useState<Item[]>()', () => {
+    const src = `export default function Hero() {
+  const [items, setItems] = useState<PanoramaItem[]>([]);
+  const mapRef = useRef<Map<string, DirectusItem> | null>(null);
+  return <div><HeroCard /></div>;
+}`;
+    const r = healMissingInstanceDataIds(src);
+    expect(r.healed).toBe(1);
+    expect(r.code).toContain('useState<PanoramaItem[]>([])');
+    expect(r.code).toContain('useRef<Map<string, DirectusItem> | null>(null)');
+    expect(r.code).toMatch(/<HeroCard data-id="HeroCard-[a-z0-9-]+" \/>/);
+
+    // Even when syntax is broken (fallback regex scanner), generics are left untouched
+    const broken = `const [items] = useState<PanoramaItem[]>([]); const x = (<BrokenCard data- />);`;
+    const rBroken = healMissingInstanceDataIds(broken);
+    expect(rBroken.code).toContain('useState<PanoramaItem[]>([])');
+    expect(rBroken.code).toMatch(/<BrokenCard data-id="BrokenCard-[a-z0-9-]+" \/>/);
+  });
 });
 
 describe('autoInjectMissingDataIds', () => {

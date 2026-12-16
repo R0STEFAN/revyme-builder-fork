@@ -40,6 +40,101 @@ const JUNK_ATTR_RE = / data-(?:=(?:"[^"]*"|'[^']*'|\{[^}]*\}))?(?=[\s/>])/g;
 export function healMissingInstanceDataIds(code: string): { code: string; healed: number; strippedJunk: number } {
   let healed = 0;
   let strippedJunk = 0;
+  let ast: t.File | null = null;
+  try {
+    ast = parseJSX(code);
+  } catch {
+    ast = null;
+  }
+
+  // Prefer Babel AST when source parses cleanly so TypeScript generics like
+  // `useState<PanoramaItem[]>([])` are never mistaken for JSX instance tags.
+  if (ast) {
+    type SpanEdit = { start: number; end: number; text: string };
+    const edits: SpanEdit[] = [];
+
+    traverse(ast, {
+      JSXOpeningElement(path: NodePath<t.JSXOpeningElement>) {
+        const opening = path.node;
+        const tagName = jsxTagName(opening.name);
+        if (!/^[A-Z][A-Za-z0-9]*$/.test(tagName)) return;
+
+        if (
+          path.findParent(
+            (p) => p.isVariableDeclarator() && t.isIdentifier(p.node.id) && p.node.id.name === 'MotionLink',
+          )
+        ) {
+          return;
+        }
+
+        const expandStartOverLeadingSpace = (start: number, minPos: number): number => {
+          let s = start;
+          while (s > minPos && (code[s - 1] === ' ' || code[s - 1] === '\t')) {
+            s--;
+          }
+          return s;
+        };
+        const minAttrPos = opening.name.end ?? opening.start ?? 0;
+
+        if (TRANSPARENT_TAGS.has(tagName)) {
+          for (const attr of opening.attributes) {
+            if (
+              t.isJSXAttribute(attr) &&
+              t.isJSXIdentifier(attr.name) &&
+              attr.name.name === 'data-id' &&
+              typeof attr.start === 'number' &&
+              typeof attr.end === 'number'
+            ) {
+              edits.push({
+                start: expandStartOverLeadingSpace(attr.start, minAttrPos),
+                end: attr.end,
+                text: '',
+              });
+              strippedJunk++;
+            }
+          }
+          return;
+        }
+
+        let hasDataId = false;
+        for (const attr of opening.attributes) {
+          if (!t.isJSXAttribute(attr) || !t.isJSXIdentifier(attr.name)) continue;
+          if (attr.name.name === 'data-id') {
+            hasDataId = true;
+          } else if (attr.name.name === 'data-' && typeof attr.start === 'number' && typeof attr.end === 'number') {
+            edits.push({
+              start: expandStartOverLeadingSpace(attr.start, minAttrPos),
+              end: attr.end,
+              text: '',
+            });
+            strippedJunk++;
+          }
+        }
+
+        if (!hasDataId && typeof opening.name.end === 'number') {
+          edits.push({
+            start: opening.name.end,
+            end: opening.name.end,
+            text: ` data-id="${generateNodeId(tagName)}"`,
+          });
+          healed++;
+        }
+      },
+    });
+
+    if (edits.length === 0) {
+      return { code, healed: 0, strippedJunk: 0 };
+    }
+
+    edits.sort((a, b) => b.start - a.start || b.end - a.end);
+    let out = code;
+    for (const ed of edits) {
+      out = out.slice(0, ed.start) + ed.text + out.slice(ed.end);
+    }
+    trace.action('heal-data-ids:healed', { healed, strippedJunk });
+    return { code: out, healed, strippedJunk };
+  }
+
   let out = code;
   let searchFrom = 0;
 
@@ -51,6 +146,16 @@ export function healMissingInstanceDataIds(code: string): { code: string; healed
     if (!m) break;
     const tagName = m[1];
     const tagStart = m.index;
+    const beforeTrimmed = out.slice(Math.max(0, tagStart - 64), tagStart).trimEnd();
+    const afterTagName = out.slice(tagStart + 1 + tagName.length);
+    // Guard fallback scan against TypeScript generics (e.g. `useState<Item[]>`)
+    if (
+      /[A-Za-z0-9_$\])]$/.test(beforeTrimmed) ||
+      /^\s*(?:\[\]|[,&|>;]|\bextends\b)/.test(afterTagName)
+    ) {
+      searchFrom = tagStart + 1 + tagName.length;
+      continue;
+    }
     if (TRANSPARENT_TAGS.has(tagName)) {
       const tEnd = findTagClose(out, tagStart);
       if (tEnd !== -1) {
