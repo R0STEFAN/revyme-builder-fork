@@ -91,7 +91,7 @@ describe('page-transitions-gen: generated source files', () => {
   it('the runtime helpers module is valid TS with @rt-v8 marker', () => {
     parsesTs(PAGE_EFFECTS_RUNTIME_SOURCE);
     expect(PAGE_EFFECTS_RUNTIME_SOURCE).toContain('@rt-v8');
-    expect(PAGE_TRANSITIONS_SOURCE).toContain('@rt-v12');
+    expect(PAGE_TRANSITIONS_SOURCE).toContain('@rt-v13');
   });
   it('path helpers sit next to the LayoutClient', () => {
     expect(pageEffectsDataPath('app/(Body)/LayoutClient.tsx')).toBe('app/(Body)/page-effects.ts');
@@ -251,6 +251,122 @@ describe('page-transitions-gen: runtime hash scroll after transition', () => {
       cleanup();
       header.remove();
       delete (window as any).__revymeLenis;
+      vi.useRealTimers();
+    }
+  });
+
+  it('defers shrinking and clamps floor above footer bounce when entering dynamic page starts tiny', async () => {
+    const React = await import('react');
+    const { render, act, cleanup } = await import('@testing-library/react');
+    const { vi } = await import('vitest');
+
+    vi.useFakeTimers();
+    const compiled = transform(PAGE_TRANSITIONS_SOURCE, {
+      presets: ['react', 'typescript', ['env', { modules: 'commonjs' }]],
+      filename: 'page-transitions.tsx',
+    }).code!;
+
+    let currentPathname = '/';
+    const listeners = new Set<() => void>();
+    const pushMock = vi.fn((url: string) => {
+      const parsed = new URL(url, 'https://example.com');
+      window.history.pushState({}, '', parsed.pathname);
+      currentPathname = parsed.pathname;
+      listeners.forEach((fn) => fn());
+    });
+
+    const pageEffectsMock = {
+      PAGE_EFFECTS: {
+        pages: {
+          '/': {
+            all: {
+              enter: { opacity: 0, transition: { kind: 'tween', duration: 0.4, delay: 0, ease: 'easeInOut' } },
+              exit: { opacity: 0, transition: { kind: 'tween', duration: 0.4, delay: 0, ease: 'easeInOut' } },
+            },
+          },
+        },
+      },
+    };
+
+    const runtimeHelpers = (() => {
+      const mod = { exports: {} as any };
+      const fn = new Function('exports', 'module', PAGE_EFFECTS_RUNTIME_SOURCE.replace(/export function /g, 'function ') + '\nmodule.exports = { resolvePageEffect, buildViewTransitionCSS, resolveTiming };');
+      fn(mod.exports, mod);
+      return mod.exports;
+    })();
+
+    const req = (id: string) => {
+      if (id === 'react') return React;
+      if (id === 'next/navigation') {
+        return {
+          usePathname: () => {
+            const [, force] = React.useState(0);
+            React.useEffect(() => {
+              const fn = () => force((x) => x + 1);
+              listeners.add(fn);
+              return () => { listeners.delete(fn); };
+            }, []);
+            return currentPathname;
+          },
+          useRouter: () => ({ push: pushMock, prefetch: vi.fn() }),
+        };
+      }
+      if (id === './page-effects') return pageEffectsMock;
+      if (id === './page-effects-runtime') return runtimeHelpers;
+      throw new Error('Unexpected import: ' + id);
+    };
+
+    const mod = { exports: {} as any };
+    new Function('require', 'exports', 'module', compiled)(req, mod.exports, mod);
+    const { PageTransitions } = mod.exports;
+
+    window.history.pushState({}, '', '/');
+
+    function App() {
+      const [path, setPath] = React.useState(currentPathname);
+      React.useEffect(() => {
+        const fn = () => setPath(currentPathname);
+        listeners.add(fn);
+        return () => { listeners.delete(fn); };
+      }, []);
+      return React.createElement(
+        PageTransitions,
+        null,
+        path === '/'
+          ? React.createElement('a', { href: '/tattoo/work-1', 'data-testid': 'dyn-link' }, 'Work')
+          : React.createElement('div', null, 'Loading...'),
+      );
+    }
+
+    try {
+      const { getByTestId, container } = render(React.createElement(App));
+      const stage = container.querySelector('[data-revyme-pt-stage]') as HTMLElement;
+      Object.defineProperty(stage, 'offsetHeight', { value: 2400, configurable: true });
+      const enterEl = container.querySelector('.revyme-pt-enter') as HTMLElement;
+      let enterH = 2400;
+      Object.defineProperty(enterEl, 'offsetHeight', { get: () => enterH, configurable: true });
+
+      const animateSpy = vi.fn(() => ({ cancel: vi.fn() }));
+      (stage as any).animate = animateSpy;
+
+      act(() => {
+        enterH = 160; // dynamic page initially renders tiny loading state
+        getByTestId('dyn-link').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      });
+
+      // Immediately after navigation starts, stage height must NOT animate down to 160px
+      expect(animateSpy).not.toHaveBeenCalled();
+
+      // Advance past shrinkDelay (220ms): clamps to viewportFloor (>= 360), never 160px
+      await act(async () => {
+        vi.advanceTimersByTime(240);
+      });
+      if (animateSpy.mock.calls.length > 0) {
+        const keyframes = (animateSpy.mock.calls[0] as any)[0];
+        expect(parseFloat(keyframes[1].height)).toBeGreaterThanOrEqual(360);
+      }
+    } finally {
+      cleanup();
       vi.useRealTimers();
     }
   });
